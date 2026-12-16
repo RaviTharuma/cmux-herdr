@@ -343,9 +343,9 @@ change.
 - `watch` looks again for two minutes and then leaves such a tab to you. `restore`
   tries again whenever you ask.
 - A tab that did not come back is opened once. Running it twice adds nothing.
-- A `watch` that runs in a cmux tab ends with cmux. Start it again, or run it outside,
-  for example with the sample LaunchAgent. That one waits while cmux is closed. cmux must
-  then accept commands from outside (its `automation` socket mode).
+- A `watch` that runs in a cmux tab ends with cmux. Start it again, or run it outside
+  cmux, where it waits while cmux is closed. cmux must then accept commands from outside
+  (its `automation` socket mode). The sample LaunchAgent was not tested for this.
 - This was checked with cmux 0.65.2. An older cmux may not be able to say what runs in a
   tab; its tabs then stay plain shells. Close them and run `mirror` for new viewers.
 

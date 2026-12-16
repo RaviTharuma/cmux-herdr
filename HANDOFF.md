@@ -1,6 +1,6 @@
 # Handoff
 
-Last updated: 2026-12-16. Read docs/superpowers/specs/2026-12-16-native-sync-design.md first.
+Last updated: 2026-12-17. Read docs/superpowers/specs/2026-12-16-native-sync-design.md first.
 
 ```toon
 work[6]{order,item,branch,state}:
@@ -29,6 +29,10 @@ work[6]{order,item,branch,state}:
   preferences. A `new-split` that timed out in a frozen cmux was not carried out later.
 - The event stream record that `doctor` reads has the modes `stream`, `polling`, `offline`
   and `cmux_away`, and `since_ms`.
+- `a_stream_that_always_ends_is_not_opened_in_a_hurry` failed twice on a busy Linux host
+  and then not in 31 runs. The cause is not known. If it fails again, read the number in
+  its message: 0 means that the host was too slow, more than 4 that something sets the
+  retry delay back too early (look at `EventStream::leave`).
 - The sample LaunchAgent still ends when the socket file is missing (`test -e`), although
   `watch` could wait by itself now.
 - A Herdr that shuts down still answers for a moment, with an error. Only
