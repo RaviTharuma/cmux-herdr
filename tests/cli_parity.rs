@@ -5,6 +5,9 @@ use std::process::Command;
 
 use serde_json::Value;
 
+mod strict_fakes;
+use strict_fakes::install_fake_cmux;
+
 fn write_fake_herdr(path: &Path) {
     let script = r#"#!/bin/sh
 printf '%s\n' "$*" >> "$FAKE_HERDR_LOG"
@@ -32,7 +35,12 @@ fn write_fake_cmux(path: &Path) {
 printf '%s\n' "$*" >> "$FAKE_CMUX_LOG"
 if [ "$1" = "list-status" ]; then
   printf '%s\n' 'herdr:p1=current' 'herdr:stale=old' 'unrelated=keep'
+  exit 0
 fi
+case "$1" in
+  set-status|clear-status|log|set-progress|clear-progress|identify) ;;
+  *) echo "Error: Unknown command '$1'. Run 'cmux --help' for the full command list." >&2; exit 2 ;;
+esac
 "#;
     fs::write(path, script).expect("write fake cmux");
     let mut permissions = fs::metadata(path).unwrap().permissions();
@@ -338,7 +346,8 @@ fn base_command(temp: &tempfile::TempDir) -> Command {
         .env("HERDR_WORKSPACE_ID", "w1")
         .env("CMUX_SURFACE_ID", "surface-cli")
         .env("FAKE_HERDR_LOG", temp.path().join("herdr.log"))
-        .env("FAKE_CMUX_LOG", temp.path().join("cmux.log"));
+        .env("FAKE_CMUX_LOG", temp.path().join("cmux.log"))
+        .env("FAKE_CMUX_STATE", temp.path().join("cmux.json"));
     command
 }
 
@@ -467,41 +476,8 @@ fn native_follower_sync_preserves_all_persistent_state() {
 fn mirror_executes_supported_surface_creation_launch_and_rename() {
     let temp = tempfile::tempdir().unwrap();
     write_fake_herdr(&temp.path().join("herdr"));
-    fs::write(
-        temp.path().join("cmux"),
-        r#"#!/bin/sh
-printf '%s\n' "$*" >> "$FAKE_CMUX_LOG"
-if [ "$2" = '--help' ]; then
-  case "$1" in
-    new-split) echo 'Usage: cmux new-split <direction> --surface <id>' ;;
-    new-surface) echo 'Usage: cmux new-surface --pane <id>' ;;
-    respawn-pane) echo 'Usage: cmux respawn-pane --surface <id> --command <cmd>' ;;
-    rename-tab) echo 'Usage: cmux rename-tab --surface <id> --title <title>' ;;
-    *) exit 9 ;;
-  esac
-  exit 0
-fi
-case "$1" in
-  new-surface)
-    [ "$2 $3" = '--type terminal' ] || exit 9
-    printf '%s\n' '{"surface_ref":"surface:2","pane_id":null,"pane_ref":"pane:2"}' ;;
-  rename-tab)
-    [ "$2 $3" = '--surface surface:2' ] || exit 9
-    case "$4" in --title=*) ;; *) exit 9 ;; esac
-    printf '%s\n' '{"ok":true}' ;;
-  respawn-pane)
-    [ "$2 $3 $4" = '--surface surface:2 --command' ] || exit 9
-    printf '%s\n' "$5" > "$LAUNCHED_COMMAND"
-    printf '%s\n' '{"ok":true}' ;;
-  tree|list-terminals|ids) printf '%s\n' '{"items":[]}' ;;
-  set-status|list-status|clear-status) exit 0 ;;
-  *) echo "unsupported: $*" >&2; exit 9 ;;
-esac
-"#,
-    )
-    .unwrap();
-    fs::set_permissions(temp.path().join("cmux"), fs::Permissions::from_mode(0o755)).unwrap();
-    let launched = temp.path().join("launched");
+    install_fake_cmux(temp.path());
+    let cmux_state = temp.path().join("cmux.json");
     let output = base_command(&temp)
         .args([
             "mirror",
@@ -515,7 +491,6 @@ esac
         .env_remove("CMUX_HERDR_NATIVE_LIVE")
         .env_remove("CMUX_HERDR_FORCE_PLUGIN")
         .env("CMUX_HERDR_NATIVE_STATE_DIR", temp.path().join("native"))
-        .env("LAUNCHED_COMMAND", &launched)
         .output()
         .unwrap();
     assert!(
@@ -529,13 +504,8 @@ esac
     assert_eq!(report["plan"]["errors"], serde_json::json!([]));
     assert_eq!(report["plan"]["created"], serde_json::json!(["p1"]));
     assert_eq!(report["status_sync"]["errors"], serde_json::json!([]));
-    let command = fs::read_to_string(launched).unwrap_or_else(|error| {
-        panic!(
-            "{error}; stdout={}; calls={}",
-            String::from_utf8_lossy(&output.stdout),
-            fs::read_to_string(temp.path().join("cmux.log")).unwrap_or_default()
-        )
-    });
+    let cmux: Value = serde_json::from_slice(&fs::read(cmux_state).unwrap()).unwrap();
+    let command = cmux["surfaces"]["surface:2"]["command"].as_str().unwrap();
     assert!(command.contains("'attach-pane' 'p1'"), "{command}");
     let calls = fs::read_to_string(temp.path().join("cmux.log")).unwrap();
     assert_eq!(
@@ -556,7 +526,7 @@ esac
         .unwrap();
     let saved: Value = serde_json::from_slice(&fs::read(mirror.path()).unwrap()).unwrap();
     assert_eq!(saved["mirrors"]["p1"]["cmux_surface_id"], "surface:2");
-    assert_eq!(saved["mirrors"]["p1"]["cmux_pane_id"], "pane:2");
+    assert_eq!(saved["mirrors"]["p1"]["cmux_pane_id"], "pane:1");
     fs::write(temp.path().join("cmux.log"), "").unwrap();
     let output = base_command(&temp)
         .args([
@@ -917,7 +887,8 @@ fi
 if [ "$1" = "set-status" ] || [ "$1" = "clear-status" ] || [ "$1" = "log" ]; then
   exit 0
 fi
-exit 0
+echo "Error: Unknown command '$1'. Run 'cmux --help' for the full command list." >&2
+exit 2
 "#;
     fs::write(&cmux, script).unwrap();
     let mut permissions = fs::metadata(&cmux).unwrap().permissions();

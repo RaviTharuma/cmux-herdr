@@ -8,6 +8,7 @@ pub mod bridge;
 pub mod cli;
 pub mod control;
 pub mod engine;
+pub mod event_stream;
 pub mod handoff;
 pub mod host;
 pub mod impose;

@@ -128,6 +128,23 @@ pub fn unwrap_event(obj: Option<&Value>) -> Value {
     Value::Object(object.clone())
 }
 
+/// The dotted subscription name of an event. Herdr subscribes to `pane.created`
+/// but sends a global event as `pane_created`.
+fn dotted_name(name: &str) -> &str {
+    [
+        TOPOLOGY_EVENTS,
+        OUTPUT_EVENTS,
+        FOCUS_EVENTS,
+        STATUS_EVENTS,
+        METADATA_EVENTS,
+    ]
+    .into_iter()
+    .flatten()
+    .find(|known| known.replace('.', "_") == name)
+    .copied()
+    .unwrap_or(name)
+}
+
 pub fn event_type(obj: Option<&Value>) -> String {
     let body = unwrap_event(obj);
     if let Some(object) = body.as_object() {
@@ -137,14 +154,14 @@ pub fn event_type(obj: Option<&Value>) -> String {
                 .and_then(Value::as_str)
                 .filter(|value| !value.is_empty())
             {
-                return value.to_string();
+                return dotted_name(value).to_string();
             }
         }
     }
     obj.and_then(Value::as_object)
         .and_then(|object| object.get("event"))
         .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
+        .map(dotted_name)
         .unwrap_or_default()
         .to_string()
 }
@@ -253,25 +270,14 @@ impl<'a> ApiTransport<'a> {
 
 impl PumpTransport for ApiTransport<'_> {
     fn read_pane(&mut self, pane_id: &str) -> String {
-        let attempts = [
-            (
-                json!({"pane_id": pane_id, "source": "recent", "lines": 200, "ansi": true}),
-                true,
-            ),
-            (
-                json!({"pane_id": pane_id, "source": "recent", "lines": 200}),
+        self.api
+            .call(
+                "pane.read",
+                json!({"pane_id": pane_id, "source": "recent", "lines": 200, "format": "ansi"}),
                 false,
-            ),
-        ];
-        for (params, socket_only) in attempts {
-            if let Ok(result) = self.api.call("pane.read", params, socket_only) {
-                let text = extract_read_text(&result.result);
-                if !text.is_empty() {
-                    return text;
-                }
-            }
-        }
-        String::new()
+            )
+            .map(|outcome| extract_read_text(&outcome.result))
+            .unwrap_or_default()
     }
 
     fn pane_info(&mut self, pane_id: &str) -> Value {
@@ -294,13 +300,9 @@ impl PumpTransport for ApiTransport<'_> {
     fn send_keys(&mut self, pane_id: &str, keys: &str) {
         let _ = self.api.call(
             "pane.send_keys",
-            json!({"pane_id": pane_id, "keys": keys}),
+            json!({"pane_id": pane_id, "keys": [keys]}),
             false,
         );
-    }
-
-    fn close(&mut self) {
-        self.api.close();
     }
 }
 

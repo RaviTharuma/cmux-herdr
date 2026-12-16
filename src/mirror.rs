@@ -26,7 +26,6 @@ use crate::layout::{
     LayoutNode, SplitSpec,
 };
 use crate::model::{Pane, Snapshot, Tab};
-use crate::socket::EventSession;
 use crate::state::{self, SystemEnv};
 
 pub const ATTACH_ENV: &str = "CMUX_HERDR_ATTACH_PANE";
@@ -2750,20 +2749,6 @@ pub fn attach_pane_loop(
         std::thread::sleep,
         &mut output,
     )
-}
-
-pub fn wait_herdr_event(timeout: f64) -> bool {
-    let timeout = Duration::from_secs_f64(timeout.max(0.0));
-    let Some(mut session) = EventSession::try_open(
-        None,
-        Duration::from_secs_f64(timeout.as_secs_f64().max(0.1)),
-    ) else {
-        std::thread::sleep(Duration::from_secs_f64(timeout.as_secs_f64().max(0.05)));
-        return false;
-    };
-    let result = session.wait(timeout).is_some();
-    session.close();
-    result
 }
 
 #[cfg(test)]

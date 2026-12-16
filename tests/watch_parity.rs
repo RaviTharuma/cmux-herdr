@@ -1,161 +1,13 @@
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
-#[derive(Default)]
-struct SocketStats {
-    subscriptions: AtomicUsize,
-    pane_reads: AtomicUsize,
-    snapshots: AtomicUsize,
-}
-
-struct TestSocket {
-    stats: Arc<SocketStats>,
-    disconnect_first_subscription: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl TestSocket {
-    fn start(path: &Path) -> Self {
-        let listener = UnixListener::bind(path).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let stats = Arc::new(SocketStats::default());
-        let disconnect_first_subscription = Arc::new(AtomicBool::new(false));
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread = {
-            let stats = Arc::clone(&stats);
-            let disconnect = Arc::clone(&disconnect_first_subscription);
-            let stop = Arc::clone(&stop);
-            thread::spawn(move || {
-                let mut clients = Vec::new();
-                while !stop.load(Ordering::SeqCst) {
-                    match listener.accept() {
-                        Ok((stream, _)) => {
-                            let stats = Arc::clone(&stats);
-                            let disconnect = Arc::clone(&disconnect);
-                            let stop = Arc::clone(&stop);
-                            clients.push(thread::spawn(move || {
-                                handle_client(stream, stats, disconnect, stop)
-                            }));
-                        }
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(5));
-                        }
-                        Err(error) => panic!("accept fake Herdr client: {error}"),
-                    }
-                }
-                for client in clients {
-                    let _ = client.join();
-                }
-            })
-        };
-        Self {
-            stats,
-            disconnect_first_subscription,
-            stop,
-            thread: Some(thread),
-        }
-    }
-}
-
-impl Drop for TestSocket {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
-fn handle_client(
-    mut stream: UnixStream,
-    stats: Arc<SocketStats>,
-    disconnect_first_subscription: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
-) {
-    stream
-        .set_read_timeout(Some(Duration::from_millis(50)))
-        .unwrap();
-    let mut reader = BufReader::new(stream.try_clone().unwrap());
-    while !stop.load(Ordering::SeqCst) {
-        let mut line = String::new();
-        match reader.read_line(&mut line) {
-            Ok(0) => return,
-            Ok(_) => {}
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                continue;
-            }
-            Err(_) => return,
-        }
-        let request: Value = serde_json::from_str(&line).unwrap();
-        let id = request["id"].as_str().unwrap();
-        match request["method"].as_str().unwrap() {
-            "events.subscribe" => {
-                let subscription = stats.subscriptions.fetch_add(1, Ordering::SeqCst) + 1;
-                if writeln!(
-                    stream,
-                    "{}",
-                    json!({"id": id, "result": {"type": "subscription_started"}})
-                )
-                .is_err()
-                    || stream.flush().is_err()
-                {
-                    return;
-                }
-                thread::sleep(Duration::from_millis(100));
-                if writeln!(
-                    stream,
-                    "{}",
-                    json!({"event": "pane.updated", "data": {"pane_id": "p1"}})
-                )
-                .is_err()
-                    || stream.flush().is_err()
-                {
-                    return;
-                }
-                while !stop.load(Ordering::SeqCst) {
-                    if subscription == 1
-                        && disconnect_first_subscription.swap(false, Ordering::SeqCst)
-                    {
-                        return;
-                    }
-                    thread::sleep(Duration::from_millis(5));
-                }
-                return;
-            }
-            "session.snapshot" => {
-                stats.snapshots.fetch_add(1, Ordering::SeqCst);
-                write_response(&mut stream, id, snapshot());
-            }
-            "pane.read" => {
-                stats.pane_reads.fetch_add(1, Ordering::SeqCst);
-                write_response(&mut stream, id, json!({"text": "watch frame"}));
-            }
-            "pane.get" => write_response(
-                &mut stream,
-                id,
-                json!({"pane_id": "p1", "agent_status": "working"}),
-            ),
-            method => panic!("unexpected fake Herdr RPC: {method}"),
-        }
-    }
-}
+mod strict_fakes;
+use strict_fakes::{install_fake_cmux, wait_until, write_executable, FakeHerdr};
 
 fn snapshot() -> Value {
     json!({
@@ -172,18 +24,6 @@ fn snapshot() -> Value {
         }],
         "layouts": []
     })
-}
-
-fn write_response(stream: &mut UnixStream, id: &str, result: Value) {
-    let _ = writeln!(stream, "{}", json!({"id": id, "result": result}));
-    let _ = stream.flush();
-}
-
-fn write_executable(path: &Path, text: &str) {
-    fs::write(path, text).unwrap();
-    let mut permissions = fs::metadata(path).unwrap().permissions();
-    permissions.set_mode(0o755);
-    fs::set_permissions(path, permissions).unwrap();
 }
 
 fn find_state_file(directory: &Path, prefix: &str) -> Option<PathBuf> {
@@ -217,17 +57,6 @@ fn write_native_lease(state_dir: &Path, plugin_writer: &Path) -> PathBuf {
     path
 }
 
-fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if condition() {
-            return true;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    condition()
-}
-
 struct ChildGuard(Option<Child>);
 
 impl ChildGuard {
@@ -252,7 +81,7 @@ impl Drop for ChildGuard {
 fn continuous_watch_holds_writer_pumps_events_resyncs_gaps_and_cleans_up() {
     let temp = tempfile::tempdir().unwrap();
     let socket_path = temp.path().join("herdr.sock");
-    let socket = TestSocket::start(&socket_path);
+    let socket = FakeHerdr::start(&socket_path, snapshot());
     let herdr_log = temp.path().join("herdr.log");
     let cmux_log = temp.path().join("cmux.log");
     write_executable(
@@ -265,31 +94,11 @@ case "$*" in
 esac
 "#,
     );
-    write_executable(
-        &temp.path().join("cmux"),
-        r#"#!/bin/sh
-printf '%s\n' "$*" >> "$FAKE_CMUX_LOG"
-if [ "$2" = '--help' ]; then
-  case "$1" in
-    new-split) echo 'Usage: cmux new-split <direction> --surface <id>' ;;
-    new-surface) echo 'Usage: cmux new-surface --pane <id>' ;;
-    respawn-pane) echo 'Usage: cmux respawn-pane --surface <id> --command <cmd>' ;;
-    rename-tab) echo 'Usage: cmux rename-tab --surface <id> --title <title>' ;;
-    *) exit 9 ;;
-  esac
-  exit 0
-fi
-case "$1" in
-  new-surface|new-split) printf '%s\n' '{"surface_ref":"surface:2","pane_ref":"pane:2"}' ;;
-  tree|list-terminals|ids) printf '%s\n' '{"items":[]}' ;;
-  *) printf '%s\n' '{"ok":true}' ;;
-esac
-"#,
-    );
+    install_fake_cmux(temp.path());
     let inherited_path = std::env::var("PATH").unwrap_or_default();
     let mut command = Command::new(env!("CARGO_BIN_EXE_cmux-herdr"));
     command
-        .args(["watch", "--interval", "0.5", "--workspace", "ws1"])
+        .args(["watch", "--interval", "0.5", "--workspace", "workspace:1"])
         .env(
             "PATH",
             format!("{}:{inherited_path}", temp.path().display()),
@@ -302,6 +111,7 @@ esac
         .env("CMUX_SURFACE_ID", "surface-cli")
         .env("FAKE_HERDR_LOG", &herdr_log)
         .env("FAKE_CMUX_LOG", &cmux_log)
+        .env("FAKE_CMUX_STATE", temp.path().join("cmux.json"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let child = ChildGuard(Some(command.spawn().unwrap()));
@@ -311,12 +121,12 @@ esac
         wait_until(Duration::from_secs(3), || {
             find_state_file(&state_dir, "writer-").is_some()
                 && find_state_file(&state_dir, "restore-").is_some()
-                && socket.stats.pane_reads.load(Ordering::SeqCst) >= 2
+                && socket.requests("pane.read").len() >= 2
         }),
         "watch never acquired the writer, persisted restore state, and pumped pane output"
     );
     assert_eq!(
-        socket.stats.subscriptions.load(Ordering::SeqCst),
+        socket.requests("events.subscribe").len(),
         1,
         "watch should retain its initial events.subscribe stream"
     );
@@ -329,14 +139,12 @@ esac
         "writer heartbeat did not advance"
     );
 
-    let snapshots_before_gap = socket.stats.snapshots.load(Ordering::SeqCst);
-    socket
-        .disconnect_first_subscription
-        .store(true, Ordering::SeqCst);
+    let snapshots_before_gap = socket.requests("session.snapshot").len();
+    socket.disconnect();
     assert!(
         wait_until(Duration::from_secs(3), || {
-            socket.stats.subscriptions.load(Ordering::SeqCst) >= 2
-                && socket.stats.snapshots.load(Ordering::SeqCst) >= snapshots_before_gap + 2
+            socket.requests("events.subscribe").len() >= 2
+                && socket.requests("session.snapshot").len() >= snapshots_before_gap + 2
         }),
         "a lost event stream did not reconnect and resync live + projected topology"
     );
@@ -349,10 +157,10 @@ esac
         }),
         "watch did not release plugin ownership after native takeover"
     );
-    let reads_after_yield = socket.stats.pane_reads.load(Ordering::SeqCst);
+    let reads_after_yield = socket.requests("pane.read").len();
     thread::sleep(Duration::from_millis(650));
     assert_eq!(
-        socket.stats.pane_reads.load(Ordering::SeqCst),
+        socket.requests("pane.read").len(),
         reads_after_yield,
         "yielded plugin kept pumping the detached host"
     );
@@ -360,7 +168,7 @@ esac
     assert!(
         wait_until(Duration::from_secs(3), || {
             find_state_file(&state_dir, "writer-").is_some()
-                && socket.stats.pane_reads.load(Ordering::SeqCst) > reads_after_yield
+                && socket.requests("pane.read").len() > reads_after_yield
         }),
         "watch did not resume plugin ownership after native lease removal"
     );
@@ -400,19 +208,13 @@ esac
 fn continuous_dry_run_reads_events_without_writing_state_or_cmux() {
     let temp = tempfile::tempdir().unwrap();
     let socket_path = temp.path().join("herdr.sock");
-    let socket = TestSocket::start(&socket_path);
+    let socket = FakeHerdr::start(&socket_path, snapshot());
     write_executable(
         &temp.path().join("herdr"),
         "#!/bin/sh\nprintf '%s\\n' '{\"status\":\"ok\"}'\n",
     );
     let cmux_log = temp.path().join("cmux.log");
-    write_executable(
-        &temp.path().join("cmux"),
-        r#"#!/bin/sh
-printf '%s\n' "$*" >> "$FAKE_CMUX_LOG"
-printf '%s\n' '{"items":[]}'
-"#,
-    );
+    install_fake_cmux(temp.path());
     let state_dir = temp.path().join("state/cmux-herdr");
     fs::create_dir_all(&state_dir).unwrap();
     let foreign_restore = state_dir.join("restore-foreign.json");
@@ -425,7 +227,7 @@ printf '%s\n' '{"items":[]}'
                 "--interval",
                 "0.5",
                 "--workspace",
-                "ws1",
+                "workspace:1",
             ])
             .env(
                 "PATH",
@@ -445,17 +247,17 @@ printf '%s\n' '{"items":[]}'
             .env_remove("CMUX_HERDR_NATIVE_LIVE")
             .env_remove("CMUX_HERDR_FORCE_PLUGIN")
             .env("FAKE_CMUX_LOG", &cmux_log)
+            .env("FAKE_CMUX_STATE", temp.path().join("cmux.json"))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap(),
     ));
     assert!(wait_until(Duration::from_secs(3), || socket
-        .stats
-        .snapshots
-        .load(Ordering::SeqCst)
+        .requests("session.snapshot")
+        .len()
         >= 2
-        && socket.stats.subscriptions.load(Ordering::SeqCst) > 0));
+        && !socket.requests("events.subscribe").is_empty()));
     let output = child.terminate();
     assert!(
         output.status.success(),
@@ -467,10 +269,9 @@ printf '%s\n' '{"items":[]}'
     assert!(!temp.path().join("native").exists());
     let calls = fs::read_to_string(cmux_log).unwrap_or_default();
     assert!(
-        calls.lines().all(|line| matches!(
-            line.split_whitespace().next(),
-            Some("tree" | "list-terminals" | "ids" | "identify")
-        )),
+        calls
+            .lines()
+            .all(|line| matches!(line.split_whitespace().next(), Some("tree" | "identify"))),
         "{calls}"
     );
 }

@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::api::{ApiError, HerdrApi};
+use crate::api::HerdrApi;
 use crate::model::{
     pane_from_raw, snapshot_from_session_payload, tab_from_raw, workspace_from_raw, Pane, Snapshot,
     Tab, Workspace,
@@ -400,16 +400,12 @@ pub fn fetch_snapshot_via_socket(api: &mut HerdrApi) -> Option<Snapshot> {
     }
 }
 
-/// Build the process-wide topology `HerdrApi`, opening the socket best-effort
-/// (`_herdr_api`). Transport errors on `open` are swallowed (CLI fallback
-/// still works).
+/// Build the process-wide topology `HerdrApi` (`_herdr_api`).
 pub fn herdr_api<'r>() -> HerdrApi<'r> {
     let socket_path = std::env::var("HERDR_SOCKET_PATH")
         .ok()
         .filter(|s| !s.is_empty());
-    let mut api = HerdrApi::new(socket_path, DEFAULT_TIMEOUT);
-    let _: std::result::Result<(), ApiError> = api.open();
-    api
+    HerdrApi::new(socket_path, DEFAULT_TIMEOUT)
 }
 
 /// Socket-first RPC returning the bare `result`, wrapping `ApiError`

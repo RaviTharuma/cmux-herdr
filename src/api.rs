@@ -205,7 +205,7 @@ pub fn extract_read_text(payload: &Value) -> String {
                     .collect::<Vec<_>>()
                     .join("\n");
             }
-            for key in ["result", "pane", "agent"] {
+            for key in ["result", "read", "pane", "agent"] {
                 if let Some(nested) = map.get(key) {
                     if !std::ptr::eq(nested, payload) {
                         let text = extract_read_text(nested);
@@ -919,15 +919,10 @@ pub trait CliRunner {
 
 /// Allowlisted Herdr RPC: socket first, documented CLI fallback (`HerdrApi`).
 ///
-/// [`open`](Self::open) holds one RPC socket (native
-/// `HerdrNestedTopologyClient`). Never reuse an `events.subscribe` stream for
-/// requests.
+/// Herdr answers one request per connection, so every call opens its own.
 pub struct HerdrApi<'r> {
     socket_path: Option<String>,
     client: Option<SocketClient>,
-    /// Whether `client` is owned by this instance (openable/closable). An
-    /// injected client (tests) is used as-is and never reconnected.
-    owned_client: bool,
     cli_runner: Option<&'r dyn CliRunner>,
     timeout: Duration,
 }
@@ -938,7 +933,6 @@ impl<'r> HerdrApi<'r> {
         HerdrApi {
             socket_path,
             client: None,
-            owned_client: false,
             cli_runner: None,
             timeout,
         }
@@ -947,7 +941,6 @@ impl<'r> HerdrApi<'r> {
     /// Inject a pre-connected client (tests). Used as-is, never reconnected.
     pub fn with_client(mut self, client: SocketClient) -> Self {
         self.client = Some(client);
-        self.owned_client = false;
         self
     }
 
@@ -957,48 +950,10 @@ impl<'r> HerdrApi<'r> {
         self
     }
 
-    /// Connect a persistent RPC socket. No-op when a client is injected
-    /// (`open`).
-    pub fn open(&mut self) -> Result<()> {
-        if self.client.is_some() {
-            if self.client.as_ref().map(|c| c.connected()).unwrap_or(false) {
-                return Ok(());
-            }
-            if !self.owned_client {
-                return Ok(());
-            }
-            if let Some(c) = self.client.as_mut() {
-                c.close();
-            }
-            self.client = None;
-            self.owned_client = false;
-        }
-        let path = self
-            .resolved_socket_path()
-            .ok_or_else(|| ApiError::new("Herdr socket not available"))?;
-        let mut client = SocketClient::new(path, self.timeout);
-        client.connect().map_err(|e| ApiError::new(e.message))?;
-        self.client = Some(client);
-        self.owned_client = true;
-        Ok(())
-    }
-
-    /// Close an owned persistent socket. Injected clients are left alone
-    /// (`close`).
-    pub fn close(&mut self) {
-        if !self.owned_client {
-            return;
-        }
-        if let Some(mut c) = self.client.take() {
-            c.close();
-        }
-        self.owned_client = false;
-    }
-
     /// Invoke `method` with `params` (`call`).
     ///
-    /// Socket first. On an ambiguous transport/protocol failure the socket is
-    /// reconnected and retried **once**, but only for replay-safe reads
+    /// Socket first. An ambiguous transport/protocol failure is retried **once**
+    /// on a new connection, but only for replay-safe reads
     /// (oracle decision_2); a mutation whose bytes may have hit the wire is not
     /// resent and not CLI-fallback'd — it returns an indeterminate error. A
     /// remote RPC error is authoritative (no retry, no fallback). CLI fallback
@@ -1042,35 +997,21 @@ impl<'r> HerdrApi<'r> {
             )));
         }
 
-        // Retry once on an owned client for replay-safe reads (or any
-        // BeforeSend failure). Injected clients are never reconnected.
-        if self.owned_client && (replay_safe || !bytes_maybe_sent) {
-            self.close();
-            match self.open() {
-                Ok(()) => match self.request_socket(&name, &payload) {
-                    Ok(result) => {
-                        return Ok(ApiOutcome {
-                            ok: true,
-                            method: name,
-                            via: "socket",
-                            result,
-                            error: None,
-                        })
-                    }
-                    Err(e) => {
-                        if e.stage == ErrorStage::Remote {
-                            return Err(ApiError::new(e.message));
-                        }
-                        if e.stage == ErrorStage::AfterSend && !replay_safe {
-                            return Err(ApiError::new(format!(
-                                "{name} outcome indeterminate on retry ({})",
-                                e.message
-                            )));
-                        }
-                        socket_error_msg = e.message;
-                    }
-                },
-                Err(e) => socket_error_msg = e.0,
+        // Only a replay-safe read gets here with `bytes_maybe_sent`. Ask once
+        // more. An injected client is never reconnected.
+        if bytes_maybe_sent && self.client.is_none() {
+            match self.request_socket(&name, &payload) {
+                Ok(result) => {
+                    return Ok(ApiOutcome {
+                        ok: true,
+                        method: name,
+                        via: "socket",
+                        result,
+                        error: None,
+                    })
+                }
+                Err(e) if e.stage == ErrorStage::Remote => return Err(ApiError::new(e.message)),
+                Err(e) => socket_error_msg = e.message,
             }
         }
 
@@ -1132,7 +1073,7 @@ impl<'r> HerdrApi<'r> {
         Some(path)
     }
 
-    /// One RPC on the persistent client, or a one-shot connection
+    /// One RPC on the injected client, or on a connection of its own
     /// (`_request_socket` / `_socket_request`).
     fn request_socket(&mut self, method: &str, params: &Value) -> Result<Value, SocketError> {
         if let Some(client) = self.client.as_mut() {

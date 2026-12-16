@@ -2313,6 +2313,10 @@ fn diagnose_install() -> Value {
         "detail": api_detail,
     }));
 
+    checks.push(crate::event_stream::check_event_stream(
+        &event_stream_record_path(),
+    ));
+
     let fingerprint = state::collect_host_fingerprint(&SystemEnv);
     let fingerprint_json = doctor_fingerprint_json(&fingerprint);
     let missing = state::fingerprint_missing_fields(&fingerprint);
@@ -2905,8 +2909,7 @@ fn watch_windows_from_live_snapshot() -> Result<Vec<crate::engine::HerdrWindow>,
 }
 
 fn make_watch_pump() -> WatchPump {
-    let mut api = HerdrApi::new(None, API_TIMEOUT);
-    let _ = api.open();
+    let api = HerdrApi::new(None, API_TIMEOUT);
     crate::pump::LivePump::new(crate::pump::ApiTransport::new(Some(api)))
 }
 
@@ -2957,11 +2960,11 @@ fn watch_resync(
     Ok(())
 }
 
-fn watch_apply_event(
+fn watch_apply_events(
     m: &ArgMatches,
     live_host: Option<&mut crate::live::LiveApplyHost>,
     pump: Option<&mut WatchPump>,
-    event: Option<&Value>,
+    events: &[Value],
     event_gap: bool,
 ) -> Result<(), String> {
     if let (Some(live_host), Some(pump)) = (live_host, pump) {
@@ -2969,24 +2972,54 @@ fn watch_apply_event(
             watch_resync(live_host, pump, "event_gap")?;
             return watch_project(m);
         }
-        if let Some(event) = event {
-            let pumped = pump.handle_event(Some(event), Some(live_host));
-            if pumped.resync {
-                watch_resync(live_host, pump, &pumped.log)?;
-            }
-            return match crate::pump::watch_followup(Some(&pumped), true, false) {
-                "project" => watch_project(m),
-                "pills" => watch_sync_pills(m),
-                _ => Ok(()),
-            };
+        if events.is_empty() {
+            let _ = pump.poll(Some(live_host));
+            return Ok(());
         }
-        let _ = pump.poll(Some(live_host));
+        let pumped: Vec<_> = events
+            .iter()
+            .map(|event| pump.handle_event(Some(event), Some(live_host)))
+            .collect();
+        // One projection covers the whole batch.
+        let wants = |result: &&crate::pump::PumpResult, followup: &str| {
+            crate::pump::watch_followup(Some(result), true, false) == followup
+        };
+        if let Some(changed) = pumped.iter().find(|result| wants(result, "project")) {
+            watch_resync(live_host, pump, &changed.log)?;
+            return watch_project(m);
+        }
+        if pumped.iter().any(|result| wants(&result, "pills")) {
+            return watch_sync_pills(m);
+        }
         return Ok(());
     }
-    if event_gap || event.is_none() || tmux_parity(m) {
+    if event_gap || events.is_empty() || tmux_parity(m) {
         watch_project(m)
     } else {
         watch_sync_pills(m)
+    }
+}
+
+/// One record per Herdr socket: `watch` and `doctor` can run in different
+/// terminals, so the host fingerprint of the two may differ.
+fn event_stream_record_path() -> PathBuf {
+    let socket = std::env::var("HERDR_SOCKET_PATH")
+        .ok()
+        .filter(|socket| !socket.is_empty())
+        .unwrap_or_else(|| default_herdr_socket_path().to_string_lossy().into_owned());
+    state::state_dir(&SystemEnv).join(format!(
+        "watch-events-{}.json",
+        crate::live::endpoint_hash(&socket)
+    ))
+}
+
+fn watch_pause(duration: Duration) {
+    let deadline = std::time::Instant::now() + duration;
+    while !WATCH_STOP.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+        std::thread::sleep(
+            Duration::from_millis(250)
+                .min(deadline.saturating_duration_since(std::time::Instant::now())),
+        );
     }
 }
 
@@ -3017,10 +3050,10 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
     );
 
     let want_events = tmux_parity(m) || b(m, "events");
-    let mut event_session = want_events
-        .then(|| crate::socket::EventSession::try_open(None, wait))
-        .flatten();
-    if event_session.is_some() {
+    let mut stream = want_events.then(|| {
+        crate::event_stream::EventStream::new((!b(m, "dry-run")).then(event_stream_record_path))
+    });
+    if stream.as_mut().is_some_and(|stream| stream.refresh()) {
         eprintln!("cmux-herdr watch: holding Herdr events.subscribe session");
     }
     let mut live_host = None;
@@ -3059,43 +3092,34 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
                 watch_project(m)?;
                 initial = false;
                 last_resync = Some(std::time::Instant::now());
+                if let Some(stream) = stream.as_mut() {
+                    stream.note_refresh();
+                }
                 return Ok(());
             }
-            if want_events {
-                let event = if let Some(session) = event_session.as_mut() {
-                    session.wait(wait)
+            if let Some(stream) = stream.as_mut() {
+                let (events, lost) = if stream.is_open() {
+                    stream.wait(wait)
                 } else {
-                    let _ = crate::mirror::wait_herdr_event(interval);
-                    None
+                    watch_pause(wait);
+                    (Vec::new(), false)
                 };
-                let mut event_gap = false;
-                if event.is_none()
-                    && event_session
-                        .as_ref()
-                        .is_some_and(|session| !session.alive())
-                {
-                    if let Some(mut dead) = event_session.take() {
-                        dead.close();
-                    }
-                    event_session = crate::socket::EventSession::try_open(None, wait);
-                    event_gap = true;
-                }
-                if !event_gap
-                    && live_host.is_some()
+                let is_due = live_host.is_some()
                     && pump.is_some()
-                    && last_resync.is_some_and(|last| last.elapsed() >= periodic_resync)
-                {
-                    event_gap = true;
+                    && last_resync.is_none_or(|last| last.elapsed() >= periodic_resync);
+                let panes_changed = events.iter().any(|event| {
+                    crate::pump::classify_event(Some(event)) == crate::pump::KIND_TOPOLOGY
+                });
+                let mut event_gap = lost || is_due;
+                if event_gap || panes_changed || !stream.is_open() {
+                    event_gap |= stream.refresh();
                 }
-                watch_apply_event(
-                    m,
-                    live_host.as_mut(),
-                    pump.as_mut(),
-                    event.as_ref(),
-                    event_gap,
-                )?;
+                watch_apply_events(m, live_host.as_mut(), pump.as_mut(), &events, event_gap)?;
                 if event_gap {
                     last_resync = Some(std::time::Instant::now());
+                }
+                if event_gap || !events.is_empty() || live_host.is_none() {
+                    stream.note_refresh();
                 }
             } else {
                 watch_project(m)?;
@@ -3107,17 +3131,12 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
             Err(error) => {
                 errors.report(format!("cmux-herdr: {error}"));
                 initial = false;
+                // The change is not shown yet, so read a snapshot next time.
+                last_resync = None;
             }
         }
-        if want_events {
-            continue;
-        }
-        let deadline = std::time::Instant::now() + wait;
-        while !WATCH_STOP.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
-            std::thread::sleep(
-                Duration::from_millis(250)
-                    .min(deadline.saturating_duration_since(std::time::Instant::now())),
-            );
+        if !want_events {
+            watch_pause(wait);
         }
     }
 
@@ -3131,9 +3150,6 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
     }
     if let Some(mut pump) = pump {
         pump.close();
-    }
-    if let Some(mut session) = event_session {
-        session.close();
     }
     0
 }
