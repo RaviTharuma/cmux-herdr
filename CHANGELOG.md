@@ -7,6 +7,37 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Fixed
+
+- `watch` receives Herdr events again. Herdr 0.8 and 0.9 refused the old
+  subscription list, and the plugin quietly fell back to a resync every 15
+  seconds. It now also follows agent status, new panes and lost events.
+- Stacked and nested Herdr splits keep their shape in cmux. They used to appear
+  side by side.
+- Split ratios, tab order and focus use commands that cmux 0.65.2 has
+  (`resize-pane`, `reorder-surface`, `focus-panel`). An older cmux still gets the
+  old ones. A ratio that cmux could not set yet is tried again.
+- A second `mirror` or `watch` recognises the cmux tabs that are already there.
+- Tabs follow the order in which Herdr shows them, also after a tab moved.
+- A focus change in cmux reaches Herdr again.
+- `move-tab`, `workspace-move`, `rename-agent`, `agent-prompt`, `agent-wait`,
+  `wait-output`, `agent-view`, `release-agent`, `worktree`, `layout-apply`,
+  `send-key`, `read-pane --ansi` and `set-ratio --path` send the parameters that
+  Herdr 0.9.5 expects.
+- `focus-pane` also works on a pane without an agent.
+
+### Added
+
+- `doctor` shows whether `watch` receives Herdr events or polls, the last refusal
+  and the last refresh.
+- `release-agent --source` and `--agent`.
+
+### Changed
+
+- With `--all`, the tabs of several Herdr workspaces are now grouped by workspace
+  instead of mixed by tab number.
+- `set-ratio` keeps the ratio between 0.1 and 0.9, as Herdr and cmux do.
+
 ## [0.8.0] - 2026-10-07
 
 ### Documentation

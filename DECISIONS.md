@@ -3,7 +3,9 @@
 Locked choices for this repository, newest first.
 
 ```toon
-decisions[9]{date,choice,why}:
+decisions[11]{date,choice,why}:
+  2026-12-16,Tab order is the order of Herdr's tab list,A moved tab keeps its number
+  2026-12-16,Use an older cmux command only when cmux does not know the new one,A real failure must be reported and not hidden by the next attempt
   2026-12-16,Build only on calls stock cmux and Herdr already have,"The plugin should feel built in; no cmux fork and no imitation controls"
   2026-12-16,Keep existing viewers and commands,Released software; current users must not break
   2026-12-16,Compatibility fixes ship before the four features,The event stream and divider calls did not work against real versions

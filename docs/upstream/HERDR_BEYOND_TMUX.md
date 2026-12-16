@@ -38,7 +38,9 @@ status pills from `agent_status`, busy-close confirmation.
 
 Socket-first via `HerdrApi`. When the Unix socket is down, these verbs fall
 back to documented `herdr` CLI argv (`build_cli_argv`). `layout.apply` stays
-socket-only (no stable CLI tree passthrough).
+socket-only (no stable CLI tree passthrough), and so do `workspace-move`,
+`agent-view`, `window-title` and `clear-agent-authority`: the `herdr` CLI has
+no command for them.
 
 ## Still via `api` only (on purpose)
 

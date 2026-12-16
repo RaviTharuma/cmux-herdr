@@ -20,15 +20,15 @@ This matrix distinguishes three things: the plugin stopgap, native **sidebar** n
 | Complete initial topology | `session.snapshot` | tmux layout fetch | `pane/tab list` + layouts | Atomic snapshot | Snapshot → window mirrors |
 | Incremental topology | `events.subscribe` | `%layout-change` / `%output` | poll + optional socket wait | Event stream + resync | Events + resync |
 | Workspace rows | snapshot | session list | not a cmux workspace | Virtual nested rows | Host surface only |
-| Tab rows/order | tab numbers | one cmux tab per tmux window | `move-tab` | Virtual rows | Real cmux tabs, Herdr order |
-| Pane rows/layout | layouts + rects | Bonsplit from layout tree | layout-driven splits + `set-ratio` | Virtual rows; graphical later | Bonsplit from Herdr tree |
+| Tab rows/order | tab list order | one cmux tab per tmux window | `reorder-surface` | Virtual rows | Real cmux tabs, Herdr order |
+| Pane rows/layout | layouts + rects | Bonsplit from layout tree | layout-driven splits + `resize-pane` | Virtual rows; graphical later | Bonsplit from Herdr tree |
 | Agent rows | `agents` | n/a | status pills | Agent child/decoration | Decoration on pane chrome |
 | Focus | focused IDs | `%window-pane-changed` | `--focus` + reverse click | `nested.node.focus` | tmux-style project + send |
 | Titles/labels | tab/pane fields | window title | tab-root title | Provider labels | Window title rule |
 | Read output | `pane.read` | `%output` → surface | `attach-pane` poll | Later | Push into `TerminalPanel` |
 | Send input | `pane.send_text` / `pane.send_keys` | `send-keys` | cbreak → `pane send-text` | Later/guarded | Ghostty → `pane.send_*` |
 | Split pane | `pane.split` | `split-window` | `cmux split` from layout | Later | User split → provider |
-| Resize/layout | `pane.resize` | `resize-pane` + claim | SIGWINCH + impose `set-ratio` | Later | `RemoteHerdrImpose` + divider drag |
+| Resize/layout | `pane.resize` | `resize-pane` + claim | SIGWINCH + cmux `resize-pane` | Later | `RemoteHerdrImpose` + divider drag |
 | Close inner node | `*.close` | kill-pane | `--prune` | Later | Reconcile teardown |
 | Zoom | pane zoom flag | base vs visible layout | keep mapped viewers | n/a | Same as tmux |
 
@@ -37,7 +37,7 @@ This matrix distinguishes three things: the plugin stopgap, native **sidebar** n
 | Action | Herdr method | Native sidebar (#10045) | Native mirror (PR7) |
 |---|---|---|---|
 | Focus workspace/tab/agent | `workspace.focus` / `tab.focus` / `agent.focus` | Yes | Yes (plus Bonsplit selection) |
-| Focus neighboring pane | `pane.focus_direction` (no `pane.focus` method) | Yes | Yes |
+| Focus neighboring pane | `pane.focus_direction` or `pane.focus` | Yes | Yes |
 | Rename | `*.rename` | User-initiated | Tab title from provider |
 | Send text/keys | `pane.send_*` | Later/guarded | **Yes** |
 | Split pane | `pane.split` | Later | **Yes** |

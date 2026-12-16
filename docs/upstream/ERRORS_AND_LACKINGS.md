@@ -82,7 +82,7 @@ From [OPEN.md](../../OPEN.md) + [TMUX_PARITY.md](./TMUX_PARITY.md):
 | L-PLUGIN-SURFACE | **ceiling** | Live apply machine runs; surfaces in-memory until native `TerminalPanel` path |
 | L-PLUGIN-REATTACH | **ceiling** | No reattach model after cmux restart (local binding only) |
 | L-PLUGIN-INSTALL | **ceiling** | No Homebrew / cmux registry / signed install channel |
-| L-PLUGIN-CLI-VARIANCE | **watch** | `cmux split` / `set-ratio` / `move-tab` / `focus-surface` vary across CLI builds |
+| L-PLUGIN-CLI-VARIANCE | **watch** | cmux CLI verbs vary across builds; checked against the 0.65.2 source, older verbs are a fallback |
 
 ---
 

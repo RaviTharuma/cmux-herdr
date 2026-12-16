@@ -14,6 +14,13 @@ work[6]{order,item,branch,state}:
 
 ## Gotchas
 
+- Compatibility part 1 (events, requests, layout, cmux commands) is committed on
+  its branch. Its cmux side is proven only against `tests/fake_cmux.py`, which
+  follows the 0.65.2 source, not against a running cmux.
+- `tab.move` and `workspace.move` take the gap to insert into, not the final
+  position: `insert_index` 1 leaves the first tab where it is.
+- All Herdr tabs of a projection share one cmux pane, so the splits of several
+  Herdr tabs nest into each other in cmux.
 - A shell opened inside Herdr inherits `HERDR_SOCKET_PATH` of the live server.
   Strip `HERDR_*` and `CMUX_*` and pass a disposable endpoint in every test.
 - `HERDR_CONFIG_PATH` does not isolate Herdr; set `XDG_CONFIG_HOME` and

@@ -437,7 +437,11 @@ pub fn build_parser() -> Command {
     let move_tab = Command::new("move-tab")
         .about("Move a Herdr tab (tab.move)")
         .arg(str_arg("tab_id").required(true))
-        .arg(opt("index").value_parser(clap::value_parser!(i64)))
+        .arg(
+            opt("index")
+                .value_parser(clap::value_parser!(i64))
+                .help("Put it before the tab now at this place, counted from 0; the number of tabs puts it last"),
+        )
         .arg(opt("workspace"))
         .arg(json_flag());
     let rename_pane = Command::new("rename-pane")
@@ -541,7 +545,11 @@ pub fn build_parser() -> Command {
     let workspace_move = Command::new("workspace-move")
         .about("Move a workspace or block (workspace.move / move_block)")
         .arg(str_arg("workspace_id").required(true))
-        .arg(opt("index").value_parser(clap::value_parser!(i64)))
+        .arg(
+            opt("index")
+                .value_parser(clap::value_parser!(i64))
+                .help("Put it before the workspace now at this place, counted from 0; the number of workspaces puts it last"),
+        )
         .arg(opt("block"))
         .arg(json_flag());
     let sidebar = Command::new("sidebar")

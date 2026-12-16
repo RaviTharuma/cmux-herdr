@@ -292,9 +292,9 @@ are not release guarantees.
 
 | Herdr | cmux projection |
 |---|---|
-| Tab | cmux tab (first pane is the tab root); order follows Herdr tab numbers |
+| Tab | cmux tab (first pane is the tab root); order follows Herdr |
 | Extra panes | cmux splits from the layout tree (`horizontal` → right, `vertical` → down) |
-| Split ratios | `cmux set-ratio` from layout cell rects |
+| Split ratios | `cmux resize-pane` to the ratio Herdr reports |
 | Focused pane | matching cmux surface |
 | Pane contents | `cmux-herdr attach-pane` follower (`herdr pane read` + `pane send-text`) |
 

@@ -21,9 +21,9 @@ Legend: **Yes** in the plugin column is shipped userspace. **Yes** in the Native
 | Each inner **window/tab** → real cmux **tab** | Yes (`mirror` / `--tmux-parity`) | Virtual row only | Yes — one `RemoteHerdrWindowMirror` per Herdr tab |
 | Each inner **pane** → real **Bonsplit pane + TerminalPanel** | Extra viewer via `attach-pane` (not PTY theft) | Virtual row only | Yes — `makePanel(paneId)` like tmux |
 | Layout tree is source of truth (`horizontal` / `vertical` / leaf) | Yes (`src/layout.rs`, same JSON shape as `RemoteTmuxLayoutNode`) | Layout hints later | Yes — parse Herdr layouts into the same node type |
-| Pane create-order = DFS `paneIDsInOrder` | Yes | Snapshot order | Yes |
+| Pane create-order: outer split before the splits inside it | Yes | Snapshot order | Yes |
 | Split direction from tree (not alternate right/down) | Yes | n/a | Yes — `split-window` analogue = `pane.split` |
-| Divider **ratio** from assigned cells | `cmux set-ratio` via `RemoteHerdrImpose` fractions (tmux +1 cell) | n/a | Yes — `RemoteHerdrImpose.plan` → host `imposeDividerPlan()` |
+| Divider **ratio** | `cmux resize-pane` to the ratio in Herdr's `splits[]`; cell fractions (tmux +1 cell) when Herdr sends none | n/a | Yes — `RemoteHerdrImpose.plan` → host `imposeDividerPlan()` |
 | User **divider drag** → inner `resize-pane` | Session model only (`begin`/`resolve`/`end`); no Bonsplit owner | n/a | Yes — same drag-end → `pane.resize` round trip |
 | Feed-forward sizing (claim size, inner mux owns grid) | No one-shot claim: `pane.resize` is split-edge only; `terminal session --cols/--rows` is a live stream | n/a | Target: copy tmux `updateClientSize`; do not invent `pane.resize` cols/rows |
 | Event-driven reconcile + snapshot resync | Persistent `events.subscribe` + SessionHost pump (`watch --tmux-parity`) | `events.subscribe` | Yes — events + snapshot after gaps |
@@ -115,7 +115,7 @@ This is the plugin ceiling. Further depth is AppKit, not more Rust.
 - No Ghostty PTY theft; `attach-pane` is a second client, like `tmux attach` from another terminal. Reads/sends/resizes now use the same Unix-socket RPC as native SessionHost, then CLI fallback.
 - No true `%output` byte stream; poll `pane.read` + incremental delta when the snapshot extends. Subscribe gaps force a snapshot resync. Timeout ticks paint only (no chrome remirror).
 - No Bonsplit divider-drag → `resize-pane` (the plugin has no Bonsplit owner). Native [RaviTharuma/cmux#17](https://github.com/RaviTharuma/cmux/pull/17) owns that host path.
-- `cmux split` / `set-ratio` / `move-tab` / `focus-surface` verbs differ across cmux CLI builds; the bridge tries fallbacks and records errors.
+- cmux CLI verbs differ across builds; the bridge uses `resize-pane`, `reorder-surface` and `focus-panel`, falls back to older verbs only when cmux does not know these, and records errors.
 - The live apply machine runs `make_panel` / output / drag / focus / size / attach in-process. Surfaces are in-memory Ghostty analogues — the plugin cannot open a real `TerminalPanel`.
 
 ### Native PR7 (must copy tmux, not invent a third model)
