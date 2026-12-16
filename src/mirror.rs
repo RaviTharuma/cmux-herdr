@@ -1545,13 +1545,15 @@ fn is_workspace_shown<R: CmuxRunner>(runner: &mut R, workspace: Option<&str>) ->
     let Ok(payload) = cmux_json_with(runner, &args, workspace) else {
         return true;
     };
-    let shown = |key: &str| payload["focused"][key].as_str();
-    match (workspace, shown("workspace_id"), shown("workspace_ref")) {
-        (Some(workspace), id, reference) if id.is_some() || reference.is_some() => {
-            id == Some(workspace) || reference == Some(workspace)
-        }
-        _ => true,
-    }
+    // An index cannot be compared, so it counts as shown.
+    let Some(workspace) = workspace.filter(|handle| handle.parse::<u64>().is_err()) else {
+        return true;
+    };
+    let mut shown = ["workspace_id", "workspace_ref"]
+        .iter()
+        .filter_map(|key| payload["focused"][key].as_str())
+        .peekable();
+    shown.peek().is_none() || shown.any(|handle| handle.eq_ignore_ascii_case(workspace))
 }
 
 /// The tab command of an older cmux without `reorder-surface`.
@@ -1779,12 +1781,30 @@ fn now_seconds() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// The cmux pane that holds the mirrored tabs.
-fn tab_pane(mirrors: &Map<String, Value>) -> Option<String> {
-    mirrors
+/// The cmux pane that holds the mirrored tabs now. Stored pane ids can be from
+/// before a restart of cmux, which then quietly uses the focused pane.
+fn find_tab_pane<R: CmuxRunner>(
+    runner: &mut R,
+    mirrors: &Map<String, Value>,
+    workspace: Option<&str>,
+) -> Option<String> {
+    let roots: Vec<&str> = mirrors
         .values()
         .filter(|entry| entry["role"] == "tab-root")
-        .find_map(|entry| entry["cmux_pane_id"].as_str())
+        .filter_map(|entry| entry["cmux_surface_id"].as_str())
+        .collect();
+    if roots.is_empty() {
+        return None;
+    }
+    let args = ["tree".into(), "--id-format".into(), "both".into()];
+    let tree = cmux_json_with(runner, &args, workspace).ok()?;
+    let mut panes = Vec::new();
+    collect_cmux_panes(&tree, &mut panes);
+    panes
+        .into_iter()
+        .flatten()
+        .find(|tab| roots.iter().any(|root| has_cmux_id(tab, root)))
+        .and_then(|tab| tab["pane_id"].as_str())
         .map(str::to_string)
 }
 
@@ -1999,24 +2019,15 @@ pub fn apply_mirror_plan_with<R: CmuxRunner>(
                         split
                     } else {
                         // Next to the other tabs, not in whatever pane has the focus.
-                        let pane = tab_pane(&mirrors);
-                        let create = |runner: &mut R, pane: Option<&str>| {
-                            create_terminal_with(
-                                runner,
-                                &action.key,
-                                &action.title,
-                                &command,
-                                workspace,
-                                pane,
-                            )
-                        };
-                        match create(runner, pane.as_deref()) {
-                            // That pane is gone.
-                            Err(error) if pane.is_some() && error.0.contains("not_found") => {
-                                create(runner, None)?
-                            }
-                            created => created?,
-                        }
+                        let pane = find_tab_pane(runner, &mirrors, workspace);
+                        create_terminal_with(
+                            runner,
+                            &action.key,
+                            &action.title,
+                            &command,
+                            workspace,
+                            pane.as_deref(),
+                        )?
                     };
                     let surface = created_info
                         .get_mut("cmux_surface_id")

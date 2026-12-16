@@ -41,10 +41,14 @@ impl Projection {
     }
 
     fn mirror(&self, flags: &[&str]) -> Output {
+        self.mirror_into("workspace:1", flags)
+    }
+
+    fn mirror_into(&self, workspace: &str, flags: &[&str]) -> Output {
         let root = self.temp.path();
         let path = std::env::var("PATH").unwrap_or_default();
         Command::new(env!("CARGO_BIN_EXE_cmux-herdr"))
-            .args(["mirror", "--all", "--workspace", "workspace:1", "--json"])
+            .args(["mirror", "--all", "--workspace", workspace, "--json"])
             .args(flags)
             .env("PATH", format!("{}:{path}", root.display()))
             .env("HOME", root)
@@ -474,6 +478,63 @@ fn a_new_herdr_tab_joins_the_other_tabs() {
         .set_snapshot(snapshot(&[first, ("w1:t2", json!("p3"))]));
     run.mirror_cleanly(&[]);
     assert_eq!(run.shape(), "V0.50(p1+p3,p2)");
+}
+
+#[test]
+fn a_workspace_given_by_index_gets_focus_and_order() {
+    let tabs = |order: [&str; 2], focused: &str| {
+        let rows = order.map(|id| match id {
+            "1" => ("w1:t1", json!(["down", 0.5, "p1", "p2"])),
+            _ => ("w1:t2", json!("p3")),
+        });
+        focus(snapshot(&rows), focused)
+    };
+    let run = Projection::start(tabs(["1", "2"], "p1"));
+    for (state, shape, pane_id) in [
+        (tabs(["1", "2"], "p1"), "V0.50(p1+p3,p2)", "p1"),
+        (tabs(["2", "1"], "p2"), "V0.50(p3+p1,p2)", "p2"),
+    ] {
+        run.herdr.set_snapshot(state);
+        let report = run.mirror_into("0", &["--order", "--focus"]);
+        assert!(report.status.success(), "{report:?}");
+        assert_eq!(run.shape(), shape);
+        assert_eq!(run.focused_viewer(), pane_id);
+    }
+}
+
+#[test]
+fn a_new_tab_finds_the_others_after_a_cmux_restart() {
+    let tabs = [
+        ("w1:t1", json!("p1")),
+        ("w1:t2", json!("p2")),
+        ("w1:t3", json!("p3")),
+    ];
+    let run = Projection::start(snapshot(&tabs));
+    run.mirror_cleanly(&[]);
+    // A new cmux has new refs. Here it also has a second pane with the focus.
+    run.change_cmux(|cmux| {
+        cmux["next"] = json!(1002);
+        cmux["focused"] = json!("surface:1000");
+        cmux["tree"] = json!({"direction": "horizontal", "split": 0.5,
+            "children": ["pane:1000", "pane:1001"]});
+        cmux["surfaces"] = json!({});
+        cmux["panes"] = json!({});
+        for id in ["1000", "1001"] {
+            let surface = format!("surface:{id}");
+            cmux["surfaces"][&surface] = json!({"title": "Terminal", "command": null});
+            cmux["panes"][format!("pane:{id}")] =
+                json!({"surfaces": [surface], "selected": surface});
+        }
+    });
+    // Without --prune the old entry of p1 stays.
+    run.herdr.set_snapshot(snapshot(&tabs[1..2]));
+    run.mirror_cleanly(&[]);
+    run.change_cmux(|cmux| cmux["focused"] = json!("surface:1001"));
+    run.herdr.set_snapshot(snapshot(&tabs[1..]));
+    run.mirror_cleanly(&[]);
+    let cmux = run.cmux();
+    let viewers = cmux["panes"]["pane:1000"]["surfaces"].as_array().unwrap();
+    assert_eq!(viewers.len(), 3, "{cmux}");
 }
 
 #[test]

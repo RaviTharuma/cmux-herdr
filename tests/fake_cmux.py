@@ -85,8 +85,8 @@ class Cmux:
             "pane": list(self.state["panes"]),
             "surface": list(self.state["surfaces"]),
         }[kind]
-        for ref in known:
-            if raw in (ref, uuid(ref)):
+        for index, ref in enumerate(known):
+            if raw in (ref, uuid(ref), str(index)):
                 return ref
         raise CmuxError("not_found: %s not found" % kind.capitalize())
 
@@ -178,8 +178,9 @@ class Cmux:
             opts, rest = self.options(args, ["--type", "--pane", "--workspace", "--focus"])
             if rest:
                 raise CmuxError("new-surface: unexpected argument")
-            # Without --pane the real cmux takes the focused pane.
-            return self.new_surface(self.resolve("pane", opts["--pane"]) if "--pane" in opts else self.pane_of(s["focused"]))
+            # The real cmux takes the focused pane without --pane or for an old ref.
+            pane = next((p for p in s["panes"] if opts.get("--pane") in (p, uuid(p))), None)
+            return self.new_surface(pane or self.pane_of(s["focused"]))
         if command == "new-split":
             opts, rest = self.options(args, ["--surface", "--workspace", "--focus"])
             if len(rest) != 1 or rest[0] not in ("left", "right", "up", "down"):
