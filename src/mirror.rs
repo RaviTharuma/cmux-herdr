@@ -18,6 +18,7 @@ use serde_json::{json, Map, Value};
 use crate::api::extract_read_text;
 use crate::bridge::{self, CmdOutput};
 use crate::control::encode_named_key;
+use crate::divider::plan_divider_move;
 use crate::engine::{self, HerdrWindow, WindowMirrorState};
 use crate::handoff;
 use crate::impose::specs_with_impose_fractions;
@@ -218,17 +219,6 @@ fn truncate_chars(value: String, limit: usize) -> String {
     value.chars().take(limit).collect()
 }
 
-fn tab_number_for_sort(tab: &Tab) -> i64 {
-    match tab.raw.get("number") {
-        Some(Value::Bool(value)) => i64::from(*value),
-        Some(Value::Number(value)) if value.is_i64() || value.is_u64() => value
-            .as_i64()
-            .or_else(|| value.as_u64().and_then(|v| i64::try_from(v).ok()))
-            .unwrap_or(1_000_000_000),
-        _ => tab.number.unwrap_or(1_000_000_000),
-    }
-}
-
 /// Build the desired cmux projection from a Herdr snapshot (`desired_mirrors`).
 pub fn desired_mirrors(
     snapshot: &Snapshot,
@@ -288,18 +278,17 @@ pub fn desired_mirrors(
     }
 
     let mut ordered_tab_ids: Vec<String> = grouped.keys().cloned().collect();
-    ordered_tab_ids.sort_by(|left, right| {
-        match (
-            tabs_by_id.get(left.as_str()),
-            tabs_by_id.get(right.as_str()),
-        ) {
-            (Some(left_tab), Some(right_tab)) => tab_number_for_sort(left_tab)
-                .cmp(&tab_number_for_sort(right_tab))
-                .then_with(|| left.cmp(right)),
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
-            (None, None) => left.cmp(right),
-        }
+    // Herdr lists tabs in the order it shows them. A tab keeps its `number` when
+    // it moves, so the number does not tell the order.
+    let position_by_tab: HashMap<&str, usize> = snapshot
+        .tabs
+        .iter()
+        .enumerate()
+        .map(|(position, tab)| (tab.tab_id.as_str(), position))
+        .collect();
+    ordered_tab_ids.sort_by_key(|tab_id| {
+        let position = position_by_tab.get(tab_id.as_str()).copied();
+        (position.unwrap_or(usize::MAX), tab_id.clone())
     });
 
     let mut desired = Vec::new();
@@ -307,11 +296,13 @@ pub fn desired_mirrors(
         let mut members = grouped.remove(tab_id).unwrap_or_default();
         let tab = tabs_by_id.get(tab_id.as_str()).copied();
         let mut spec_by_id: HashMap<String, SplitSpec> = HashMap::new();
-        let mut order = Vec::new();
+        let mut order: Vec<String> = Vec::new();
         if use_layout {
             if let Some(node) = tab_layout_node(snapshot, tab_id, &members) {
-                order = node.pane_ids_in_order();
-                spec_by_id = specs_with_impose_fractions(&node)
+                let specs = specs_with_impose_fractions(&node);
+                order = node.pane_ids_in_order().into_iter().take(1).collect();
+                order.extend(specs.iter().map(|spec| spec.pane_id.clone()));
+                spec_by_id = specs
                     .into_iter()
                     .map(|spec| (spec.pane_id.clone(), spec))
                     .collect();
@@ -1327,19 +1318,36 @@ pub fn split_pane(
     split_pane_with(&mut SystemCmuxRunner, from_surface, direction, workspace)
 }
 
-fn attempt_cmux_commands<R: CmuxRunner>(
+/// True when this cmux does not have the command at all, as opposed to a command
+/// that ran and failed.
+fn is_unknown_command(error: &MirrorError) -> bool {
+    error.0.contains("Unknown command") || error.0.contains("unknown command")
+}
+
+/// Run `args`, or on an older cmux without that command the first of `older`
+/// that works.
+fn run_or_fall_back<R: CmuxRunner>(
     runner: &mut R,
-    attempts: Vec<Vec<String>>,
+    args: Vec<String>,
+    older: Vec<Vec<String>>,
     workspace: Option<&str>,
 ) -> Result<(), MirrorError> {
-    let mut last = None;
-    for args in attempts {
+    let Err(mut failure) = cmux_json_with(runner, &args, workspace) else {
+        return Ok(());
+    };
+    if !is_unknown_command(&failure) {
+        return Err(failure);
+    }
+    for args in older {
         match cmux_json_with(runner, &args, workspace) {
             Ok(_) => return Ok(()),
-            Err(error) => last = Some(error),
+            Err(error) if is_unknown_command(&failure) && !is_unknown_command(&error) => {
+                failure = error;
+            }
+            Err(_) => {}
         }
     }
-    Err(last.unwrap_or_else(|| MirrorError("no cmux command attempts".to_string())))
+    Err(failure)
 }
 
 fn rename_surface_with<R: CmuxRunner>(
@@ -1348,16 +1356,17 @@ fn rename_surface_with<R: CmuxRunner>(
     title: &str,
     workspace: Option<&str>,
 ) -> Result<(), MirrorError> {
-    attempt_cmux_commands(
+    cmux_json_with(
         runner,
-        vec![vec![
+        &[
             "rename-tab".into(),
             "--surface".into(),
             surface.into(),
             format!("--title={title}"),
-        ]],
+        ],
         workspace,
     )
+    .map(drop)
 }
 
 pub fn rename_surface(
@@ -1373,83 +1382,122 @@ fn close_surface_with<R: CmuxRunner>(
     surface: &str,
     workspace: Option<&str>,
 ) -> Result<(), MirrorError> {
-    attempt_cmux_commands(
+    cmux_json_with(
         runner,
-        vec![vec![
-            "close-surface".into(),
-            "--surface".into(),
-            surface.into(),
-        ]],
+        &["close-surface".into(), "--surface".into(), surface.into()],
         workspace,
     )
+    .map(drop)
 }
 
 pub fn close_surface(surface: &str, workspace: Option<&str>) -> Result<(), MirrorError> {
     close_surface_with(&mut SystemCmuxRunner, surface, workspace)
 }
 
+/// Bring the divider in front of `surface` to `ratio`. False when cmux cannot
+/// place it yet, so that a later run tries again.
 fn set_split_ratio_with<R: CmuxRunner>(
     runner: &mut R,
     surface: &str,
     ratio: f64,
     workspace: Option<&str>,
+) -> Result<bool, MirrorError> {
+    // Herdr and cmux both stop a divider at these bounds.
+    let ratio = ratio.clamp(0.1, 0.9);
+    let read = |runner: &mut R, command: &str| {
+        cmux_json_with(
+            runner,
+            &[command.into(), "--id-format".into(), "both".into()],
+            workspace,
+        )
+    };
+    let listing = match read(runner, "list-panes") {
+        Ok(listing) => listing,
+        Err(error) if is_unknown_command(&error) => {
+            return set_older_split_ratio(runner, surface, ratio, workspace).map(|()| true);
+        }
+        Err(error) => return Err(error),
+    };
+    let tree = read(runner, "tree")?;
+    let Some(args) = plan_divider_move(&tree, &listing, surface, ratio) else {
+        return Ok(false);
+    };
+    if !args.is_empty() {
+        cmux_json_with(runner, &args, workspace)?;
+    }
+    Ok(true)
+}
+
+/// The ratio commands that cmux 0.65.2 does not have.
+fn set_older_split_ratio<R: CmuxRunner>(
+    runner: &mut R,
+    surface: &str,
+    ratio: f64,
+    workspace: Option<&str>,
 ) -> Result<(), MirrorError> {
-    let ratio = format!("{:.4}", ratio.clamp(0.05, 0.95));
-    attempt_cmux_commands(
+    let ratio = format!("{ratio:.4}");
+    let with_flags = |command: &str| {
+        ["", "--pane", surface, "--ratio", &ratio]
+            .iter()
+            .map(|arg| if arg.is_empty() { command } else { arg }.to_string())
+            .collect::<Vec<String>>()
+    };
+    run_or_fall_back(
         runner,
+        with_flags("set-ratio"),
         vec![
-            vec![
-                "set-ratio".into(),
-                "--pane".into(),
-                surface.into(),
-                "--ratio".into(),
-                ratio.clone(),
-            ],
-            vec![
-                "set-split-ratio".into(),
-                "--pane".into(),
-                surface.into(),
-                "--ratio".into(),
-                ratio.clone(),
-            ],
+            with_flags("set-split-ratio"),
             vec!["set-ratio".into(), surface.into(), ratio.clone()],
-            vec![
-                "apply-layout".into(),
-                "--pane".into(),
-                surface.into(),
-                "--ratio".into(),
-                ratio,
-            ],
+            with_flags("apply-layout"),
         ],
         workspace,
     )
 }
 
-pub fn set_split_ratio(
-    surface: &str,
-    ratio: f64,
+/// Put the cmux tabs of the Herdr tabs in this order. A tab that a person moved
+/// to another cmux pane stays there.
+fn order_tabs_with<R: CmuxRunner>(
+    runner: &mut R,
+    surfaces: &[String],
     workspace: Option<&str>,
 ) -> Result<(), MirrorError> {
-    set_split_ratio_with(&mut SystemCmuxRunner, surface, ratio, workspace)
+    for (index, surface) in surfaces.iter().enumerate() {
+        for before in surfaces[..index].iter().rev() {
+            let args = [
+                "reorder-surface".into(),
+                "--surface".into(),
+                surface.clone(),
+                "--after".into(),
+                before.clone(),
+            ];
+            match cmux_json_with(runner, &args, workspace) {
+                Ok(_) => break,
+                Err(error) if error.0.contains("must be in the same pane") => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(())
 }
 
-fn move_tab_with<R: CmuxRunner>(
+/// The tab command of an older cmux without `reorder-surface`.
+fn move_older_tab<R: CmuxRunner>(
     runner: &mut R,
     surface: &str,
     index: i64,
     workspace: Option<&str>,
 ) -> Result<(), MirrorError> {
     let index = index.max(0).to_string();
-    attempt_cmux_commands(
+    run_or_fall_back(
         runner,
         vec![
-            vec![
-                "move-tab".into(),
-                "--surface".into(),
-                surface.into(),
-                "--index".into(),
-                index.clone(),
-            ],
+            "move-tab".into(),
+            "--surface".into(),
+            surface.into(),
+            "--index".into(),
+            index.clone(),
+        ],
+        vec![
             vec!["move-tab".into(), surface.into(), index.clone()],
             vec![
                 "move-tab".into(),
@@ -1463,17 +1511,14 @@ fn move_tab_with<R: CmuxRunner>(
     )
 }
 
-pub fn move_tab(surface: &str, index: i64, workspace: Option<&str>) -> Result<(), MirrorError> {
-    move_tab_with(&mut SystemCmuxRunner, surface, index, workspace)
-}
-
 fn focus_surface_with<R: CmuxRunner>(
     runner: &mut R,
     surface: &str,
     workspace: Option<&str>,
 ) -> Result<(), MirrorError> {
-    attempt_cmux_commands(
+    run_or_fall_back(
         runner,
+        vec!["focus-panel".into(), "--panel".into(), surface.into()],
         vec![
             vec!["focus-surface".into(), surface.into()],
             vec!["select-pane".into(), surface.into()],
@@ -1484,17 +1529,13 @@ fn focus_surface_with<R: CmuxRunner>(
     )
 }
 
-pub fn focus_surface(surface: &str, workspace: Option<&str>) -> Result<(), MirrorError> {
-    focus_surface_with(&mut SystemCmuxRunner, surface, workspace)
-}
-
 fn collect_ids(node: &Value, found: &mut HashSet<String>) {
     match node {
         Value::Object(object) => {
             for (key, value) in object {
                 if matches!(
                     key.as_str(),
-                    "surface_id" | "surface_ref" | "id" | "terminal_id" | "pane_id"
+                    "surface_id" | "surface_ref" | "id" | "ref" | "terminal_id" | "pane_id"
                 ) {
                     if let Some(text) = value.as_str().filter(|text| !text.is_empty()) {
                         found.insert(text.to_string());
@@ -1514,6 +1555,12 @@ pub fn list_live_surface_ids_with<R: CmuxRunner>(
     workspace: Option<&str>,
 ) -> Option<HashSet<String>> {
     for args in [
+        // A mirror may have stored either form of an id.
+        vec![
+            "tree".to_string(),
+            "--id-format".to_string(),
+            "both".to_string(),
+        ],
         vec!["tree".to_string()],
         vec!["list-terminals".to_string()],
         vec![
@@ -1658,6 +1705,27 @@ fn now_seconds() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// The surfaces of the planned tab roots in Herdr's tab order.
+fn root_surfaces(plan: &MirrorPlan, mirrors: &Map<String, Value>) -> Vec<String> {
+    let mut roots: Vec<&MirrorAction> = plan
+        .actions
+        .iter()
+        .filter(|action| action.role == "tab-root")
+        .filter(|action| matches!(action.op.as_str(), "keep" | "rename" | "create_tab"))
+        .collect();
+    roots.sort_by_key(|action| action.tab_index);
+    roots
+        .iter()
+        .filter_map(|action| {
+            mirrors
+                .get(&action.pane_id)?
+                .get("cmux_surface_id")?
+                .as_str()
+        })
+        .map(str::to_string)
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn apply_mirror_plan_with<R: CmuxRunner>(
     plan: &MirrorPlan,
@@ -1683,6 +1751,7 @@ pub fn apply_mirror_plan_with<R: CmuxRunner>(
     let mut moved = Vec::new();
     let mut focused = Vec::new();
     let mut errors = Vec::new();
+    let mut tab_order: Option<Result<(), MirrorError>> = None;
     let mut tab_root_surface = HashMap::new();
     for entry in mirrors.values().filter_map(Value::as_object) {
         if entry.get("role").and_then(Value::as_str) == Some("tab-root") {
@@ -1734,11 +1803,12 @@ pub fn apply_mirror_plan_with<R: CmuxRunner>(
                     if let (Some(surface), Some(ratio)) =
                         (action.surface_id.as_deref(), action.ratio)
                     {
-                        set_split_ratio_with(runner, surface, ratio, workspace)?;
-                        mirrors
-                            .entry(action.pane_id.clone())
-                            .or_insert_with(|| json!({}))["split_ratio"] = json!(ratio);
-                        ratios.push(action.pane_id.clone());
+                        if set_split_ratio_with(runner, surface, ratio, workspace)? {
+                            mirrors
+                                .entry(action.pane_id.clone())
+                                .or_insert_with(|| json!({}))["split_ratio"] = json!(ratio);
+                            ratios.push(action.pane_id.clone());
+                        }
                     }
                 }
                 "move_tab" => {
@@ -1751,7 +1821,17 @@ pub fn apply_mirror_plan_with<R: CmuxRunner>(
                                 .map(str::to_string)
                         });
                         if let Some(surface) = surface {
-                            move_tab_with(runner, &surface, index, workspace)?;
+                            // One pass sorts every tab, also the ones that kept their index.
+                            let order = tab_order.get_or_insert_with(|| {
+                                let surfaces = root_surfaces(plan, &mirrors);
+                                order_tabs_with(runner, &surfaces, workspace)
+                            });
+                            match order {
+                                Err(error) if is_unknown_command(error) => {
+                                    move_older_tab(runner, &surface, index, workspace)?;
+                                }
+                                order => order.clone()?,
+                            }
                             mirrors
                                 .entry(action.pane_id.clone())
                                 .or_insert_with(|| json!({}))["tab_index"] = json!(index);
@@ -1847,7 +1927,7 @@ pub fn apply_mirror_plan_with<R: CmuxRunner>(
                         "cmux_surface_id": surface,
                         "cmux_pane_id": created_info.get("cmux_pane_id").cloned().unwrap_or(Value::Null),
                         "split_direction": action.split_direction,
-                        "split_ratio": action.ratio,
+                        "split_ratio": Value::Null,
                         "split_from_pane_id": action.split_from_pane_id,
                         "tab_index": action.tab_index,
                         "focused": false,
@@ -1867,7 +1947,12 @@ pub fn apply_mirror_plan_with<R: CmuxRunner>(
                     if action.op == "create_split" {
                         if let (Some(surface), Some(ratio)) = (surface.as_deref(), action.ratio) {
                             match set_split_ratio_with(runner, surface, ratio, workspace) {
-                                Ok(()) => ratios.push(action.pane_id.clone()),
+                                Ok(true) => {
+                                    mirrors.get_mut(&action.pane_id).unwrap()["split_ratio"] =
+                                        json!(ratio);
+                                    ratios.push(action.pane_id.clone());
+                                }
+                                Ok(false) => {}
                                 Err(error) => {
                                     errors.push(format!("set_ratio {}: {error}", action.pane_id))
                                 }
@@ -1970,36 +2055,42 @@ pub fn resolve_cmux_workspace(explicit: Option<&str>) -> Option<String> {
     resolve_cmux_workspace_with(&mut SystemCmuxRunner, &SystemEnv, explicit)
 }
 
-fn focused_surface_with<R: CmuxRunner>(runner: &mut R, workspace: Option<&str>) -> Option<String> {
+/// Every id of the surface that has the focus in cmux, as UUID and as ref.
+fn focused_surface_ids<R: CmuxRunner>(runner: &mut R, workspace: Option<&str>) -> HashSet<String> {
+    let mut found = HashSet::new();
     for args in [
-        vec!["identify".to_string(), "--json".to_string()],
-        vec!["focused".to_string(), "--json".to_string()],
-        vec!["identify".to_string()],
+        vec!["identify", "--id-format", "both"],
+        vec!["identify"],
+        vec!["focused"],
     ] {
+        let args: Vec<String> = args.into_iter().map(str::to_string).collect();
         if let Ok(payload) = cmux_json_with(runner, &args, workspace) {
-            if let Some(surface) = extract_cmux_id(
-                &payload,
-                &["surface_id", "surface_ref", "focused_surface_id", "id"],
-            ) {
-                return Some(surface);
+            // `caller` is the surface this command runs in, not the focused one.
+            let focused = payload.get("focused").unwrap_or(&payload);
+            for key in ["surface_id", "surface_ref", "focused_surface_id", "id"] {
+                let id = focused.get(key).and_then(Value::as_str);
+                found.extend(id.filter(|id| !id.is_empty()).map(str::to_string));
+            }
+            if !found.is_empty() {
+                break;
             }
         }
     }
-    None
+    found
 }
 
 pub fn sync_focus_from_cmux(
     mirrors: &mut Value,
     workspace: Option<&str>,
 ) -> Result<(), MirrorError> {
-    let Some(surface) = focused_surface_with(&mut SystemCmuxRunner, workspace) else {
-        return Ok(());
-    };
+    let focused = focused_surface_ids(&mut SystemCmuxRunner, workspace);
     let Some(entries) = mirrors.as_object_mut() else {
         return Ok(());
     };
     let selected = entries.iter().find_map(|(pane_id, entry)| {
-        (entry.get("cmux_surface_id").and_then(Value::as_str) == Some(surface.as_str()))
+        let surface = entry.get("cmux_surface_id").and_then(Value::as_str);
+        surface
+            .is_some_and(|surface| focused.contains(surface))
             .then(|| (pane_id.clone(), truthy(entry.get("focused"))))
     });
     let Some((pane_id, already_focused)) = selected else {

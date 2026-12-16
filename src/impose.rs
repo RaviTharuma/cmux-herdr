@@ -390,7 +390,9 @@ pub fn binary_tree(
             });
         }
     } else {
-        fraction = divider_fraction(first_span, &rest_spans);
+        fraction = node
+            .ratio
+            .unwrap_or_else(|| divider_fraction(first_span, &rest_spans));
     }
 
     let rest_node = if rest.len() == 1 {
@@ -433,6 +435,7 @@ fn _combine(children: &[LayoutNode], horizontal: bool) -> LayoutNode {
             width: (right - min_x).max(1),
             height: (bottom - min_y).max(1),
         },
+        ratio: None,
     }
 }
 

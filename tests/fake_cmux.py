@@ -6,6 +6,7 @@ with the text and exit code of the real tool. Shapes and resize arithmetic
 follow the cmux v0.65.2 source. State: $FAKE_CMUX_STATE (JSON), calls:
 $FAKE_CMUX_LOG. A state with "old": true plays a cmux without rpc pane.resize,
 reorder-surface and focus-panel, but with the commands the plugin used before.
+"fail" lists commands that exist but fail.
 """
 import fcntl
 import json
@@ -167,6 +168,8 @@ class Cmux:
 
     def run(self, command, args):
         s = self.state
+        if command in s.get("fail", []):
+            raise CmuxError("internal_error: %s failed" % command)
         if command == "new-surface":
             opts, rest = self.options(args, ["--type", "--pane", "--workspace", "--focus"])
             if rest:
@@ -222,7 +225,8 @@ class Cmux:
             return both("surface", s["focused"])
         if command == "tree":
             self.options(args, ["--workspace", "--window"], ["--all"])
-            return {"windows": [{"id": uuid("window:1"), "ref": "window:1", "workspaces": [self.workspace_node()]}]}
+            path = dict(both("surface", s["focused"]), **both("workspace", s["workspace"]))
+            return {"active": path, "caller": None, "windows": [{"id": uuid("window:1"), "ref": "window:1", "workspaces": [self.workspace_node()]}]}
         if command == "list-panes":
             self.options(args, ["--workspace"])
             frames = self.frames()
