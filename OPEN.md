@@ -5,15 +5,15 @@ cmux source patch. Native first-class nested topology is tracked upstream; this
 file records what the plugin does **not** claim to solve, and what is still
 open on each path.
 
-As of **2026-08-26** (errors/lackings freeze live).
+As of **2026-12-16**. The errors/lackings freeze is from 2026-08-19.
 
 ## Live upstream artifacts
 
 | Artifact | URL | Status |
 |---|---|---|
-| Native MVP PR (hidden `__herdr-compat` dispatcher) | https://github.com/manaflow-ai/cmux/pull/8736 | Open; CR **0**/14; tip `57a3fda07eb7`; Austin pushed four follow-up fixes; now conflicts with newer `main` — maintainer-owned refresh/review pending |
-| Nested topology Herdr v1 PR | https://github.com/manaflow-ai/cmux/pull/10045 | Open; CR **0**/173; tip `44a3e25eae7e`; current and mergeable — maintainer review/merge permission required |
-| Full nested-topology design issue | https://github.com/manaflow-ai/cmux/issues/8737 | Open (native work on cmux fork / #10045) |
+| Native MVP PR (hidden `__herdr-compat` dispatcher) | https://github.com/manaflow-ai/cmux/pull/8736 | Closed on 2026-09-24 without a merge |
+| Nested topology Herdr v1 PR | https://github.com/manaflow-ai/cmux/pull/10045 | Closed on 2026-09-24 without a merge |
+| Full nested-topology design issue | https://github.com/manaflow-ai/cmux/issues/8737 | Closed on 2026-09-02 |
 | Community poll (native Herdr vs plugin) | https://github.com/manaflow-ai/cmux/discussions/10106 | Open; **1 upvote / 0 comments** |
 | Errors & lackings freeze | [docs/upstream/ERRORS_AND_LACKINGS.md](./docs/upstream/ERRORS_AND_LACKINGS.md) | Freeze `freeze-2026-08-19T065836Z` |
 | Herdr beyond tmux | [docs/upstream/HERDR_BEYOND_TMUX.md](./docs/upstream/HERDR_BEYOND_TMUX.md) | Agent/worktree/manifest CLI (no tmux analogue) |
@@ -49,7 +49,8 @@ Cross-links: PR and issue reference each other; both point back here as the fall
 1. **No Ghostty PTY theft.**
    `mirror --tmux-parity` creates extra cmux tabs/splits that *follow* Herdr
    panes via `attach-pane` (poll `herdr pane read`, forward `pane send-text`).
-   SIGWINCH cannot claim the inner grid (`pane.resize` is split-edge only).
+   A viewer does not resize the Herdr pane. `herdr terminal session control`
+   could, but it changes the pane under an open Herdr window.
    It does not insert Herdr PTYs into Bonsplit the way native
    `ssh-tmux` / PR7 `RemoteHerdrWindowMirror` does. See
    [docs/upstream/TMUX_PARITY.md](./docs/upstream/TMUX_PARITY.md).
@@ -71,7 +72,7 @@ Cross-links: PR and issue reference each other; both point back here as the fall
    Status pills are still a flat projection onto one outer workspace per host fingerprint.
    Multi-window / multi-surface Herdr hosts keep distinct `parent-<fingerprint>.json`
    bindings (issue [#2](https://github.com/RaviTharuma/cmux-herdr/issues/2)); full nested
-   hierarchy remains [#8737](https://github.com/manaflow-ai/cmux/issues/8737).
+   hierarchy was proposed in [#8737](https://github.com/manaflow-ai/cmux/issues/8737), now closed.
 
 5. **Install is the official cmux plugin manager.**
    Users run `cmux-tui sidebar plugin install` / `use` / `update` / `remove`.
@@ -88,10 +89,8 @@ Cross-links: PR and issue reference each other; both point back here as the fall
    names in status pills; it does not write them.
 
 8. **Hidden compat dispatcher ≠ native parity.**
-   PR [#8736](https://github.com/manaflow-ai/cmux/pull/8736) only adds
-   `cmux __herdr-compat …` aliases that `exec` into Herdr. It does **not** connect to the
-   Herdr socket from cmux, import nested topology, or render virtual descendants.
-   Do not treat MVP merge as “native parity done.”
+   PR [#8736](https://github.com/manaflow-ai/cmux/pull/8736) only proposed
+   `cmux __herdr-compat …` aliases that `exec` into Herdr. It was closed without a merge.
 
 ## Open work by path
 
@@ -114,7 +113,7 @@ Cross-links: PR and issue reference each other; both point back here as the fall
       provide `watch --tmux-parity` (zoom/close/structure version/sizing/output
       delta). Remaining plugin gap is PTY theft / divider-drag (native PR7).
 - [x] **tmux-parity plugin:** `mirror --tmux-parity` / `watch --tmux-parity` —
-      layout tree, ratios, tab order, focus, prune, attach cbreak/SIGWINCH/ANSI.
+      layout tree, ratios, tab order, focus, prune, attach key mode/ANSI.
       `watch --tmux-parity` attaches on start and detaches on stop.
 - [x] CLI `attach` / `detach` / `restore` / `send-key` / `observe` for the
       live apply host. Detach never calls `server.stop`.
@@ -139,7 +138,7 @@ Cross-links: PR and issue reference each other; both point back here as the fall
       `notify` / `wait-output`.
 - [x] **SessionHost watch ceiling**: subscribe gap → snapshot resync;
       timeout poll does not remirror; `attach-pane` I/O is socket-first
-      (`pane.read` / `pane.send_*` / `pane.resize`). Snapshot uses the
+      (`pane.read` / `pane.send_*`). Snapshot uses the
       shared HerdrApi session. This is as far as userspace can go without
       Ghostty PTY theft / a live Bonsplit controller.
 - [x] Native-title lock + diff-before-write (`lock-title` / `unlock-title`,
@@ -149,13 +148,13 @@ Cross-links: PR and issue reference each other; both point back here as the fall
 - [x] Mirror / `--tmux-parity` yields when native attachment is live (same single-writer
       rule as status pills).
 - [x] Engine-owned reconcile drives `mirror_to_cmux` (no dual DesiredMirror/engine drift).
-- [x] Single size-claim writer (no per-viewer SIGWINCH resize war).
+- [x] No viewer resizes a Herdr pane, so viewers cannot fight over its size.
 - [x] Fail-closed layout application (no orphan-tab fallback on split failure).
 - [x] Socket-first snapshot for `watch --tmux-parity` (CLI fan-out only on socket drop).
 - [x] **Bonsplit impose planner** (`src/impose.rs`, Swift twin
       `RemoteHerdrImpose`): tmux +1 divider-cell fractions, targeted leaf
       expand/remove, `plan(w) <= w`, divider-drag hold/resolve. Plugin applies
-      fractions via `set-ratio`.
+      fractions via `cmux resize-pane`.
 - [x] **Herdr-beyond-tmux CLI**: `agent-explain`, `agent-view`, `process-info`,
       `release-agent`, `clear-agent-authority`, `window-title`, `layout-apply`,
       `manifests`, `worktree`, `workspace-move` — see
@@ -172,11 +171,10 @@ Cross-links: PR and issue reference each other; both point back here as the fall
       session create/close/reorder verbs. Native twins stay off #10045 until
       that PR's review is idle.
 
-### B. Native MVP PR (#8736) — open, merge UNSTABLE
+### B. Native MVP PR (#8736) — closed without a merge
 
-Owned on the native cmux fork / worktree `cmux-herdr-native`, not in this plugin repo.
-As of 2026-08-23 the PR tip is **open**, CR threads **0**, `mergeStateStatus=UNSTABLE` (hidden `__herdr-compat`).
-Needs maintainer approving review / merge — not more missing-PATH work.
+The hidden `__herdr-compat` dispatcher was closed on 2026-09-24. The table keeps
+what its last tip contained.
 
 | Review item | Status on PR tip |
 |---|---|
@@ -189,14 +187,13 @@ Needs maintainer approving review / merge — not more missing-PATH work.
 | Missing-`herdr`-on-PATH hermetic test | **Done** (plugin issue [#5](https://github.com/RaviTharuma/cmux-herdr/issues/5) closed in docs) |
 | Commit + push of polish | Done on tip |
 
-Remaining for that PR is maintainer review / merge — not more missing-PATH work.
+### C. Full native parity (#8737) — closed upstream
 
-### C. Full native parity (#8737) — long pole
+The design issue and the pull request below are closed; nothing of them is in
+cmux. Two native layers were proposed (do not collapse them):
 
-Two native layers (do not collapse them):
-
-1. **Sidebar nested topology** — [PR #10045](https://github.com/manaflow-ai/cmux/pull/10045) (open and mergeable; tip `44a3e25eae7e`). Virtual rows + `nested.node.focus` + PR7 host mirror on tip. **Not** full ssh-tmux until dogfood/acceptance closes.
-2. **Window mirror (PR7)** — live AppKit host is on `#10045` tip (`RemoteHerdrWindowMirrorHost*`); earlier fork drafts #12–#18 are closed. Plugin `--tmux-parity` is the
+1. **Sidebar nested topology** — [PR #10045](https://github.com/manaflow-ai/cmux/pull/10045) (closed without a merge; last tip `44a3e25eae7e`). Virtual rows + `nested.node.focus` + PR7 host mirror on tip. **Not** full ssh-tmux until dogfood/acceptance closes.
+2. **Window mirror (PR7)** — a live AppKit host is on the last `#10045` tip (`RemoteHerdrWindowMirrorHost*`); earlier fork drafts #12–#18 are closed. Plugin `--tmux-parity` is the
    userspace stand-in and is at ceiling: socket RPC + SessionHost pump +
    attach-pane followers. Remaining depth is Ghostty `TerminalPanel` /
    Bonsplit ownership, which this repo cannot do.
@@ -210,7 +207,6 @@ Matrix: [docs/upstream/TMUX_PARITY.md](./docs/upstream/TMUX_PARITY.md).
 | Track | Owner | Do not thrash |
 |---|---|---|
 | Plugin + dual-path design | This repository | — |
-| PR #8736 polish / land | Native cmux fork | Review-only from this plugin unless asked |
 | Issue #8737 design | Native cmux fork | No Swift implementation in this repo |
 | Herdr chat/task titles | Herdr title tracks | This plugin only *reads* titles |
 

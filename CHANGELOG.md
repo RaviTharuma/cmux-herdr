@@ -7,6 +7,84 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+The cmux side of these changes was checked with a simulated cmux and with a
+modified, isolated copy of cmux 0.65.2, not with the untouched app.
+
+### Fixed
+
+- `watch` receives Herdr events again. Herdr 0.8 and 0.9 refused the old
+  subscription list, and the plugin quietly fell back to a resync every 15
+  seconds. It now also follows agent status, new panes and lost events.
+- Stacked and nested Herdr splits keep their shape in cmux. They used to appear
+  side by side.
+- Split ratios, tab order and focus use commands that cmux 0.65.2 has
+  (`resize-pane`, `reorder-surface`, `focus-panel`). The ratio and
+  tab order commands used before exist in no released cmux. A ratio that cmux could not set yet is tried again, and a
+  divider that now runs in the other direction stays where it is.
+- A second `mirror` or `watch` recognises the cmux tabs that are already there.
+- Tabs follow the order in which Herdr shows them, also after a tab moved.
+- A focus change in cmux reaches Herdr again. Starting a viewer, opening a tab in
+  the background, sorting tabs or a mirror in the background no longer moves the
+  focus. A Herdr focus that cmux cannot show yet is not undone.
+- The cmux tab of a closed Herdr pane goes away. cmux 0.65.2 asks for
+  confirmation while the viewer still runs. The plugin now looks first, and a tab
+  that no longer runs its viewer stays open and is reported once. That includes
+  the plain shells that cmux shows in place of the viewers after a restart. An
+  entry from before a restart of cmux no longer closes a new viewer that got the
+  same short id.
+- `mirror --prune` and `watch` close no viewer when Herdr answers without a usable
+  pane list. When Herdr says that it is empty, the viewers close only when a later
+  run finds the same. `mirror` exits with 1 until then.
+- A new Herdr tab opens next to the other mirrored tabs, not in whichever cmux
+  pane has the focus, also after Herdr closed the first pane of a tab.
+- `move-tab`, `workspace-move`, `rename-agent`, `agent-prompt`, `agent-wait`,
+  `wait-output`, `agent-view`, `release-agent`, `worktree`, `layout-apply`,
+  `send-key`, `read-pane --ansi` and `set-ratio --path` send the parameters that
+  Herdr 0.9.5 expects.
+- `set-ratio --path` refuses a number other than 0 or 1. It used to take the
+  second child.
+- `focus-pane` also works on a pane without an agent.
+- Viewers that `mirror` and `watch` open talk to the Herdr server they were opened
+  for. They used to talk to the default server, so with a named Herdr session a
+  viewer could show and type into the wrong pane. The next `mirror` starts the
+  viewers of an older version again in place, when they belong to such a session.
+- Text and keys that Herdr did not confirm are not sent a second time. The viewer
+  shows `delivery uncertain`.
+- The viewer sends every key at once instead of a line at a time, and Enter
+  arrives as Enter. Pasted emoji stay intact.
+- On macOS the viewer shows new output without waiting for a key press.
+- The terminal gets its normal mode back after Ctrl-C or an error, and keys typed
+  for a pane that is gone do not reach your shell.
+- `worktree remove` finds a worktree through a symbolic link or with a slash at the
+  end, and `workspace-move --block --index` counts like `--index` alone.
+- An unknown or ambiguous `--session` is an error in `attach`, `restore`,
+  `detach`, `sessions` and `observe`. A wrong `--socket` no longer falls back to
+  another server.
+- The Dock actions of `rail` run as they are written.
+
+### Added
+
+- `doctor` shows whether `watch` receives Herdr events or polls, the last refusal
+  and the last refresh.
+- `release-agent --source` and `--agent`.
+- `--socket PATH` works with every command.
+- `e2e/live.sh` checks the plugin against a real Herdr server of its own.
+
+### Changed
+
+- With `--all`, the tabs of several Herdr workspaces are now grouped by workspace
+  instead of mixed by tab number.
+- `mirror --focus` and `watch` move the cmux focus only while you are in a viewer.
+  In a terminal of your own you are not interrupted.
+- `layout-apply --tab` needs `--force`. Herdr closes every pane of that tab, with
+  the programs in them, and opens new ones.
+- `set-ratio` keeps the ratio between 0.1 and 0.9, as Herdr and cmux do.
+- Outside a Herdr pane, a command that changes Herdr needs `--socket` or
+  `HERDR_SOCKET_PATH`. It used to pick the default server. Commands that only read
+  still do.
+- `attach-pane --no-resize` is accepted and has no effect. The viewer never
+  resized the Herdr pane.
+
 ## [0.8.0] - 2026-10-07
 
 ### Documentation

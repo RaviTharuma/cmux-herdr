@@ -1,0 +1,510 @@
+//! Fakes that refuse what the real tools refuse.
+//!
+//! [`FakeHerdr`] follows Herdr 0.9.5: it checks every request against the
+//! official request schema (`tests/herdr_0_9_5_requests.json`), answers one
+//! request per connection and sends global events with underscore names. It is
+//! stricter than Herdr on one point: Herdr ignores an unknown field, the fake
+//! rejects it, because an ignored field is how a wrong parameter stays hidden.
+//! [`install_fake_cmux`] writes a stateful cmux 0.65.2 (`tests/fake_cmux.py`).
+#![allow(dead_code)]
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Map, Value};
+
+const REQUESTS: &str = include_str!("../herdr_0_9_5_requests.json");
+
+struct Subscriber {
+    stream: UnixStream,
+    kinds: HashSet<String>,
+    /// Panes with a scoped `pane.agent_status_changed` subscription.
+    status_panes: HashSet<String>,
+}
+
+struct HerdrState {
+    snapshot: Value,
+    requests: Vec<Value>,
+    subscribers: Vec<Subscriber>,
+    subscription_error: Option<(String, String)>,
+    /// A pane that closed after `pane.list` and before `events.subscribe`.
+    forgotten_pane: Option<String>,
+    reply_delay: Duration,
+    /// Herdr 0.8.x answers an unreadable request with an empty id.
+    empty_error_ids: bool,
+    /// What `pane.read` returns.
+    pane_text: String,
+    /// Methods that Herdr carries out without an answer.
+    lost_replies: HashSet<String>,
+    /// Methods that Herdr refuses, with code and message.
+    refusals: HashMap<String, (String, String)>,
+}
+
+/// A Unix socket that behaves like the Herdr 0.9.5 API.
+pub struct FakeHerdr {
+    state: Arc<Mutex<HerdrState>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl FakeHerdr {
+    pub fn start(path: &Path, snapshot: Value) -> Self {
+        let listener = UnixListener::bind(path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let state = Arc::new(Mutex::new(HerdrState {
+            snapshot,
+            requests: Vec::new(),
+            subscribers: Vec::new(),
+            subscription_error: None,
+            forgotten_pane: None,
+            reply_delay: Duration::ZERO,
+            empty_error_ids: false,
+            pane_text: "watch frame".into(),
+            lost_replies: HashSet::new(),
+            refusals: HashMap::new(),
+        }));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let (state, stop) = (Arc::clone(&state), Arc::clone(&stop));
+            thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let state = Arc::clone(&state);
+                            thread::spawn(move || answer_one_request(stream, &state));
+                        }
+                        Err(_) => thread::sleep(Duration::from_millis(5)),
+                    }
+                }
+            })
+        };
+        Self {
+            state,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, HerdrState> {
+        self.state.lock().unwrap()
+    }
+
+    pub fn set_snapshot(&self, snapshot: Value) {
+        self.state().snapshot = snapshot;
+    }
+
+    pub fn reject_subscriptions(&self, error: Option<(&str, &str)>) {
+        self.state().subscription_error = error.map(|(code, text)| (code.into(), text.into()));
+    }
+
+    pub fn forget_pane_in_subscriptions(&self, pane_id: &str) {
+        self.state().forgotten_pane = Some(pane_id.to_string());
+    }
+
+    pub fn delay_replies(&self, delay: Duration) {
+        self.state().reply_delay = delay;
+    }
+
+    pub fn use_empty_error_ids(&self) {
+        self.state().empty_error_ids = true;
+    }
+
+    pub fn set_pane_text(&self, text: &str) {
+        self.state().pane_text = text.to_string();
+    }
+
+    /// Carry `method` out, but close the connection instead of the answer.
+    pub fn lose_replies(&self, method: &str) {
+        self.state().lost_replies.insert(method.to_string());
+    }
+
+    pub fn refuse(&self, method: &str, code: &str, message: &str) {
+        let error = (code.to_string(), message.to_string());
+        self.state().refusals.insert(method.to_string(), error);
+    }
+
+    /// Answer `method` again after `refuse`.
+    pub fn accept(&self, method: &str) {
+        self.state().refusals.remove(method);
+    }
+
+    /// Every request, in order, as its method name.
+    pub fn methods(&self) -> Vec<String> {
+        let state = self.state();
+        let names = state
+            .requests
+            .iter()
+            .map(|request| text(&request["method"]));
+        names.collect()
+    }
+
+    /// Params of every request for `method`, rejected ones included.
+    pub fn requests(&self, method: &str) -> Vec<Value> {
+        self.state()
+            .requests
+            .iter()
+            .filter(|request| request["method"] == method)
+            .map(|request| request["params"].clone())
+            .collect()
+    }
+
+    /// Open event streams that the plugin still reads.
+    pub fn subscriber_count(&self) -> usize {
+        self.state().subscribers.len()
+    }
+
+    /// Panes that the newest stream watches for an agent status.
+    pub fn status_panes(&self) -> HashSet<String> {
+        self.state()
+            .subscribers
+            .last()
+            .map(|subscriber| subscriber.status_panes.clone())
+            .unwrap_or_default()
+    }
+
+    /// Send a global event. `kind` is the dotted subscription name.
+    pub fn publish(&self, kind: &str, mut data: Value) -> usize {
+        let wire_name = kind.replace('.', "_");
+        data["type"] = json!(wire_name);
+        let frame = json!({"event": wire_name, "data": data});
+        self.send(&frame, |subscriber| subscriber.kinds.contains(kind))
+    }
+
+    /// Send an agent status to the streams that asked for this pane.
+    pub fn publish_status(&self, pane_id: &str, workspace_id: &str, status: &str) -> usize {
+        let frame = json!({
+            "event": "pane.agent_status_changed",
+            "data": {"agent": "pi", "agent_status": status, "pane_id": pane_id, "workspace_id": workspace_id}
+        });
+        self.send(&frame, |subscriber| {
+            subscriber.status_panes.contains(pane_id)
+        })
+    }
+
+    fn send(&self, frame: &Value, wants: impl Fn(&Subscriber) -> bool) -> usize {
+        let mut sent = 0;
+        self.state().subscribers.retain_mut(|subscriber| {
+            if !wants(subscriber) {
+                return true;
+            }
+            let delivered = writeln!(subscriber.stream, "{frame}").is_ok();
+            sent += usize::from(delivered);
+            delivered
+        });
+        sent
+    }
+
+    /// Tell every stream that it fell behind, then close it.
+    pub fn lose_events(&self) {
+        for mut subscriber in self.state().subscribers.drain(..) {
+            let _ = writeln!(
+                subscriber.stream,
+                "{}",
+                json!({"id": "plugin-1", "error": {"code": "events_lost", "message": "event subscription fell behind retained history; resubscribe and resync with session.snapshot"}})
+            );
+        }
+    }
+
+    /// Close every stream without a word.
+    pub fn disconnect(&self) {
+        self.state().subscribers.clear();
+    }
+}
+
+impl Drop for FakeHerdr {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn answer_one_request(mut stream: UnixStream, state: &Mutex<HerdrState>) {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut line = String::new();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    if !matches!(reader.read_line(&mut line), Ok(size) if size > 0) {
+        return;
+    }
+    let request: Value = serde_json::from_str(&line).unwrap();
+    let delay = {
+        let mut state = state.lock().unwrap();
+        state.requests.push(request.clone());
+        state.reply_delay
+    };
+    thread::sleep(delay);
+    let method = request["method"].as_str().unwrap_or_default().to_string();
+    let params = &request["params"];
+    let mut state = state.lock().unwrap();
+    let reply = match check_request(&method, params) {
+        Err(message) => Err((
+            "invalid_request".to_string(),
+            format!("invalid request: {message}"),
+        )),
+        Ok(()) => match state.refusals.get(&method) {
+            Some(error) => Err(error.clone()),
+            None => reply_to(&method, params, &state),
+        },
+    };
+    if state.lost_replies.contains(&method) {
+        return;
+    }
+    let frame = match reply {
+        Ok(result) => json!({"id": request["id"], "result": result}),
+        Err((code, message)) => {
+            let id = if state.empty_error_ids {
+                json!("")
+            } else {
+                request["id"].clone()
+            };
+            json!({"id": id, "error": {"code": code, "message": message}})
+        }
+    };
+    let subscribed = method == "events.subscribe" && frame.get("result").is_some();
+    if writeln!(stream, "{frame}").is_ok() && subscribed {
+        let (mut kinds, mut status_panes) = (HashSet::new(), HashSet::new());
+        for entry in params["subscriptions"].as_array().unwrap() {
+            let kind = entry["type"].as_str().unwrap();
+            if kind == "pane.agent_status_changed" {
+                status_panes.insert(entry["pane_id"].as_str().unwrap().to_string());
+            } else {
+                kinds.insert(kind.to_string());
+            }
+        }
+        state.subscribers.push(Subscriber {
+            stream,
+            kinds,
+            status_panes,
+        });
+    }
+    // Any other connection closes here: one request, one reply.
+}
+
+type Reply = Result<Value, (String, String)>;
+
+fn find_pane<'a>(state: &'a HerdrState, pane_id: &str) -> Option<&'a Value> {
+    state.snapshot["panes"]
+        .as_array()?
+        .iter()
+        .find(|pane| pane["pane_id"] == pane_id)
+}
+
+fn reply_to(method: &str, params: &Value, state: &HerdrState) -> Reply {
+    let pane_id = params["pane_id"].as_str().unwrap_or_default();
+    let missing = |id: &str| ("pane_not_found".to_string(), format!("pane {id} not found"));
+    match method {
+        "events.subscribe" => {
+            if let Some(error) = &state.subscription_error {
+                return Err(error.clone());
+            }
+            for entry in params["subscriptions"].as_array().unwrap() {
+                if let Some(id) = entry["pane_id"].as_str() {
+                    find_pane(state, id)
+                        .filter(|_| state.forgotten_pane.as_deref() != Some(id))
+                        .ok_or_else(|| missing(id))?;
+                }
+            }
+            Ok(json!({"type": "subscription_started"}))
+        }
+        "session.snapshot" => {
+            Ok(json!({"type": "session_snapshot", "snapshot": state.snapshot.clone()}))
+        }
+        "pane.list" => Ok(json!({"type": "pane_list", "panes": state.snapshot["panes"]})),
+        "tab.list" => Ok(json!({"type": "tab_list", "tabs": state.snapshot["tabs"]})),
+        "workspace.list" => {
+            Ok(json!({"type": "workspace_list", "workspaces": state.snapshot["workspaces"]}))
+        }
+        "worktree.list" => {
+            Ok(json!({"type": "worktree_list", "worktrees": state.snapshot["worktrees"]}))
+        }
+        "pane.get" | "pane.focus" => find_pane(state, pane_id)
+            .map(|pane| json!({"type": "pane_info", "pane": pane}))
+            .ok_or_else(|| missing(pane_id)),
+        "pane.read" => {
+            find_pane(state, pane_id).ok_or_else(|| missing(pane_id))?;
+            Ok(json!({"type": "pane_read", "read": {
+                "pane_id": pane_id, "source": params["source"], "format": params["format"],
+                "text": state.pane_text, "revision": 0, "truncated": false
+            }}))
+        }
+        "agent.focus" | "agent.prompt" | "agent.wait" | "agent.rename" | "agent.get" => {
+            let target = params["target"].as_str().unwrap();
+            find_pane(state, target)
+                .filter(|pane| pane["agent"].is_string())
+                .map(|pane| json!({"type": "agent_info", "agent": pane}))
+                .ok_or_else(|| {
+                    (
+                        "agent_not_found".to_string(),
+                        format!("agent target {target} not found"),
+                    )
+                })
+        }
+        _ => Ok(json!({"type": "ok"})),
+    }
+}
+
+/// Check `params` the way Herdr 0.9.5 reads them.
+pub fn check_request(method: &str, params: &Value) -> Result<(), String> {
+    let schema: Value = serde_json::from_str(REQUESTS).unwrap();
+    let name = schema["methods"][method]
+        .as_str()
+        .ok_or_else(|| format!("unknown variant `{method}`, expected one of ..."))?;
+    check_value(&json!({"$ref": name}), params, &schema["types"])
+}
+
+fn tag_of(variant: &Value) -> Option<(&String, &Value)> {
+    variant["properties"]
+        .as_object()?
+        .iter()
+        .find_map(|(key, rule)| rule.get("const").map(|tag| (key, tag)))
+}
+
+fn check_value(rule: &Value, value: &Value, types: &Value) -> Result<(), String> {
+    if let Some(name) = rule["$ref"].as_str() {
+        return check_value(&types[name], value, types);
+    }
+    if let Some(expected) = rule.get("const") {
+        return (expected == value)
+            .then_some(())
+            .ok_or_else(|| format!("unknown variant `{value}`"));
+    }
+    if let Some(names) = rule["enum"].as_array() {
+        return names.contains(value).then_some(()).ok_or_else(|| {
+            let expected: Vec<_> = names
+                .iter()
+                .map(|name| format!("`{}`", text(name)))
+                .collect();
+            format!(
+                "unknown variant `{}`, expected one of {}",
+                text(value),
+                expected.join(", ")
+            )
+        });
+    }
+    if let Some(variants) = rule["oneOf"]
+        .as_array()
+        .or_else(|| rule["anyOf"].as_array())
+    {
+        let tagged: Vec<_> = variants
+            .iter()
+            .filter_map(|variant| tag_of(variant).map(|(key, tag)| (variant, key, tag)))
+            .collect();
+        if let Some((_, key, _)) = tagged.first().filter(|_| tagged.len() == variants.len()) {
+            let Some(given) = value.get(key.as_str()) else {
+                return Err(format!("missing field `{key}`"));
+            };
+            let Some((variant, _, _)) = tagged.iter().find(|(_, _, tag)| *tag == given) else {
+                let expected: Vec<_> = tagged
+                    .iter()
+                    .map(|(_, _, tag)| format!("`{}`", text(tag)))
+                    .collect();
+                return Err(format!(
+                    "unknown variant `{}`, expected one of {}",
+                    text(given),
+                    expected.join(", ")
+                ));
+            };
+            return check_value(variant, value, types);
+        }
+        let mut last = String::new();
+        for variant in variants {
+            match check_value(variant, value, types) {
+                Ok(()) => return Ok(()),
+                Err(error) if variant["type"] != "null" => last = error,
+                Err(_) => {}
+            }
+        }
+        return Err(last);
+    }
+    let kinds: Vec<&str> = match &rule["type"] {
+        Value::String(kind) => vec![kind],
+        Value::Array(kinds) => kinds.iter().filter_map(Value::as_str).collect(),
+        _ => return Ok(()),
+    };
+    let matches_kind = |kind: &&str| match *kind {
+        "null" => value.is_null(),
+        "string" => value.is_string(),
+        "boolean" => value.is_boolean(),
+        "integer" => value.is_i64() || value.is_u64(),
+        "number" => value.is_number(),
+        "array" => value.is_array(),
+        "object" => value.is_object(),
+        other => panic!("schema type {other}"),
+    };
+    if !kinds.iter().any(matches_kind) {
+        return Err(format!(
+            "invalid type: {value}, expected {}",
+            kinds.join(" or ")
+        ));
+    }
+    if let (Some(minimum), Some(number)) = (rule["minimum"].as_f64(), value.as_f64()) {
+        if number < minimum {
+            return Err(format!(
+                "invalid value: {value}, expected at least {minimum}"
+            ));
+        }
+    }
+    if let Some(items) = value.as_array().filter(|_| rule["items"].is_object()) {
+        items
+            .iter()
+            .try_for_each(|item| check_value(&rule["items"], item, types))?;
+    }
+    let Some(fields) = value.as_object() else {
+        return Ok(());
+    };
+    for name in rule["required"].as_array().into_iter().flatten() {
+        if !fields.contains_key(name.as_str().unwrap()) {
+            return Err(format!("missing field `{}`", text(name)));
+        }
+    }
+    let empty = Map::new();
+    let properties = rule["properties"].as_object().unwrap_or(&empty);
+    for (key, field) in fields {
+        match properties.get(key) {
+            Some(rule) => check_value(rule, field, types)?,
+            None if rule["additionalProperties"].is_object() => {}
+            None => return Err(format!("unknown field `{key}` (Herdr would ignore it)")),
+        }
+    }
+    Ok(())
+}
+
+fn text(value: &Value) -> String {
+    value
+        .as_str()
+        .map_or_else(|| value.to_string(), str::to_string)
+}
+
+pub fn write_executable(path: &Path, body: &str) {
+    fs::write(path, body).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Put a strict cmux 0.65.2 on `directory`. Its state and its call log live in
+/// the files named by `FAKE_CMUX_STATE` and `FAKE_CMUX_LOG`.
+pub fn install_fake_cmux(directory: &Path) {
+    write_executable(&directory.join("cmux"), include_str!("../fake_cmux.py"));
+}
+
+pub fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if condition() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    condition()
+}

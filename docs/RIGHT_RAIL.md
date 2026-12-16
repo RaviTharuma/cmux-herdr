@@ -40,7 +40,7 @@ context). This plugin feeds **existing** modes only:
 | **Agents / sessions** | Deduped agent rows (`status_key = herdr:<pane_id>`), same identity as pills and `sessions` |
 | **Vault** | Leave alone (not Herdr). Session paths may appear as metadata only |
 | **Feeds** | Optional `feed_events` on `blocked` / `done` transitions; soft-published via `cmux log` when available |
-| **Dock** | Quick actions as **documented CLI verbs** (`focus-agent`, `attach-pane`, `sessions`) — no foreign Dock chrome |
+| **Dock** | Quick actions as **documented CLI verbs** (`focus-agent`, `attach-pane`, `sessions`), each with the `--socket` of its server — no foreign Dock chrome |
 
 Avoid:
 
@@ -100,7 +100,7 @@ Until cmux exposes a stable provider API for right-rail rows:
 2. No typed Feed event bus for Herdr (we soft-log transitions)
 3. No Dock action registration from plugins (CLI verbs only)
 4. Native Sidebar issue #75 remains blocked for left nesting
-5. Native Herdr attach / TTY takeover remains roadmap (#8736 / #10045)
+5. Native Herdr attach / TTY takeover remains roadmap (#8736 / #10045 were closed without a merge)
 
 ## Next UI steps
 

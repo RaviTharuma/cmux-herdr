@@ -62,13 +62,7 @@
    "workspace_id": "w1",
    "index": 3
   },
-  "argv": [
-   "workspace",
-   "move",
-   "w1",
-   "--index",
-   "3"
-  ]
+  "argv": null
  },
  {
   "method": "workspace.move_block",
@@ -77,14 +71,7 @@
    "block": "b",
    "index": 0
   },
-  "argv": [
-   "workspace",
-   "move-block",
-   "w1",
-   "b",
-   "--index",
-   "0"
-  ]
+  "argv": null
  },
  {
   "method": "tab.create",
@@ -419,13 +406,7 @@
    "pane_id": "p1",
    "view": "diff"
   },
-  "argv": [
-   "agent",
-   "view",
-   "set",
-   "p1",
-   "diff"
-  ]
+  "argv": null
  },
  {
   "method": "notification.show",
@@ -449,6 +430,7 @@
   "argv": [
    "worktree",
    "open",
+   "--path",
    "/w"
   ]
  },
@@ -457,11 +439,6 @@
   "params": {
    "title": "hi"
   },
-  "argv": [
-   "client",
-   "window-title",
-   "set",
-   "hi"
-  ]
+  "argv": null
  }
 ]

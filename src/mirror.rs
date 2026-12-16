@@ -8,16 +8,20 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
-use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+use std::io::{self, Write};
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use rustix::termios::{
+    tcflush, tcgetattr, tcsetattr, InputModes, LocalModes, OptionalActions, QueueSelector,
+    SpecialCodeIndex, Termios,
+};
 use serde_json::{json, Map, Value};
 
 use crate::api::extract_read_text;
 use crate::bridge::{self, CmdOutput};
-use crate::control::encode_named_key;
+use crate::divider::find_divider;
 use crate::engine::{self, HerdrWindow, WindowMirrorState};
 use crate::handoff;
 use crate::impose::specs_with_impose_fractions;
@@ -26,12 +30,13 @@ use crate::layout::{
     LayoutNode, SplitSpec,
 };
 use crate::model::{Pane, Snapshot, Tab};
-use crate::socket::EventSession;
 use crate::state::{self, SystemEnv};
 
 pub const ATTACH_ENV: &str = "CMUX_HERDR_ATTACH_PANE";
 pub const SIZE_AUTHORITY_ENV: &str = "CMUX_HERDR_SIZE_AUTHORITY";
 pub const MIRROR_KEY_PREFIX: &str = "herdr-mirror:";
+/// When Herdr was first read without panes, in the association file.
+const EMPTY_SINCE: &str = "empty_since";
 pub const DEFAULT_ATTACH_INTERVAL: f64 = 0.25;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -219,17 +224,6 @@ fn truncate_chars(value: String, limit: usize) -> String {
     value.chars().take(limit).collect()
 }
 
-fn tab_number_for_sort(tab: &Tab) -> i64 {
-    match tab.raw.get("number") {
-        Some(Value::Bool(value)) => i64::from(*value),
-        Some(Value::Number(value)) if value.is_i64() || value.is_u64() => value
-            .as_i64()
-            .or_else(|| value.as_u64().and_then(|v| i64::try_from(v).ok()))
-            .unwrap_or(1_000_000_000),
-        _ => tab.number.unwrap_or(1_000_000_000),
-    }
-}
-
 /// Build the desired cmux projection from a Herdr snapshot (`desired_mirrors`).
 pub fn desired_mirrors(
     snapshot: &Snapshot,
@@ -289,18 +283,17 @@ pub fn desired_mirrors(
     }
 
     let mut ordered_tab_ids: Vec<String> = grouped.keys().cloned().collect();
-    ordered_tab_ids.sort_by(|left, right| {
-        match (
-            tabs_by_id.get(left.as_str()),
-            tabs_by_id.get(right.as_str()),
-        ) {
-            (Some(left_tab), Some(right_tab)) => tab_number_for_sort(left_tab)
-                .cmp(&tab_number_for_sort(right_tab))
-                .then_with(|| left.cmp(right)),
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
-            (None, None) => left.cmp(right),
-        }
+    // Herdr lists tabs in the order it shows them. A tab keeps its `number` when
+    // it moves, so the number does not tell the order.
+    let position_by_tab: HashMap<&str, usize> = snapshot
+        .tabs
+        .iter()
+        .enumerate()
+        .map(|(position, tab)| (tab.tab_id.as_str(), position))
+        .collect();
+    ordered_tab_ids.sort_by_key(|tab_id| {
+        let position = position_by_tab.get(tab_id.as_str()).copied();
+        (position.unwrap_or(usize::MAX), tab_id.clone())
     });
 
     let mut desired = Vec::new();
@@ -308,11 +301,13 @@ pub fn desired_mirrors(
         let mut members = grouped.remove(tab_id).unwrap_or_default();
         let tab = tabs_by_id.get(tab_id.as_str()).copied();
         let mut spec_by_id: HashMap<String, SplitSpec> = HashMap::new();
-        let mut order = Vec::new();
+        let mut order: Vec<String> = Vec::new();
         if use_layout {
             if let Some(node) = tab_layout_node(snapshot, tab_id, &members) {
-                order = node.pane_ids_in_order();
-                spec_by_id = specs_with_impose_fractions(&node)
+                let specs = specs_with_impose_fractions(&node);
+                order = node.pane_ids_in_order().into_iter().take(1).collect();
+                order.extend(specs.iter().map(|spec| spec.pane_id.clone()));
+                spec_by_id = specs
                     .into_iter()
                     .map(|spec| (spec.pane_id.clone(), spec))
                     .collect();
@@ -624,10 +619,8 @@ pub fn plan_mirror(
                 role: value_or_default_string(entry.get("role"), "split"),
                 split_direction: "right".to_string(),
                 key: value_or_default_string(entry.get("key"), &mirror_key_for_pane(pane_id)),
-                surface_id: entry
-                    .get("cmux_surface_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
+                // A surface that is gone can come back as the ref of a new one.
+                surface_id: mapped_surface(pane_id),
                 split_from_surface_id: None,
                 split_from_pane_id: None,
                 ratio: None,
@@ -1249,8 +1242,8 @@ fn create_terminal_with<R: CmuxRunner>(
         ))
     })?;
     if let Err(error) = launch_surface_with(runner, &surface, name, command, workspace) {
-        return match close_surface_with(runner, &surface, workspace) {
-            Ok(()) => Err(error),
+        return match close_surface_with(runner, &surface, None, workspace) {
+            Ok(_) => Err(error),
             Err(rollback) => Err(MirrorError(format!(
                 "{error}; surface rollback failed: {rollback}"
             ))),
@@ -1328,19 +1321,10 @@ pub fn split_pane(
     split_pane_with(&mut SystemCmuxRunner, from_surface, direction, workspace)
 }
 
-fn attempt_cmux_commands<R: CmuxRunner>(
-    runner: &mut R,
-    attempts: Vec<Vec<String>>,
-    workspace: Option<&str>,
-) -> Result<(), MirrorError> {
-    let mut last = None;
-    for args in attempts {
-        match cmux_json_with(runner, &args, workspace) {
-            Ok(_) => return Ok(()),
-            Err(error) => last = Some(error),
-        }
-    }
-    Err(last.unwrap_or_else(|| MirrorError("no cmux command attempts".to_string())))
+/// True when this cmux does not have the command at all, as opposed to a command
+/// that ran and failed.
+fn is_unknown_command(error: &MirrorError) -> bool {
+    error.0.contains("Unknown command") || error.0.contains("unknown command")
 }
 
 fn rename_surface_with<R: CmuxRunner>(
@@ -1349,16 +1333,17 @@ fn rename_surface_with<R: CmuxRunner>(
     title: &str,
     workspace: Option<&str>,
 ) -> Result<(), MirrorError> {
-    attempt_cmux_commands(
+    cmux_json_with(
         runner,
-        vec![vec![
+        &[
             "rename-tab".into(),
             "--surface".into(),
             surface.into(),
             format!("--title={title}"),
-        ]],
+        ],
         workspace,
     )
+    .map(drop)
 }
 
 pub fn rename_surface(
@@ -1369,103 +1354,178 @@ pub fn rename_surface(
     rename_surface_with(&mut SystemCmuxRunner, surface, title, workspace)
 }
 
+/// Close a surface. With `viewer_of` only when it is still the viewer of that
+/// Herdr pane: false when something else runs there, which stays open.
 fn close_surface_with<R: CmuxRunner>(
     runner: &mut R,
     surface: &str,
+    viewer_of: Option<&str>,
     workspace: Option<&str>,
-) -> Result<(), MirrorError> {
-    attempt_cmux_commands(
-        runner,
-        vec![vec![
-            "close-surface".into(),
-            "--surface".into(),
-            surface.into(),
-        ]],
-        workspace,
-    )
+) -> Result<bool, MirrorError> {
+    // cmux closes an idle shell without asking, so look before the first call.
+    if let Some(pane_id) = viewer_of {
+        if !runs_viewer(runner, surface, pane_id, workspace)? {
+            return Ok(false);
+        }
+    }
+    let mut args = vec!["close-surface".into(), "--surface".into(), surface.into()];
+    match cmux_json_with(runner, &args, workspace) {
+        Err(error) if error.0.contains("confirmation_required") => {
+            args.push("--force".into());
+            cmux_json_with(runner, &args, workspace).map(|_| true)
+        }
+        result => result.map(|_| true),
+    }
 }
 
-pub fn close_surface(surface: &str, workspace: Option<&str>) -> Result<(), MirrorError> {
-    close_surface_with(&mut SystemCmuxRunner, surface, workspace)
+/// True when cmux started this surface as the viewer of that Herdr pane.
+fn runs_viewer<R: CmuxRunner>(
+    runner: &mut R,
+    surface: &str,
+    pane_id: &str,
+    workspace: Option<&str>,
+) -> Result<bool, MirrorError> {
+    let args = ["list-panels".into(), "--id-format".into(), "both".into()];
+    let listing = cmux_json_with(runner, &args, workspace)?;
+    let mut surfaces = listing["surfaces"].as_array().into_iter().flatten();
+    Ok(surfaces
+        .find(|row| has_cmux_id(row, surface))
+        .and_then(|row| row["tmux_start_command"].as_str())
+        .is_some_and(|command| {
+            let command = command.replace('\'', "");
+            command.ends_with(&format!(" attach-pane {pane_id}"))
+        }))
 }
 
+/// Bring the divider in front of `surface` to `ratio`. False when cmux cannot
+/// place it yet or has another divider there, so that a later run tries again.
 fn set_split_ratio_with<R: CmuxRunner>(
     runner: &mut R,
     surface: &str,
+    direction: &str,
     ratio: f64,
     workspace: Option<&str>,
-) -> Result<(), MirrorError> {
-    let ratio = format!("{:.4}", ratio.clamp(0.05, 0.95));
-    attempt_cmux_commands(
-        runner,
-        vec![
-            vec![
-                "set-ratio".into(),
-                "--pane".into(),
-                surface.into(),
-                "--ratio".into(),
-                ratio.clone(),
-            ],
-            vec![
-                "set-split-ratio".into(),
-                "--pane".into(),
-                surface.into(),
-                "--ratio".into(),
-                ratio.clone(),
-            ],
-            vec!["set-ratio".into(), surface.into(), ratio.clone()],
-            vec![
-                "apply-layout".into(),
-                "--pane".into(),
-                surface.into(),
-                "--ratio".into(),
-                ratio,
-            ],
-        ],
-        workspace,
-    )
+) -> Result<bool, MirrorError> {
+    // Herdr and cmux both stop a divider at these bounds.
+    let ratio = ratio.clamp(0.1, 0.9);
+    let read = |runner: &mut R, command: &str| {
+        cmux_json_with(
+            runner,
+            &[command.into(), "--id-format".into(), "both".into()],
+            workspace,
+        )
+    };
+    let listing = read(runner, "list-panes")?;
+    let tree = read(runner, "tree")?;
+    let is_horizontal = matches!(direction, "left" | "right");
+    let Some(mut divider) = find_divider(&tree, &listing, surface)
+        .filter(|divider| divider.is_horizontal == is_horizontal)
+    else {
+        return Ok(false);
+    };
+    for _ in 0..3 {
+        let Some((points, args)) = divider.plan_move(ratio) else {
+            break;
+        };
+        let reply = cmux_json_with(runner, &args, workspace)?;
+        if !divider.note_move(points, &reply) {
+            break;
+        }
+    }
+    Ok(true)
 }
 
-pub fn set_split_ratio(
-    surface: &str,
-    ratio: f64,
-    workspace: Option<&str>,
-) -> Result<(), MirrorError> {
-    set_split_ratio_with(&mut SystemCmuxRunner, surface, ratio, workspace)
-}
-
-fn move_tab_with<R: CmuxRunner>(
+/// Put the cmux tabs of the Herdr tabs in this order. A tab that a person moved
+/// to another cmux pane stays there.
+fn order_tabs_with<R: CmuxRunner>(
     runner: &mut R,
-    surface: &str,
-    index: i64,
+    surfaces: &[String],
     workspace: Option<&str>,
 ) -> Result<(), MirrorError> {
-    let index = index.max(0).to_string();
-    attempt_cmux_commands(
+    let tree = cmux_json_with(
         runner,
-        vec![
-            vec![
-                "move-tab".into(),
-                "--surface".into(),
-                surface.into(),
-                "--index".into(),
-                index.clone(),
-            ],
-            vec!["move-tab".into(), surface.into(), index.clone()],
-            vec![
-                "move-tab".into(),
-                "--pane".into(),
-                surface.into(),
-                "--to".into(),
-                index,
-            ],
-        ],
+        &["tree".into(), "--id-format".into(), "both".into()],
         workspace,
-    )
+    )?;
+    let mut panes = Vec::new();
+    collect_cmux_panes(&tree, &mut panes);
+    // cmux selects every tab it moves, so note what to select again afterwards.
+    let mut selected = Vec::new();
+    for pane in panes {
+        let tabs: Vec<&Value> = pane.iter().collect();
+        let wanted: Vec<&String> = surfaces
+            .iter()
+            .filter(|surface| tabs.iter().any(|tab| has_cmux_id(tab, surface)))
+            .collect();
+        let mut current = wanted.clone();
+        current.sort_by_key(|surface| tabs.iter().position(|tab| has_cmux_id(tab, surface)));
+        if current == wanted {
+            continue;
+        }
+        for pair in wanted.windows(2) {
+            let args = [
+                "reorder-surface".into(),
+                "--surface".into(),
+                pair[1].clone(),
+                "--after".into(),
+                pair[0].clone(),
+            ];
+            cmux_json_with(runner, &args, workspace)?;
+        }
+        let chosen = tabs.iter().find(|tab| tab["selected"] == json!(true));
+        selected.extend(chosen.and_then(|tab| tab["id"].as_str()));
+    }
+    if selected.is_empty() {
+        return Ok(());
+    }
+    selected.extend(tree["active"]["surface_id"].as_str());
+    for surface in selected {
+        focus_surface_with(runner, surface, workspace)?;
+    }
+    Ok(())
 }
 
-pub fn move_tab(surface: &str, index: i64, workspace: Option<&str>) -> Result<(), MirrorError> {
-    move_tab_with(&mut SystemCmuxRunner, surface, index, workspace)
+/// The tabs of every cmux pane in a `tree` reply.
+fn collect_cmux_panes<'a>(node: &'a Value, panes: &mut Vec<&'a Vec<Value>>) {
+    match node {
+        Value::Object(object) => {
+            for (key, value) in object {
+                match value.as_array() {
+                    Some(surfaces) if key == "surfaces" => panes.push(surfaces),
+                    _ => collect_cmux_panes(value, panes),
+                }
+            }
+        }
+        Value::Array(values) => values
+            .iter()
+            .for_each(|value| collect_cmux_panes(value, panes)),
+        _ => {}
+    }
+}
+
+fn has_cmux_id(node: &Value, id: &str) -> bool {
+    ["id", "ref"]
+        .iter()
+        .any(|key| node.get(key).and_then(Value::as_str) == Some(id))
+}
+
+/// True when a person looks at this workspace, or cmux cannot tell. Choosing a tab
+/// in another workspace would pull them over to it, so a failed call means no.
+fn is_workspace_shown<R: CmuxRunner>(runner: &mut R, workspace: Option<&str>) -> bool {
+    let args = ["identify".into(), "--id-format".into(), "both".into()];
+    let payload = match cmux_json_with(runner, &args, workspace) {
+        Ok(payload) => payload,
+        Err(error) => return is_unknown_command(&error),
+    };
+    // An index cannot be compared, so it counts as shown.
+    let Some(workspace) = workspace.filter(|handle| handle.parse::<u64>().is_err()) else {
+        return true;
+    };
+    let mut shown = ["workspace_id", "workspace_ref"]
+        .iter()
+        .filter_map(|key| payload["focused"][key].as_str())
+        .peekable();
+    shown.peek().is_none() || shown.any(|handle| handle.eq_ignore_ascii_case(workspace))
 }
 
 fn focus_surface_with<R: CmuxRunner>(
@@ -1473,20 +1533,29 @@ fn focus_surface_with<R: CmuxRunner>(
     surface: &str,
     workspace: Option<&str>,
 ) -> Result<(), MirrorError> {
-    attempt_cmux_commands(
-        runner,
-        vec![
-            vec!["focus-surface".into(), surface.into()],
-            vec!["select-pane".into(), surface.into()],
-            vec!["focus".into(), "--surface".into(), surface.into()],
-            vec!["focus-pane".into(), surface.into()],
-        ],
-        workspace,
-    )
+    let args = ["focus-panel".into(), "--panel".into(), surface.into()];
+    cmux_json_with(runner, &args, workspace).map(drop)
 }
 
-pub fn focus_surface(surface: &str, workspace: Option<&str>) -> Result<(), MirrorError> {
-    focus_surface_with(&mut SystemCmuxRunner, surface, workspace)
+/// Give a person their place back after a command started in `surface`, which
+/// cmux then focuses. `tab` is the tab that its pane showed before.
+fn restore_focus_with<R: CmuxRunner>(
+    runner: &mut R,
+    surface: &str,
+    focus_before: &HashSet<String>,
+    tab: Option<&str>,
+    workspace: Option<&str>,
+) {
+    let Some(previous) = focus_before.iter().next() else {
+        return;
+    };
+    if focus_before.contains(surface) || !focused_surface_ids(runner, workspace).contains(surface) {
+        return;
+    }
+    for surface in tab.into_iter().chain([previous.as_str()]) {
+        // The viewer runs; a failure here must not lose track of it.
+        let _ = focus_surface_with(runner, surface, workspace);
+    }
 }
 
 fn collect_ids(node: &Value, found: &mut HashSet<String>) {
@@ -1495,7 +1564,7 @@ fn collect_ids(node: &Value, found: &mut HashSet<String>) {
             for (key, value) in object {
                 if matches!(
                     key.as_str(),
-                    "surface_id" | "surface_ref" | "id" | "terminal_id" | "pane_id"
+                    "surface_id" | "surface_ref" | "id" | "ref" | "terminal_id" | "pane_id"
                 ) {
                     if let Some(text) = value.as_str().filter(|text| !text.is_empty()) {
                         found.insert(text.to_string());
@@ -1515,6 +1584,12 @@ pub fn list_live_surface_ids_with<R: CmuxRunner>(
     workspace: Option<&str>,
 ) -> Option<HashSet<String>> {
     for args in [
+        // A mirror may have stored either form of an id.
+        vec![
+            "tree".to_string(),
+            "--id-format".to_string(),
+            "both".to_string(),
+        ],
         vec!["tree".to_string()],
         vec!["list-terminals".to_string()],
         vec![
@@ -1555,6 +1630,9 @@ pub fn save_mirrors(mirrors: &Value, workspace: Option<&str>) -> Result<(), Mirr
         .cloned()
         .map(Value::Object)
         .unwrap_or_else(|| json!({}));
+    if let Some(fields) = association.as_object_mut() {
+        fields.remove(EMPTY_SINCE);
+    }
     if let Some(workspace) = workspace.filter(|value| !value.is_empty()) {
         association["cmux_workspace"] = json!(workspace);
     }
@@ -1600,33 +1678,17 @@ pub fn read_size_authority() -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-pub fn may_claim_client_size(pane_id: &str) -> bool {
-    let fingerprint = state::collect_host_fingerprint(&SystemEnv);
-    let decision = handoff::resolve_writer(&state::parent_key(&fingerprint), None, None);
-    if decision.yields() {
-        return false;
-    }
-    let environment = env::var(SIZE_AUTHORITY_ENV).unwrap_or_default();
-    if !environment.trim().is_empty() {
-        return environment.trim() == pane_id;
-    }
-    if let Some(authority) = read_size_authority() {
-        if authority == "native" || authority.starts_with("native:") {
-            return false;
-        }
-        return authority == pane_id;
-    }
-    true
-}
-
 fn attach_command(pane_id: &str) -> String {
     attach_argv(pane_id)
         .iter()
-        .map(|arg| format!("'{}'", arg.replace('\'', "'\\''")))
+        .map(|arg| bridge::shell_quote(arg))
         .collect::<Vec<_>>()
         .join(" ")
 }
 
+/// A cmux surface has no Herdr environment, so the viewer brings its server
+/// along. `env` instead of `--socket`, because the `cmux-herdr` on PATH can be
+/// older than this one.
 fn attach_argv(pane_id: &str) -> Vec<String> {
     let executable = bridge::which("cmux-herdr")
         .or_else(|| {
@@ -1635,7 +1697,25 @@ fn attach_argv(pane_id: &str) -> Vec<String> {
                 .map(|path| path.to_string_lossy().into_owned())
         })
         .unwrap_or_else(|| "cmux-herdr".to_string());
-    vec![executable, "attach-pane".to_string(), pane_id.to_string()]
+    let mut argv = Vec::new();
+    if let Some(socket) = viewer_socket() {
+        argv.push("/usr/bin/env".to_string());
+        argv.push(format!("HERDR_SOCKET_PATH={}", socket.display()));
+    }
+    argv.extend([executable, "attach-pane".to_string(), pane_id.to_string()]);
+    argv
+}
+
+/// The server that a viewer gets along, or `None` for Herdr's default server.
+fn viewer_socket() -> Option<PathBuf> {
+    let socket = env::var_os("HERDR_SOCKET_PATH").filter(|path| !path.is_empty())?;
+    Some(std::path::absolute(&socket).unwrap_or(socket.into()))
+}
+
+/// Viewers of 0.8.0 were started without their server and show the default one.
+fn lacks_server(entry: Option<&Value>) -> bool {
+    entry.is_some_and(|entry| entry["herdr_socket"].is_null())
+        && viewer_socket().is_some_and(|socket| socket != crate::live::default_socket_path())
 }
 
 fn action_json(action: &MirrorAction) -> Value {
@@ -1657,6 +1737,88 @@ fn now_seconds() -> f64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs_f64())
         .unwrap_or(0.0)
+}
+
+/// The cmux pane that holds the mirrored tabs now, and the tab it shows. Stored
+/// pane ids can be from before a restart of cmux, which then quietly uses the
+/// focused pane.
+fn find_tab_pane<R: CmuxRunner>(
+    runner: &mut R,
+    mirrors: &Map<String, Value>,
+    workspace: Option<&str>,
+) -> Option<(String, Option<String>)> {
+    let roots: Vec<&str> = mirrors
+        .values()
+        .filter(|entry| entry["role"] == "tab-root")
+        .filter_map(|entry| entry["cmux_surface_id"].as_str())
+        .collect();
+    if roots.is_empty() {
+        return None;
+    }
+    let args = ["tree".into(), "--id-format".into(), "both".into()];
+    let tree = cmux_json_with(runner, &args, workspace).ok()?;
+    let mut panes = Vec::new();
+    collect_cmux_panes(&tree, &mut panes);
+    let tabs = panes.into_iter().find(|tabs| {
+        tabs.iter()
+            .any(|tab| roots.iter().any(|root| has_cmux_id(tab, root)))
+    })?;
+    let shown = tabs.iter().find(|tab| tab["selected"] == json!(true));
+    let shown = shown.and_then(|tab| tab["id"].as_str());
+    Some((
+        tabs[0]["pane_id"].as_str()?.to_string(),
+        shown.map(str::to_string),
+    ))
+}
+
+/// The surfaces of the planned tab roots in Herdr's tab order.
+fn root_surfaces(plan: &MirrorPlan, mirrors: &Map<String, Value>) -> Vec<String> {
+    let mut roots: Vec<&MirrorAction> = plan
+        .actions
+        .iter()
+        .filter(|action| action.role == "tab-root")
+        .filter(|action| matches!(action.op.as_str(), "keep" | "rename" | "create_tab"))
+        .collect();
+    roots.sort_by_key(|action| action.tab_index);
+    roots
+        .iter()
+        .filter_map(|action| {
+            mirrors
+                .get(&action.pane_id)?
+                .get("cmux_surface_id")?
+                .as_str()
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// Note which viewer has the focus, so that a later click on another one counts.
+fn note_focus(mirrors: &mut Map<String, Value>, focused: Option<&str>) {
+    for (pane_id, entry) in mirrors {
+        if let Some(entry) = entry.as_object_mut() {
+            entry.insert("focused".into(), json!(Some(pane_id.as_str()) == focused));
+        }
+    }
+}
+
+/// Start the viewer in this surface again, now with its server.
+fn restart_viewer_with<R: CmuxRunner>(
+    runner: &mut R,
+    surface: &str,
+    action: &MirrorAction,
+    workspace: Option<&str>,
+) -> Result<(), MirrorError> {
+    if !runs_viewer(runner, surface, &action.pane_id, workspace)? {
+        return Err(MirrorError(
+            "this viewer does not know its Herdr server; close its cmux tab to get a new one"
+                .into(),
+        ));
+    }
+    let focus_before = focused_surface_ids(runner, workspace);
+    let command = attach_command(&action.pane_id);
+    launch_surface_with(runner, surface, &action.title, &command, workspace)?;
+    restore_focus_with(runner, surface, &focus_before, None, workspace);
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1684,6 +1846,8 @@ pub fn apply_mirror_plan_with<R: CmuxRunner>(
     let mut moved = Vec::new();
     let mut focused = Vec::new();
     let mut errors = Vec::new();
+    let mut is_shown = None;
+    let mut tab_order: Option<Result<(), MirrorError>> = None;
     let mut tab_root_surface = HashMap::new();
     for entry in mirrors.values().filter_map(Value::as_object) {
         if entry.get("role").and_then(Value::as_str) == Some("tab-root") {
@@ -1700,7 +1864,40 @@ pub fn apply_mirror_plan_with<R: CmuxRunner>(
         }
     }
 
+    // A person in a terminal of their own keeps the focus there. Ask now: closing
+    // the viewer of a gone pane can leave the focus anywhere.
+    let is_in_viewer = !dry_run && plan.actions.iter().any(|action| action.op == "focus") && {
+        let ids = focused_surface_ids(runner, workspace);
+        let mut surfaces = mirrors
+            .values()
+            .filter_map(|e| e["cmux_surface_id"].as_str());
+        surfaces.any(|surface| ids.contains(surface))
+    };
+
     for action in &plan.actions {
+        if !dry_run && matches!(action.op.as_str(), "keep" | "rename") {
+            if let Some(entry) = mirrors.get_mut(&action.pane_id) {
+                // The next pane takes over when Herdr closes the first one of a tab.
+                entry["role"] = json!(action.role);
+                entry["tab_id"] = json!(action.tab_id);
+            }
+            if let (Some(surface), true) = (
+                &action.surface_id,
+                lacks_server(mirrors.get(&action.pane_id)),
+            ) {
+                let restarted = restart_viewer_with(runner, surface, action, workspace);
+                match restarted {
+                    Ok(()) => {
+                        mirrors[&action.pane_id]["herdr_socket"] = json!(viewer_socket());
+                        // As for a new viewer: cmux moved the focus in a hidden workspace.
+                        if !*is_shown.get_or_insert_with(|| is_workspace_shown(runner, workspace)) {
+                            note_focus(&mut mirrors, None);
+                        }
+                    }
+                    Err(error) => errors.push(format!("restart {}: {error}", action.pane_id)),
+                }
+            }
+        }
         if action.op == "keep" {
             kept.push(action.pane_id.clone());
             if action.role == "tab-root" {
@@ -1711,6 +1908,12 @@ pub fn apply_mirror_plan_with<R: CmuxRunner>(
             continue;
         }
         if dry_run {
+            continue;
+        }
+        // Wait with these until the workspace is in front; the next run plans them again.
+        if matches!(action.op.as_str(), "move_tab" | "focus")
+            && !*is_shown.get_or_insert_with(|| is_workspace_shown(runner, workspace))
+        {
             continue;
         }
         let outcome: Result<(), MirrorError> = (|| {
@@ -1725,21 +1928,31 @@ pub fn apply_mirror_plan_with<R: CmuxRunner>(
                     }
                 }
                 "prune" => {
-                    if let Some(surface) = action.surface_id.as_deref() {
-                        close_surface_with(runner, surface, workspace)?;
-                        mirrors.remove(&action.pane_id);
-                        pruned.push(action.pane_id.clone());
+                    let is_closed = match action.surface_id.as_deref() {
+                        Some(surface) => {
+                            close_surface_with(runner, surface, Some(&action.pane_id), workspace)?
+                        }
+                        None => true,
+                    };
+                    mirrors.remove(&action.pane_id);
+                    if !is_closed {
+                        return Err(MirrorError(
+                            "its cmux tab no longer runs the viewer and stays open".into(),
+                        ));
                     }
+                    pruned.push(action.pane_id.clone());
                 }
                 "set_ratio" => {
                     if let (Some(surface), Some(ratio)) =
                         (action.surface_id.as_deref(), action.ratio)
                     {
-                        set_split_ratio_with(runner, surface, ratio, workspace)?;
-                        mirrors
-                            .entry(action.pane_id.clone())
-                            .or_insert_with(|| json!({}))["split_ratio"] = json!(ratio);
-                        ratios.push(action.pane_id.clone());
+                        let direction = &action.split_direction;
+                        if set_split_ratio_with(runner, surface, direction, ratio, workspace)? {
+                            mirrors
+                                .entry(action.pane_id.clone())
+                                .or_insert_with(|| json!({}))["split_ratio"] = json!(ratio);
+                            ratios.push(action.pane_id.clone());
+                        }
                     }
                 }
                 "move_tab" => {
@@ -1751,8 +1964,13 @@ pub fn apply_mirror_plan_with<R: CmuxRunner>(
                                 .and_then(Value::as_str)
                                 .map(str::to_string)
                         });
-                        if let Some(surface) = surface {
-                            move_tab_with(runner, &surface, index, workspace)?;
+                        if surface.is_some() {
+                            // One pass sorts every tab, also the ones that kept their index.
+                            let order = tab_order.get_or_insert_with(|| {
+                                let surfaces = root_surfaces(plan, &mirrors);
+                                order_tabs_with(runner, &surfaces, workspace)
+                            });
+                            order.clone()?;
                             mirrors
                                 .entry(action.pane_id.clone())
                                 .or_insert_with(|| json!({}))["tab_index"] = json!(index);
@@ -1768,18 +1986,19 @@ pub fn apply_mirror_plan_with<R: CmuxRunner>(
                             .and_then(Value::as_str)
                             .map(str::to_string)
                     });
-                    if let Some(surface) = surface {
+                    let Some(surface) = surface else {
+                        return Ok(());
+                    };
+                    if is_in_viewer {
                         focus_surface_with(runner, &surface, workspace)?;
+                        focused.push(action.pane_id.clone());
                     }
-                    for (pane_id, entry) in &mut mirrors {
-                        if let Some(entry) = entry.as_object_mut() {
-                            entry.insert("focused".into(), json!(pane_id == &action.pane_id));
-                        }
-                    }
-                    focused.push(action.pane_id.clone());
+                    note_focus(&mut mirrors, Some(&action.pane_id));
                 }
                 "create_tab" | "create_split" => {
                     let command = attach_command(&action.pane_id);
+                    let focus_before = focused_surface_ids(runner, workspace);
+                    let mut shown_tab = None;
                     let mut created_info = if action.op == "create_split" {
                         let split_from = action
                             .split_from_pane_id
@@ -1812,7 +2031,9 @@ pub fn apply_mirror_plan_with<R: CmuxRunner>(
                         if let Err(error) =
                             launch_surface_with(runner, surface, &action.title, &command, workspace)
                         {
-                            if let Err(rollback) = close_surface_with(runner, surface, workspace) {
+                            if let Err(rollback) =
+                                close_surface_with(runner, surface, None, workspace)
+                            {
                                 return Err(MirrorError(format!(
                                     "{error}; split rollback failed: {rollback}"
                                 )));
@@ -1821,19 +2042,33 @@ pub fn apply_mirror_plan_with<R: CmuxRunner>(
                         }
                         split
                     } else {
+                        // Next to the other tabs, not in whatever pane has the focus.
+                        let pane = find_tab_pane(runner, &mirrors, workspace);
+                        let (pane, tab) = pane.unzip();
+                        shown_tab = tab.flatten();
                         create_terminal_with(
                             runner,
                             &action.key,
                             &action.title,
                             &command,
                             workspace,
-                            None,
+                            pane.as_deref(),
                         )?
                     };
                     let surface = created_info
                         .get_mut("cmux_surface_id")
                         .and_then(|value| value.as_str())
                         .map(str::to_string);
+                    if *is_shown.get_or_insert_with(|| is_workspace_shown(runner, workspace)) {
+                        if let Some(surface) = surface.as_deref() {
+                            let tab = shown_tab.as_deref();
+                            restore_focus_with(runner, surface, &focus_before, tab, workspace);
+                        }
+                    } else {
+                        // Choosing a tab here would pull a person over, so a later run
+                        // brings the focus back to the right viewer.
+                        note_focus(&mut mirrors, None);
+                    }
                     if action.role == "tab-root" {
                         if let Some(surface) = surface.as_deref() {
                             tab_root_surface.insert(action.tab_id.clone(), surface.to_string());
@@ -1848,10 +2083,11 @@ pub fn apply_mirror_plan_with<R: CmuxRunner>(
                         "cmux_surface_id": surface,
                         "cmux_pane_id": created_info.get("cmux_pane_id").cloned().unwrap_or(Value::Null),
                         "split_direction": action.split_direction,
-                        "split_ratio": action.ratio,
+                        "split_ratio": Value::Null,
                         "split_from_pane_id": action.split_from_pane_id,
                         "tab_index": action.tab_index,
                         "focused": false,
+                        "herdr_socket": viewer_socket(),
                         "updated_at": now_seconds(),
                     }));
                     if let Some(states) = engine_states.as_deref_mut() {
@@ -1867,8 +2103,15 @@ pub fn apply_mirror_plan_with<R: CmuxRunner>(
                     }
                     if action.op == "create_split" {
                         if let (Some(surface), Some(ratio)) = (surface.as_deref(), action.ratio) {
-                            match set_split_ratio_with(runner, surface, ratio, workspace) {
-                                Ok(()) => ratios.push(action.pane_id.clone()),
+                            let direction = &action.split_direction;
+                            match set_split_ratio_with(runner, surface, direction, ratio, workspace)
+                            {
+                                Ok(true) => {
+                                    mirrors.get_mut(&action.pane_id).unwrap()["split_ratio"] =
+                                        json!(ratio);
+                                    ratios.push(action.pane_id.clone());
+                                }
+                                Ok(false) => {}
                                 Err(error) => {
                                     errors.push(format!("set_ratio {}: {error}", action.pane_id))
                                 }
@@ -1971,36 +2214,38 @@ pub fn resolve_cmux_workspace(explicit: Option<&str>) -> Option<String> {
     resolve_cmux_workspace_with(&mut SystemCmuxRunner, &SystemEnv, explicit)
 }
 
-fn focused_surface_with<R: CmuxRunner>(runner: &mut R, workspace: Option<&str>) -> Option<String> {
-    for args in [
-        vec!["identify".to_string(), "--json".to_string()],
-        vec!["focused".to_string(), "--json".to_string()],
-        vec!["identify".to_string()],
-    ] {
+/// Every id of the surface that has the focus in cmux, as UUID and as ref.
+fn focused_surface_ids<R: CmuxRunner>(runner: &mut R, workspace: Option<&str>) -> HashSet<String> {
+    let mut found = HashSet::new();
+    for args in [vec!["identify", "--id-format", "both"], vec!["identify"]] {
+        let args: Vec<String> = args.into_iter().map(str::to_string).collect();
         if let Ok(payload) = cmux_json_with(runner, &args, workspace) {
-            if let Some(surface) = extract_cmux_id(
-                &payload,
-                &["surface_id", "surface_ref", "focused_surface_id", "id"],
-            ) {
-                return Some(surface);
+            // `caller` is the surface this command runs in, not the focused one.
+            let focused = payload.get("focused").unwrap_or(&payload);
+            for key in ["surface_id", "surface_ref", "focused_surface_id", "id"] {
+                let id = focused.get(key).and_then(Value::as_str);
+                found.extend(id.filter(|id| !id.is_empty()).map(str::to_string));
+            }
+            if !found.is_empty() {
+                break;
             }
         }
     }
-    None
+    found
 }
 
 pub fn sync_focus_from_cmux(
     mirrors: &mut Value,
     workspace: Option<&str>,
 ) -> Result<(), MirrorError> {
-    let Some(surface) = focused_surface_with(&mut SystemCmuxRunner, workspace) else {
-        return Ok(());
-    };
+    let focused = focused_surface_ids(&mut SystemCmuxRunner, workspace);
     let Some(entries) = mirrors.as_object_mut() else {
         return Ok(());
     };
     let selected = entries.iter().find_map(|(pane_id, entry)| {
-        (entry.get("cmux_surface_id").and_then(Value::as_str) == Some(surface.as_str()))
+        let surface = entry.get("cmux_surface_id").and_then(Value::as_str);
+        surface
+            .is_some_and(|surface| focused.contains(surface))
             .then(|| (pane_id.clone(), truthy(entry.get("focused"))))
     });
     let Some((pane_id, already_focused)) = selected else {
@@ -2010,12 +2255,8 @@ pub fn sync_focus_from_cmux(
         return Ok(());
     }
     let mut api = bridge::herdr_api();
-    bridge::herdr_rpc(
-        &mut api,
-        "agent.focus",
-        json!({"target": pane_id, "pane_id": pane_id}),
-    )
-    .map_err(|error| MirrorError(error.to_string()))?;
+    bridge::herdr_rpc(&mut api, "pane.focus", json!({"pane_id": pane_id}))
+        .map_err(|error| MirrorError(error.to_string()))?;
     for (other_id, entry) in entries.iter_mut() {
         if let Some(entry) = entry.as_object_mut() {
             entry.insert("focused".into(), json!(other_id == &pane_id));
@@ -2185,6 +2426,44 @@ pub fn plugin_command_compatibility() -> Result<(), MirrorError> {
     Ok(())
 }
 
+/// Every Herdr tab has a pane, so an answer without panes is a failed read unless
+/// it lists no tabs and no workspaces either. Even then Herdr may not have its
+/// session back yet: viewers close only when a later run reads the same again,
+/// with no pane seen in between.
+fn confirm_empty_herdr() -> Result<(), MirrorError> {
+    let fingerprint = state::collect_host_fingerprint(&SystemEnv);
+    let mut association = state::load_association_map(&SystemEnv, &fingerprint);
+    if association["mirrors"] == json!({}) {
+        return Ok(());
+    }
+    let answer = bridge::herdr_api()
+        .call("session.snapshot", json!({}), true)
+        .map_err(|error| MirrorError(error.to_string()))?
+        .result;
+    let lists = answer.get("snapshot").unwrap_or(&answer);
+    if ["panes", "tabs", "workspaces"]
+        .iter()
+        .any(|key| lists[key] != json!([]))
+    {
+        return Err(MirrorError(
+            "Herdr gave no usable list of its panes; no viewer was closed".into(),
+        ));
+    }
+    let now = now_seconds();
+    let age = now - association[EMPTY_SINCE].as_f64().unwrap_or(0.0);
+    if (1.0..=600.0).contains(&age) {
+        return Ok(());
+    }
+    if !(0.0..1.0).contains(&age) {
+        association[EMPTY_SINCE] = json!(now);
+        state::save_association_map(&SystemEnv, &association, &fingerprint)
+            .map_err(|error| MirrorError(error.to_string()))?;
+    }
+    Err(MirrorError(
+        "Herdr has no panes; the viewers close when the next run finds the same".into(),
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn mirror_to_cmux_with_snapshot(
     snapshot: &Snapshot,
@@ -2246,6 +2525,9 @@ pub fn mirror_to_cmux_with_snapshot(
             sync_ratios,
         )
     };
+    if prune && !dry_run && snapshot.panes.is_empty() {
+        confirm_empty_herdr()?;
+    }
     let desired = desired_mirrors(snapshot, scope, tab, herdr_workspace, use_layout)?;
     let resolved_workspace = if dry_run {
         workspace.map(str::to_string)
@@ -2290,13 +2572,17 @@ pub fn mirror_to_cmux_with_snapshot(
         Some(&mut engine.states),
     )?;
     if sync_focus && !dry_run {
-        let _ = sync_focus_from_cmux(&mut applied["mirrors"], resolved_workspace.as_deref())
-            .map_err(|error| {
-                if let Some(errors) = applied["errors"].as_array_mut() {
-                    errors.push(json!(format!("focus reverse: {error}")));
-                }
-                error
-            });
+        // As long as cmux does not show the new Herdr focus, the old one there must
+        // not undo it.
+        let is_behind = plan.actions.iter().any(|action| action.op == "focus")
+            && applied["focused"] == json!([]);
+        if !is_behind {
+            let synced =
+                sync_focus_from_cmux(&mut applied["mirrors"], resolved_workspace.as_deref());
+            if let (Err(error), Some(errors)) = (synced, applied["errors"].as_array_mut()) {
+                errors.push(json!(format!("focus reverse: {error}")));
+            }
+        }
         let focused = applied["mirrors"]
             .as_object()
             .and_then(|mirrors| {
@@ -2386,93 +2672,24 @@ pub fn mirror_to_cmux(
     )
 }
 
-pub fn send_pane_text(pane_id: &str, text: &str) -> Result<(), MirrorError> {
-    if text.is_empty() {
-        return Ok(());
-    }
-    let mut api = bridge::herdr_api();
-    if bridge::herdr_rpc(
+fn send_pane_text(pane_id: &str, text: &str) -> Result<(), MirrorError> {
+    let mut api = bridge::herdr_api().with_cli_runner(&bridge::ProcessCliRunner);
+    bridge::herdr_rpc(
         &mut api,
         "pane.send_text",
         json!({"pane_id": pane_id, "text": text}),
     )
-    .is_ok()
-    {
-        return Ok(());
-    }
-    if bridge::which("herdr").is_none() {
-        return Err(MirrorError("herdr not found on PATH".to_string()));
-    }
-    let output = bridge::run_cmd(
-        &["herdr", "pane", "send-text", pane_id, text],
-        Duration::from_secs(5),
-        None,
-    )
-    .map_err(|error| MirrorError(error.to_string()))?;
-    if output.returncode == 0 {
-        return Ok(());
-    }
-    let detail = if !output.stderr.trim().is_empty() {
-        output.stderr.trim().to_string()
-    } else if !output.stdout.trim().is_empty() {
-        output.stdout.trim().to_string()
-    } else {
-        output.returncode.to_string()
-    };
-    Err(MirrorError(if detail.is_empty() {
-        format!("herdr pane send-text failed for {pane_id}")
-    } else {
-        detail
-    }))
-}
-
-pub fn send_pane_named_key(pane_id: &str, name: &str) -> Result<Value, MirrorError> {
-    let item = encode_named_key(pane_id, name)
-        .ok_or_else(|| MirrorError(format!("unknown key name: {name}")))?;
-    if let Some(key) = item.key.as_deref() {
-        let mut api = bridge::herdr_api();
-        if bridge::herdr_rpc(
-            &mut api,
-            "pane.send_keys",
-            json!({"pane_id": pane_id, "keys": key, "key": key}),
-        )
-        .is_ok()
-        {
-            return Ok(json!({"pane_id": pane_id, "key": key, "via": "send_keys"}));
-        }
-    }
-    if let Some(csi) = item.csi {
-        let text: String = csi.into_iter().map(char::from).collect();
-        send_pane_text(pane_id, &text)?;
-        return Ok(json!({"pane_id": pane_id, "key": item.key, "via": "csi"}));
-    }
-    Err(MirrorError(format!(
-        "could not send key {name} to {pane_id}"
-    )))
+    .map(|_| ())
+    .map_err(|error| MirrorError(error.to_string()))
 }
 
 pub fn read_pane_text(pane_id: &str, lines: i64, ansi: bool) -> Result<String, MirrorError> {
-    let mut params = json!({"pane_id": pane_id, "source": "recent", "lines": lines});
-    if ansi {
-        params["ansi"] = json!(true);
-    }
+    let params = json!({"pane_id": pane_id, "source": "recent", "lines": lines,
+        "format": if ansi { "ansi" } else { "text" }});
     let mut api = bridge::herdr_api();
-    if let Ok(payload) = bridge::herdr_rpc(&mut api, "pane.read", params.clone()) {
-        let text = extract_read_text(&payload);
-        if !text.is_empty() {
-            return Ok(text);
-        }
-    }
-    if ansi {
-        params.as_object_mut().unwrap().remove("ansi");
-        params["source"] = json!("recent-unwrapped");
-        let mut api = bridge::herdr_api();
-        if let Ok(payload) = bridge::herdr_rpc(&mut api, "pane.read", params) {
-            let text = extract_read_text(&payload);
-            if !text.is_empty() {
-                return Ok(text);
-            }
-        }
+    // An empty text is a blank pane, not a failed read.
+    if let Ok(payload) = bridge::herdr_rpc(&mut api, "pane.read", params) {
+        return Ok(extract_read_text(&payload));
     }
     let lines_text = lines.to_string();
     let mut attempts = Vec::new();
@@ -2550,220 +2767,170 @@ pub fn read_pane_text(pane_id: &str, lines: i64, ansi: bool) -> Result<String, M
     Ok(output.stdout)
 }
 
-/// Herdr 0.8 exposes edge resize, not a one-shot PTY claim-size RPC.
-pub fn resize_herdr_pane(_pane_id: &str, _cols: i64, _rows: i64) {}
-
-pub fn resize_pane_from_tty(pane_id: &str) -> Result<Option<Value>, MirrorError> {
-    if !may_claim_client_size(pane_id) {
-        return Ok(None);
-    }
-    let output = bridge::run_cmd(&["stty", "size"], Duration::from_secs(2), None)
-        .map_err(|error| MirrorError(error.to_string()))?;
-    if output.returncode != 0 {
-        return Ok(None);
-    }
-    let dimensions: Vec<i64> = output
-        .stdout
-        .split_whitespace()
-        .filter_map(|value| value.parse().ok())
-        .collect();
-    if dimensions.len() != 2 {
-        return Ok(None);
-    }
-    let rows = dimensions[0];
-    let cols = dimensions[1];
-    resize_herdr_pane(pane_id, cols, rows);
-    Ok(Some(
-        json!({"pane_id": pane_id, "cols": cols, "rows": rows}),
-    ))
-}
-
-#[cfg(unix)]
-fn set_stdin_nonblocking(enabled: bool, previous: &mut Option<i32>) {
-    unsafe extern "C" {
-        fn fcntl(fd: i32, command: i32, ...) -> i32;
-    }
-    const F_GETFL: i32 = 3;
-    const F_SETFL: i32 = 4;
-    const O_NONBLOCK: i32 = 0o4000;
-    let fd = io::stdin().as_raw_fd();
-    unsafe {
-        if enabled {
-            let flags = fcntl(fd, F_GETFL);
-            if flags >= 0 {
-                *previous = Some(flags);
-                let _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-            }
-        } else if let Some(flags) = previous.take() {
-            let _ = fcntl(fd, F_SETFL, flags);
-        }
-    }
-}
-
-#[cfg(not(unix))]
-fn set_stdin_nonblocking(_enabled: bool, _previous: &mut Option<i32>) {}
-
-fn drain_stdin_to_pane(pane_id: &str) {
-    use std::io::IsTerminal;
-    if !io::stdin().is_terminal() {
-        return;
-    }
-    let mut buffer = [0_u8; 64];
-    match io::stdin().read(&mut buffer) {
-        Ok(0) => {}
-        Ok(count) => {
-            let text = String::from_utf8_lossy(&buffer[..count]);
-            let _ = send_pane_text(pane_id, &text);
-        }
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-        Err(_) => {}
-    }
-}
-
-struct TtyModeGuard {
-    saved: Option<String>,
-}
-
-impl TtyModeGuard {
-    fn enter(enabled: bool) -> Self {
-        use std::io::IsTerminal;
-        if !enabled || !io::stdin().is_terminal() {
-            return Self { saved: None };
-        }
-        let saved = bridge::run_cmd(&["stty", "-g"], Duration::from_secs(2), None)
-            .ok()
-            .filter(|output| output.returncode == 0)
-            .map(|output| output.stdout.trim().to_string())
-            .filter(|value| !value.is_empty());
-        if saved.is_some() {
-            let _ = bridge::run_cmd(&["stty", "cbreak", "-echo"], Duration::from_secs(2), None);
-        }
-        Self { saved }
-    }
-}
-
-impl Drop for TtyModeGuard {
-    fn drop(&mut self) {
-        if let Some(saved) = self.saved.as_deref() {
-            let _ = bridge::run_cmd(&["stty", saved], Duration::from_secs(2), None);
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn attach_pane_loop_with<W, F, S>(
-    pane_id: &str,
-    interval: f64,
-    _lines: i64,
-    send_input: bool,
-    raw_tty: bool,
-    follow_resize: bool,
-    _ansi: bool,
-    max_iterations: Option<usize>,
-    mut read_once: F,
-    mut sleeper: S,
-    stdout: &mut W,
-) -> Result<i32, MirrorError>
-where
-    W: Write,
-    F: FnMut() -> Result<String, MirrorError>,
-    S: FnMut(Duration),
-{
-    use std::io::IsTerminal;
-    env::set_var(ATTACH_ENV, pane_id);
-    let stdin_is_tty = io::stdin().is_terminal();
-    let _tty = TtyModeGuard::enter(raw_tty && send_input);
-    let mut old_flags = None;
-    if send_input && stdin_is_tty {
-        set_stdin_nonblocking(true, &mut old_flags);
-    }
-    if follow_resize {
-        let _ = resize_pane_from_tty(pane_id);
-    }
-    let header = format!("cmux-herdr attach-pane {pane_id}  (Ctrl-C to detach this viewer; Herdr pane stays alive)\n");
-    let mut last: Option<String> = None;
-    let mut iteration = 0;
-    let result = loop {
-        iteration += 1;
-        let text = match read_once() {
-            Ok(text) => text,
-            Err(error) => {
-                writeln!(stdout, "\ncmux-herdr: pane {pane_id} gone ({error})")
-                    .map_err(|error| MirrorError(error.to_string()))?;
-                stdout
-                    .flush()
-                    .map_err(|error| MirrorError(error.to_string()))?;
-                break Ok(1);
-            }
-        };
-        let (chunk, full_redraw) = engine::output_delta(last.as_deref(), &text);
-        if last.is_none() || full_redraw {
-            write!(stdout, "\x1b[H\x1b[2J{header}{text}")
-                .map_err(|error| MirrorError(error.to_string()))?;
-            if !text.ends_with('\n') {
-                writeln!(stdout).map_err(|error| MirrorError(error.to_string()))?;
-            }
-            stdout
-                .flush()
-                .map_err(|error| MirrorError(error.to_string()))?;
-        } else if !chunk.is_empty() {
-            write!(stdout, "{chunk}").map_err(|error| MirrorError(error.to_string()))?;
-            stdout
-                .flush()
-                .map_err(|error| MirrorError(error.to_string()))?;
-        }
-        last = Some(text);
-        if send_input {
-            drain_stdin_to_pane(pane_id);
-        }
-        if max_iterations.is_some_and(|limit| iteration >= limit) {
-            break Ok(0);
-        }
-        sleeper(Duration::from_secs_f64(interval.max(0.05)));
+/// Wait up to `pause` for keys and add them to `typed`. False: the terminal is
+/// gone.
+fn read_typed_bytes(typed: &mut Vec<u8>, pause: Duration) -> io::Result<bool> {
+    use rustix::event::{poll, PollFd, PollFlags};
+    let stdin = io::stdin();
+    let pause = pause.try_into().ok();
+    let mut buffer = [0_u8; 16 * 1024];
+    let read = match poll(&mut [PollFd::new(&stdin, PollFlags::IN)], pause.as_ref()) {
+        Ok(0) => return Ok(true),
+        Ok(_) => rustix::io::read(&stdin, &mut buffer),
+        Err(error) => Err(error),
     };
-    if send_input && stdin_is_tty {
-        set_stdin_nonblocking(false, &mut old_flags);
+    match read {
+        Ok(size) => {
+            typed.extend_from_slice(&buffer[..size]);
+            Ok(size > 0)
+        }
+        Err(rustix::io::Errno::INTR) => Ok(true),
+        Err(error) => Err(error.into()),
     }
-    result
 }
 
+/// Take the text out of `typed`. A character that arrived only in part stays
+/// for the next read.
+fn take_complete_text(typed: &mut Vec<u8>) -> String {
+    let held = typed.utf8_chunks().last().map_or(0, |chunk| {
+        let is_partial =
+            std::str::from_utf8(chunk.invalid()).is_err_and(|error| error.error_len().is_none());
+        if is_partial {
+            chunk.invalid().len()
+        } else {
+            0
+        }
+    });
+    let rest = typed.split_off(typed.len() - held);
+    let text = String::from_utf8_lossy(typed).into_owned();
+    *typed = rest;
+    text
+}
+
+/// The terminal mode to go back to, for the signal handler.
+static LINE_MODE: OnceLock<Termios> = OnceLock::new();
+
+/// Ctrl-C ends the viewer at once, also while it waits for Herdr.
+extern "C" fn leave_terminal(signal: i32) {
+    unsafe extern "C" {
+        fn _exit(code: i32) -> !;
+    }
+    // SAFETY: descriptor 0 stays open, and both calls are async-signal-safe.
+    unsafe {
+        if let Some(mode) = LINE_MODE.get() {
+            let stdin = std::os::fd::BorrowedFd::borrow_raw(0);
+            let _ = tcsetattr(stdin, OptionalActions::Now, mode);
+        }
+        _exit(128 + signal)
+    }
+}
+
+/// Hands every key to the viewer at once, until it is dropped.
+struct KeyMode;
+
+impl KeyMode {
+    fn enter() -> io::Result<Self> {
+        unsafe extern "C" {
+            fn signal(signal: i32, handler: extern "C" fn(i32)) -> usize;
+        }
+        let mut mode = tcgetattr(io::stdin())?;
+        let _ = LINE_MODE.set(mode.clone());
+        // Ctrl-C stays a signal. Enter stays a carriage return, as a program
+        // in the pane expects it.
+        mode.local_modes
+            .remove(LocalModes::ICANON | LocalModes::ECHO | LocalModes::IEXTEN);
+        mode.input_modes
+            .remove(InputModes::ICRNL | InputModes::IXON);
+        mode.special_codes[SpecialCodeIndex::VMIN] = 1;
+        mode.special_codes[SpecialCodeIndex::VTIME] = 0;
+        // SAFETY: the handler only makes async-signal-safe calls.
+        unsafe {
+            signal(2, leave_terminal);
+            signal(15, leave_terminal);
+        }
+        tcsetattr(io::stdin(), OptionalActions::Now, &mode)?;
+        Ok(Self)
+    }
+}
+
+impl Drop for KeyMode {
+    fn drop(&mut self) {
+        if let Some(mode) = LINE_MODE.get() {
+            let _ = tcsetattr(io::stdin(), OptionalActions::Now, mode);
+        }
+    }
+}
+
+/// Show one pane and send it what the user types, until the pane or the
+/// terminal is gone.
 pub fn attach_pane_loop(
     pane_id: &str,
     interval: f64,
     lines: i64,
     send_input: bool,
     raw_tty: bool,
-    follow_resize: bool,
     ansi: bool,
 ) -> Result<i32, MirrorError> {
-    let mut output = io::stdout();
-    attach_pane_loop_with(
-        pane_id,
-        interval,
-        lines,
-        send_input,
-        raw_tty,
-        follow_resize,
-        ansi,
-        None,
-        || read_pane_text(pane_id, lines, ansi),
-        std::thread::sleep,
-        &mut output,
-    )
-}
-
-pub fn wait_herdr_event(timeout: f64) -> bool {
-    let timeout = Duration::from_secs_f64(timeout.max(0.0));
-    let Some(mut session) = EventSession::try_open(
-        None,
-        Duration::from_secs_f64(timeout.as_secs_f64().max(0.1)),
-    ) else {
-        std::thread::sleep(Duration::from_secs_f64(timeout.as_secs_f64().max(0.05)));
-        return false;
-    };
-    let result = session.wait(timeout).is_some();
-    session.close();
-    result
+    use std::io::IsTerminal;
+    env::set_var(ATTACH_ENV, pane_id);
+    let failed = |error: io::Error| MirrorError(error.to_string());
+    let reads_keys = send_input && io::stdin().is_terminal();
+    let _mode = (raw_tty && reads_keys)
+        .then(KeyMode::enter)
+        .transpose()
+        .map_err(failed)?;
+    let pause = Duration::from_secs_f64(interval.max(0.05));
+    let header = format!("cmux-herdr attach-pane {pane_id}  (Ctrl-C to detach this viewer; Herdr pane stays alive)\n");
+    let mut stdout = io::stdout();
+    let mut last: Option<String> = None;
+    let mut typed = Vec::new();
+    let mut notice = String::new();
+    loop {
+        let text = match read_pane_text(pane_id, lines, ansi) {
+            Ok(text) => text,
+            Err(error) => {
+                if reads_keys {
+                    // Keys meant for the pane must not reach the local shell.
+                    let _ = tcflush(io::stdin(), QueueSelector::IFlush);
+                }
+                writeln!(stdout, "\ncmux-herdr: pane {pane_id} gone ({error})").map_err(failed)?;
+                return Ok(1);
+            }
+        };
+        let (chunk, full_redraw) = engine::output_delta(last.as_deref(), &text);
+        if last.is_none() || full_redraw {
+            let end = if text.ends_with('\n') { "" } else { "\n" };
+            write!(stdout, "\x1b[H\x1b[2J{header}{notice}{text}{end}").map_err(failed)?;
+        } else {
+            write!(stdout, "{chunk}").map_err(failed)?;
+        }
+        stdout.flush().map_err(failed)?;
+        last = Some(text);
+        if !reads_keys {
+            std::thread::sleep(pause);
+            continue;
+        }
+        if !read_typed_bytes(&mut typed, pause).map_err(failed)? {
+            return Ok(0);
+        }
+        let text = take_complete_text(&mut typed);
+        if text.is_empty() {
+            continue;
+        }
+        let outcome = match send_pane_text(pane_id, &text) {
+            Ok(()) => String::new(),
+            Err(error) => {
+                // What was typed while Herdr did not answer was typed blind.
+                typed.clear();
+                let _ = tcflush(io::stdin(), QueueSelector::IFlush);
+                format!("! {error}\n")
+            }
+        };
+        if outcome != notice {
+            notice = outcome;
+            last = None;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2951,6 +3118,8 @@ mod tests {
             None,
         );
         let mut runner = FakeCmuxRunner::default();
+        let focus = r#"{"focused":{"surface_id":"s1"}}"#;
+        runner.replies.push_back(Ok(command_output(0, focus, "")));
         for _ in 0..2 {
             runner
                 .replies
@@ -2969,7 +3138,7 @@ mod tests {
         assert!(runner
             .calls
             .iter()
-            .all(|args| args.first().is_some_and(|arg| arg == "new-split")));
+            .all(|args| ["identify", "new-split"].contains(&args[0].as_str())));
     }
 
     // Swift CLI 829c6a: reject aliases/flags absent from actual dispatch.
@@ -3097,7 +3266,10 @@ mod tests {
         let pane = "pane with 'quote'; $(printf injected) *";
         let command = attach_command(pane);
         let output = std::process::Command::new("sh")
-            .args(["-c", &format!("set -- {command}; printf '%s' \"$3\"")])
+            .args([
+                "-c",
+                &format!("for last in {command}; do :; done; printf '%s' \"$last\""),
+            ])
             .output()
             .unwrap();
         assert!(output.status.success());
@@ -3125,6 +3297,8 @@ mod tests {
             ..MirrorPlan::default()
         };
         let mut runner = FakeCmuxRunner::default();
+        let focus = r#"{"focused":{"surface_id":"source"}}"#;
+        runner.replies.push_back(Ok(command_output(0, focus, "")));
         runner
             .replies
             .push_back(Ok(command_output(0, r#"{"surface_id":"new-surface"}"#, "")));

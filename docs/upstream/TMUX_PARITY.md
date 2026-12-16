@@ -21,9 +21,9 @@ Legend: **Yes** in the plugin column is shipped userspace. **Yes** in the Native
 | Each inner **window/tab** → real cmux **tab** | Yes (`mirror` / `--tmux-parity`) | Virtual row only | Yes — one `RemoteHerdrWindowMirror` per Herdr tab |
 | Each inner **pane** → real **Bonsplit pane + TerminalPanel** | Extra viewer via `attach-pane` (not PTY theft) | Virtual row only | Yes — `makePanel(paneId)` like tmux |
 | Layout tree is source of truth (`horizontal` / `vertical` / leaf) | Yes (`src/layout.rs`, same JSON shape as `RemoteTmuxLayoutNode`) | Layout hints later | Yes — parse Herdr layouts into the same node type |
-| Pane create-order = DFS `paneIDsInOrder` | Yes | Snapshot order | Yes |
+| Pane create-order: outer split before the splits inside it | Yes | Snapshot order | Yes |
 | Split direction from tree (not alternate right/down) | Yes | n/a | Yes — `split-window` analogue = `pane.split` |
-| Divider **ratio** from assigned cells | `cmux set-ratio` via `RemoteHerdrImpose` fractions (tmux +1 cell) | n/a | Yes — `RemoteHerdrImpose.plan` → host `imposeDividerPlan()` |
+| Divider **ratio** | `cmux resize-pane` to the ratio in Herdr's `splits[]`; cell fractions (tmux +1 cell) when Herdr sends none | n/a | Yes — `RemoteHerdrImpose.plan` → host `imposeDividerPlan()` |
 | User **divider drag** → inner `resize-pane` | Session model only (`begin`/`resolve`/`end`); no Bonsplit owner | n/a | Yes — same drag-end → `pane.resize` round trip |
 | Feed-forward sizing (claim size, inner mux owns grid) | No one-shot claim: `pane.resize` is split-edge only; `terminal session --cols/--rows` is a live stream | n/a | Target: copy tmux `updateClientSize`; do not invent `pane.resize` cols/rows |
 | Event-driven reconcile + snapshot resync | Persistent `events.subscribe` + SessionHost pump (`watch --tmux-parity`) | `events.subscribe` | Yes — events + snapshot after gaps |
@@ -78,7 +78,7 @@ Status: **live** = runs in cmux today for tmux. Herdr column is honest.
 | Feed-forward `updateClientSize` from window geometry | Live machine | Claims from container + cell metrics only |
 | Zoom: base tree keeps panels, visible tree renders | Live machine | Hidden pane stays `live` |
 | Prune gone panes / close gone tabs | Live machine | `close_panel` / session `close_tab` |
-| Tab order = inner window order; drag-reorder pushes back | Plugin `move-tab` / live session host | Native TabManager still to apply |
+| Tab order = inner window order; drag-reorder pushes back | Plugin `cmux reorder-surface` / live session host | Native TabManager still to apply |
 | Close default local tab once mirrors exist | Live machine | `close_default_tabs` |
 | Session rename → workspace title (no echo loop) | Live machine | inbound `apply_session_title` |
 | Active-pane cwd → tab folder (background `cd` ignored) | Live machine | `route_cwd` + focus promote; native calls `updateRemotePanelDirectory` |
@@ -112,10 +112,10 @@ SSH ControlMaster, `tmux -CC` parser, `%layout-change` wire format, control-mode
 
 This is the plugin ceiling. Further depth is AppKit, not more Rust.
 
-- No Ghostty PTY theft; `attach-pane` is a second client, like `tmux attach` from another terminal. Reads/sends/resizes now use the same Unix-socket RPC as native SessionHost, then CLI fallback.
+- No Ghostty PTY theft; `attach-pane` is a second client, like `tmux attach` from another terminal. Reads and sends use the same Unix-socket RPC as native SessionHost, then CLI fallback.
 - No true `%output` byte stream; poll `pane.read` + incremental delta when the snapshot extends. Subscribe gaps force a snapshot resync. Timeout ticks paint only (no chrome remirror).
 - No Bonsplit divider-drag → `resize-pane` (the plugin has no Bonsplit owner). Native [RaviTharuma/cmux#17](https://github.com/RaviTharuma/cmux/pull/17) owns that host path.
-- `cmux split` / `set-ratio` / `move-tab` / `focus-surface` verbs differ across cmux CLI builds; the bridge tries fallbacks and records errors.
+- cmux CLI verbs differ across builds; the bridge uses `resize-pane`, `reorder-surface` and `focus-panel`, which every release since 0.60.0 has, and records errors. Without a `layout` in `cmux tree` (before 0.64.23, or while a Dock is open) it derives the dividers from the pane frames.
 - The live apply machine runs `make_panel` / output / drag / focus / size / attach in-process. Surfaces are in-memory Ghostty analogues — the plugin cannot open a real `TerminalPanel`.
 
 ### Native PR7 (must copy tmux, not invent a third model)
@@ -148,7 +148,7 @@ cmux-herdr start-agent reviewer --kind codex --pane w2:p3
 cmux-herdr notify "sync complete"
 cmux-herdr send-key <pane_id> C-Up       # encodes to Herdr ctrl+up
 cmux-herdr observe --method pane_surfaces
-cmux-herdr attach-pane <pane_id>         # cbreak + SIGWINCH + ANSI read
+cmux-herdr attach-pane <pane_id>         # key mode + ANSI read
 ```
 
 Safe default remains `mirror` (current tab only, no prune) so casual use does not close extra tabs.
@@ -166,7 +166,7 @@ Agent/worktree/manifest/title verbs that ssh-tmux does not have: see
 
 ### Native size-authority wire (2026-08-19)
 
-Same attach path also claims `size-authority-<fingerprint>` with the `native` sentinel (cleared on detach). Plugin `attach-pane` SIGWINCH handlers call `may_claim_client_size`, which no-ops when native owns the writer lease **or** when the file is `native` / `native:*`. Inspect via `cmux-herdr lease` / `doctor` (`size_authority` check).
+Same attach path also claims `size-authority-<fingerprint>` with the `native` sentinel (cleared on detach). The plugin's `attach-pane` viewer never resizes a Herdr pane, so it does not read this file. Inspect via `cmux-herdr lease` / `doctor` (`size_authority` check).
 
 ### Native lease heartbeat (2026-08-19)
 

@@ -67,15 +67,19 @@ pub struct LayoutNode {
     pub pane_id: Option<String>,
     pub children: Vec<LayoutNode>,
     pub rect: LayoutRect,
+    /// The divider Herdr reported for this split, when it did: more exact than
+    /// a quotient of cell counts.
+    pub ratio: Option<f64>,
 }
 
 impl LayoutNode {
-    fn leaf(pane_id: Option<String>, rect: LayoutRect) -> Self {
+    pub(crate) fn leaf(pane_id: Option<String>, rect: LayoutRect) -> Self {
         LayoutNode {
             kind: "pane".into(),
             pane_id,
             children: Vec::new(),
             rect,
+            ratio: None,
         }
     }
 
@@ -96,6 +100,9 @@ impl LayoutNode {
     pub fn first_child_ratio(&self) -> Option<f64> {
         if self.kind == "pane" || self.children.len() < 2 {
             return None;
+        }
+        if self.ratio.is_some() {
+            return self.ratio;
         }
         let axis = if self.kind == "horizontal" {
             "horizontal"
@@ -333,7 +340,51 @@ fn nary_split(direction: &str, children: Vec<LayoutNode>, raw: Option<&Value>) -
         pane_id: None,
         children,
         rect: rect.unwrap_or_default(),
+        ratio: None,
     }
+}
+
+/// Build the tree of a `PaneLayoutSnapshot`: `panes` are the leaves in tree
+/// order and every entry of `splits` names its place in its id,
+/// `split_<index>_root` or `split_<index>_<path>` with 0 for the first and 1
+/// for the second child.
+fn tree_from_splits(raw: &Value) -> Option<LayoutNode> {
+    let splits = raw.get("splits")?.as_array()?;
+    let panes = pane_rects_from_dicts(raw.get("panes")?.as_array()?);
+    let mut split_by_path = HashMap::new();
+    for split in splits {
+        let path = split.get("id")?.as_str()?.splitn(3, '_').nth(2)?;
+        split_by_path.insert(if path == "root" { "" } else { path }, split);
+    }
+    let mut leaves = panes.iter();
+    let root = node_at_path("", &split_by_path, &mut leaves);
+    if panes.len() != splits.len() + 1 || leaves.next().is_some() || root.is_none() {
+        return tree_from_rects(&panes);
+    }
+    root
+}
+
+fn node_at_path<'a>(
+    path: &str,
+    split_by_path: &HashMap<&str, &Value>,
+    leaves: &mut impl Iterator<Item = &'a (String, LayoutRect)>,
+) -> Option<LayoutNode> {
+    let Some(split) = split_by_path.get(path) else {
+        let (pane_id, rect) = leaves.next()?;
+        return Some(LayoutNode::leaf(Some(pane_id.clone()), *rect));
+    };
+    let direction = normalize_direction(split.get("direction")?.as_str()?)?;
+    let children = vec![
+        node_at_path(&format!("{path}0"), split_by_path, leaves)?,
+        node_at_path(&format!("{path}1"), split_by_path, leaves)?,
+    ];
+    let mut node = nary_split(&direction, children, Some(split));
+    // Herdr stores f32, so drop the digits that only come from the conversion.
+    node.ratio = split
+        .get("ratio")
+        .and_then(Value::as_f64)
+        .map(|ratio| (ratio * 10_000.0).round() / 10_000.0);
+    Some(node)
 }
 
 /// Parse a Herdr/tmux-shaped layout payload into a [`LayoutNode`]
@@ -360,6 +411,9 @@ pub fn parse_layout(raw: &Value) -> Option<LayoutNode> {
 }
 
 fn parse_layout_object(raw: &Value) -> Option<LayoutNode> {
+    if let Some(node) = tree_from_splits(raw) {
+        return Some(node);
+    }
     for wrap in ["layout", "root", "tree", "node"] {
         if let Some(nested) = raw.get(wrap) {
             if let Some(node) = parse_layout(nested) {
@@ -550,6 +604,7 @@ fn bsp(items: Vec<(String, LayoutRect)>) -> LayoutNode {
                 pane_id: None,
                 children: kids,
                 rect: bound,
+                ratio: None,
             }
         }
         Some((left, right, axis)) => {
@@ -563,6 +618,7 @@ fn bsp(items: Vec<(String, LayoutRect)>) -> LayoutNode {
                 pane_id: None,
                 children: vec![bsp(left), bsp(right)],
                 rect: bound,
+                ratio: None,
             }
         }
     }
@@ -600,8 +656,9 @@ fn partition_axis(items: &[(String, LayoutRect)], axis: &'static str) -> Option<
 
 // --- split plan --------------------------------------------------------------
 
-/// Sequential splits to create every non-root leaf under `root`
-/// (`split_specs`).
+/// Sequential splits to create every non-root leaf under `root`, in the order
+/// to make them: a split divides one whole pane, so an outer split has to exist
+/// before the splits inside its first child (`split_specs`).
 pub fn split_specs(root: &LayoutNode) -> Vec<SplitSpec> {
     let mut specs = Vec::new();
     walk_splits(root, &mut specs);
@@ -628,27 +685,23 @@ fn walk_splits(node: &LayoutNode, specs: &mut Vec<SplitSpec>) {
         .collect();
     let mut anchor = first_leaves[0].first().cloned().unwrap_or_default();
     for (index, child) in node.children.iter().enumerate() {
-        if index == 0 {
-            walk_splits(child, specs);
-            continue;
+        let next = index + 1;
+        if let Some(pane_id) = first_leaves.get(next).and_then(|leaves| leaves.first()) {
+            if !anchor.is_empty() {
+                specs.push(SplitSpec {
+                    pane_id: pane_id.clone(),
+                    split_from_pane_id: anchor,
+                    direction: direction.into(),
+                    ratio: if next == 1 {
+                        ratio
+                    } else {
+                        remaining_ratio(node, next)
+                    },
+                });
+                anchor = pane_id.clone();
+            }
         }
-        let leaves = &first_leaves[index];
-        if leaves.is_empty() || anchor.is_empty() {
-            walk_splits(child, specs);
-            continue;
-        }
-        specs.push(SplitSpec {
-            pane_id: leaves[0].clone(),
-            split_from_pane_id: anchor.clone(),
-            direction: direction.into(),
-            ratio: if index == 1 {
-                ratio
-            } else {
-                remaining_ratio(node, index)
-            },
-        });
         walk_splits(child, specs);
-        anchor = leaves[0].clone();
     }
 }
 

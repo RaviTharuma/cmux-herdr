@@ -13,6 +13,8 @@ mod api;
 mod bridge;
 #[path = "../src/control.rs"]
 mod control;
+#[path = "../src/divider.rs"]
+mod divider;
 #[path = "../src/engine.rs"]
 mod engine;
 #[path = "../src/handoff.rs"]

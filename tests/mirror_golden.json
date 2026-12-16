@@ -161,15 +161,15 @@
           ],
           "tabs": [
             {
-              "label": "Second",
-              "number": 2,
-              "tab_id": "w2:t2",
-              "workspace_id": "w2"
-            },
-            {
               "label": "First",
               "number": 1,
               "tab_id": "w2:t1",
+              "workspace_id": "w2"
+            },
+            {
+              "label": "Second",
+              "number": 2,
+              "tab_id": "w2:t2",
               "workspace_id": "w2"
             }
           ]
@@ -331,15 +331,15 @@
           ],
           "tabs": [
             {
-              "label": "Bee",
-              "number": 2,
-              "tab_id": "b",
-              "workspace_id": "w"
-            },
-            {
               "label": "Aye",
               "number": 1,
               "tab_id": "a",
+              "workspace_id": "w"
+            },
+            {
+              "label": "Bee",
+              "number": 2,
+              "tab_id": "b",
               "workspace_id": "w"
             }
           ]
@@ -1443,16 +1443,16 @@
           ],
           "tabs": [
             {
-              "tab_id": "t-true",
-              "workspace_id": "w",
-              "label": true,
-              "number": true
-            },
-            {
               "tab_id": "t-false",
               "workspace_id": "w",
               "label": 7,
               "number": false
+            },
+            {
+              "tab_id": "t-true",
+              "workspace_id": "w",
+              "label": true,
+              "number": true
             }
           ],
           "layouts": {}

@@ -13,12 +13,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use serde_json::{json, Map, Value};
 
-use crate::api::{self, ApiError, ApiOutcome, CliRunner, HerdrApi};
-use crate::bridge::{self, BridgeError};
+use crate::api::{self, ApiError, ApiOutcome, HerdrApi};
+use crate::bridge::{self, BridgeError, API_TIMEOUT};
 use crate::state::{self, SystemEnv};
 
 static VERSION: LazyLock<String> = LazyLock::new(crate::version::read_version);
-const API_TIMEOUT: Duration = Duration::from_secs(8);
 
 static WATCH_STOP: AtomicBool = AtomicBool::new(false);
 
@@ -56,41 +55,6 @@ fn install_watch_signals() {
 
 #[cfg(not(unix))]
 fn install_watch_signals() {}
-
-struct ProcessCliRunner;
-
-impl CliRunner for ProcessCliRunner {
-    fn run(&self, argv: &[String]) -> Result<Value, ApiError> {
-        let herdr =
-            bridge::which("herdr").ok_or_else(|| ApiError("herdr not found on PATH".into()))?;
-        let mut owned = Vec::with_capacity(argv.len() + 1);
-        owned.push(herdr);
-        owned.extend(argv.iter().cloned());
-        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
-        let proc = bridge::run_cmd(&refs, API_TIMEOUT, None)
-            .map_err(|error| ApiError(format!("failed to run herdr: {error}")))?;
-        if proc.returncode != 0 {
-            let detail = if !proc.stderr.trim().is_empty() {
-                proc.stderr.trim()
-            } else if !proc.stdout.trim().is_empty() {
-                proc.stdout.trim()
-            } else {
-                return Err(ApiError(proc.returncode.to_string()));
-            };
-            return Err(ApiError(detail.to_string()));
-        }
-        let text = proc.stdout.trim();
-        if text.is_empty() {
-            return Ok(json!({"ok": true}));
-        }
-        if text.starts_with('{') || text.starts_with('[') {
-            if let Ok(value) = serde_json::from_str(text) {
-                return Ok(value);
-            }
-        }
-        Ok(Value::String(text.to_string()))
-    }
-}
 
 fn json_flag() -> Arg {
     Arg::new("json").long("json").action(ArgAction::SetTrue)
@@ -152,8 +116,7 @@ fn mirror_args(command: Command) -> Command {
 }
 fn lifecycle_args(command: Command) -> Command {
     command
-        .arg(opt("socket"))
-        .arg(opt("session"))
+        .arg(opt("session").help("One Herdr workspace, by id or by name"))
         .arg(json_flag())
 }
 
@@ -212,13 +175,16 @@ pub fn build_parser() -> Command {
         )
         .arg(bool_opt("read-only"))
         .arg(bool_opt("no-raw-tty"))
-        .arg(bool_opt("no-resize"))
+        .arg(
+            bool_opt("no-resize")
+                .help("Accepted for older callers; the viewer never resizes the Herdr pane"),
+        )
         .arg(bool_opt("no-ansi"));
     let focus_tab = Command::new("focus-tab")
         .about("Focus herdr tab by id or label")
         .arg(str_arg("target").required(true));
     let focus_pane = Command::new("focus-pane")
-        .about("Focus herdr pane by id (via herdr agent focus; no zoom fallback)")
+        .about("Focus herdr pane by id (pane.focus; works for agents and plain shells)")
         .arg(str_arg("pane_id").required(true));
     let focus_workspace = Command::new("focus-workspace")
         .about("Focus herdr workspace by id")
@@ -267,8 +233,7 @@ pub fn build_parser() -> Command {
                 .action(ArgAction::SetTrue)
                 .help("Print the last persisted rail snapshot for this fingerprint"),
         )
-        .arg(opt("workspace"))
-        .arg(opt("socket"));
+        .arg(opt("workspace"));
     let associations = Command::new("associations")
         .about("Show hybrid pane/session association cache (parent map + status keys)")
         .arg(json_flag());
@@ -290,7 +255,6 @@ pub fn build_parser() -> Command {
     let observe = Command::new("observe")
         .about("remote.herdr.* observability (pane_surfaces / pane_grids / state / sessions)")
         .arg(opt("method").default_value("remote.herdr.pane_surfaces"))
-        .arg(opt("socket"))
         .arg(opt("session").default_value("main"))
         .arg(json_flag());
     let sessions = lifecycle_args(
@@ -431,7 +395,11 @@ pub fn build_parser() -> Command {
     let move_tab = Command::new("move-tab")
         .about("Move a Herdr tab (tab.move)")
         .arg(str_arg("tab_id").required(true))
-        .arg(opt("index").value_parser(clap::value_parser!(i64)))
+        .arg(
+            opt("index")
+                .value_parser(clap::value_parser!(i64))
+                .help("Put it before the tab now at this place, counted from 0; the number of tabs puts it last"),
+        )
         .arg(opt("workspace"))
         .arg(json_flag());
     let rename_pane = Command::new("rename-pane")
@@ -500,6 +468,8 @@ pub fn build_parser() -> Command {
     let release_agent = Command::new("release-agent")
         .about("Release agent on a pane (pane.release_agent; Herdr-only)")
         .arg(str_arg("pane_id").required(true))
+        .arg(opt("source").help("Release only the claim of this source (default: every claim)"))
+        .arg(opt("agent").help("Agent label of that claim (default: the pane's agent)"))
         .arg(json_flag());
     let clear_agent_authority = Command::new("clear-agent-authority")
         .about("Clear pane agent authority (pane.clear_agent_authority)")
@@ -511,9 +481,10 @@ pub fn build_parser() -> Command {
         .arg(bool_opt("clear"))
         .arg(json_flag());
     let layout_apply = Command::new("layout-apply")
-        .about("Apply a layout tree JSON (layout.apply)")
+        .about("Open a new tab with a layout tree JSON (layout.apply)")
         .arg(opt("tree").required(true))
-        .arg(opt("tab"))
+        .arg(opt("tab").help("Replace this tab: its panes and their programs are closed"))
+        .arg(bool_opt("force").help("Needed with --tab"))
         .arg(json_flag());
     let manifests = Command::new("manifests")
         .about("List/reload Herdr agent manifests (server.agent_manifests)")
@@ -533,7 +504,11 @@ pub fn build_parser() -> Command {
     let workspace_move = Command::new("workspace-move")
         .about("Move a workspace or block (workspace.move / move_block)")
         .arg(str_arg("workspace_id").required(true))
-        .arg(opt("index").value_parser(clap::value_parser!(i64)))
+        .arg(
+            opt("index")
+                .value_parser(clap::value_parser!(i64))
+                .help("Put it before the workspace now at this place, counted from 0; the number of workspaces puts it last"),
+        )
         .arg(opt("block"))
         .arg(json_flag());
     let sidebar = Command::new("sidebar")
@@ -556,6 +531,12 @@ pub fn build_parser() -> Command {
     Command::new("cmux-herdr")
         .about("cmux plugin for Herdr — project Herdr into cmux chrome the way cmux ssh-tmux projects remote tmux (status pills, tab/pane mirror, sessions/attach/detach/restore).")
         .version(VERSION.as_str()).subcommand_required(true).arg_required_else_help(true)
+        .arg(
+            opt("socket")
+                .value_name("PATH")
+                .global(true)
+                .help("Herdr server to talk to, as the absolute path of its socket (default: HERDR_SOCKET_PATH)"),
+        )
         .subcommands([status, doctor, lease, tree, sync, watch, mirror, attach_pane,
             focus_tab, focus_pane, focus_workspace, focus_agent, read_pane, read_agent,
             split, agents, associations, lock_title, unlock_title, clear, json_dump,
@@ -609,8 +590,7 @@ fn ensure_herdr() -> Result<(), i32> {
     }
 }
 fn call_api(method: &str, params: Value) -> Result<ApiOutcome, ApiError> {
-    let runner = ProcessCliRunner;
-    let mut api = HerdrApi::new(None, API_TIMEOUT).with_cli_runner(&runner);
+    let mut api = HerdrApi::new(None, API_TIMEOUT).with_cli_runner(&bridge::ProcessCliRunner);
     api.call(method, params, false)
 }
 fn print_api(outcome: ApiOutcome, json_output: bool, line: Option<String>) -> i32 {
@@ -711,11 +691,16 @@ fn generic_dispatch(name: &str, m: &ArgMatches) -> Option<i32> {
         }
         "move-tab" => {
             let id = s(m, "tab_id").unwrap();
-            insert_str(&mut p, "tab_id", Some(id));
-            if let Some(i) = m.get_one::<i64>("index") {
-                p.insert("index".into(), json!(i));
+            let Some(index) = m.get_one::<i64>("index") else {
+                return Some(die("move-tab: pass --index N"));
+            };
+            if s(m, "workspace").is_some_and(|ws| !id.starts_with(&format!("{ws}:"))) {
+                return Some(die(
+                    "move-tab: Herdr moves a tab only inside its workspace; drop --workspace",
+                ));
             }
-            insert_str(&mut p, "workspace_id", s(m, "workspace"));
+            insert_str(&mut p, "tab_id", Some(id));
+            p.insert("insert_index".into(), json!(index));
             ("tab.move", Some(format!("moved tab {id}")))
         }
         "rename-pane" => {
@@ -726,9 +711,8 @@ fn generic_dispatch(name: &str, m: &ArgMatches) -> Option<i32> {
         }
         "rename-agent" => {
             let target = s(m, "target").unwrap();
-            insert_str(&mut p, "pane_id", Some(target));
             insert_str(&mut p, "target", Some(target));
-            insert_str(&mut p, "label", s(m, "label"));
+            insert_str(&mut p, "name", s(m, "label"));
             ("agent.rename", Some(format!("renamed agent {target}")))
         }
         "notify" => {
@@ -739,18 +723,12 @@ fn generic_dispatch(name: &str, m: &ArgMatches) -> Option<i32> {
         "agent-explain" => {
             let target = s(m, "target").unwrap();
             insert_str(&mut p, "target", Some(target));
-            insert_str(&mut p, "pane_id", Some(target));
             ("agent.explain", Some(format!("explain {target}")))
         }
         "process-info" => {
             let id = s(m, "pane_id").unwrap();
             insert_str(&mut p, "pane_id", Some(id));
             ("pane.process_info", Some(format!("process {id}")))
-        }
-        "release-agent" => {
-            let id = s(m, "pane_id").unwrap();
-            insert_str(&mut p, "pane_id", Some(id));
-            ("pane.release_agent", Some(format!("released agent {id}")))
         }
         "clear-agent-authority" => {
             let id = s(m, "pane_id").unwrap();
@@ -773,6 +751,7 @@ fn dispatch(name: &str, m: &ArgMatches) -> i32 {
         "api" => cmd_api(m),
         "set-ratio" => cmd_set_ratio(m),
         "move-pane" => cmd_move_pane(m),
+        "release-agent" => cmd_release_agent(m),
         "start-agent" => cmd_start_agent(m),
         "wait-output" => cmd_wait_output(m),
         "agent-prompt" => cmd_agent_prompt(m),
@@ -821,6 +800,28 @@ fn dispatch(name: &str, m: &ArgMatches) -> i32 {
     }
 }
 
+/// Point this process and every `herdr` command it starts at `--socket`.
+fn use_named_socket(m: &ArgMatches) -> Result<(), String> {
+    let Some(given) = s(m, "socket") else {
+        return Ok(());
+    };
+    let socket = crate::lifecycle::validate_socket_path(Some(given))
+        .ok_or_else(|| format!("--socket needs an absolute path, not {given:?}"))?;
+    if std::env::var("HERDR_SOCKET_PATH").ok().as_ref() != Some(&socket) {
+        // These belong to the server of the pane that this command runs in.
+        for name in [
+            "HERDR_PANE_ID",
+            "HERDR_TAB_ID",
+            "HERDR_WORKSPACE_ID",
+            "HERDR_SERVER_PID",
+        ] {
+            std::env::remove_var(name);
+        }
+        std::env::set_var("HERDR_SOCKET_PATH", socket);
+    }
+    Ok(())
+}
+
 /// Parse and dispatch process arguments, returning the exact process exit code.
 pub fn run() -> i32 {
     run_from(std::env::args_os())
@@ -834,6 +835,9 @@ where
     match build_parser().try_get_matches_from(args) {
         Ok(matches) => {
             let (name, sub) = matches.subcommand().expect("required subcommand");
+            if let Err(error) = use_named_socket(&matches) {
+                return die(error);
+            }
             dispatch(name, sub)
         }
         Err(error) => {
@@ -873,15 +877,24 @@ fn cmd_api(m: &ArgMatches) -> i32 {
     run_api(m, method, params, None)
 }
 fn cmd_set_ratio(m: &ArgMatches) -> i32 {
-    let path = match s(m, "path") {
-        None => json!([]),
-        Some(raw) => match serde_json::from_str::<Value>(raw) {
-            Ok(v @ Value::Array(_)) => v,
-            Ok(_) => return die("--path must be a JSON array of hop indexes"),
-            Err(e) => return die(format!("invalid --path JSON: {e}")),
-        },
+    // One hop per split on the way: 0 or false is the first child.
+    let path: Vec<bool> = match s(m, "path").map(serde_json::from_str::<Value>) {
+        None => Vec::new(),
+        Some(Ok(Value::Array(hops))) => {
+            let sides = hops.iter().map(|hop| {
+                hop.as_bool()
+                    .or(hop.as_u64().filter(|n| *n < 2).map(|n| n == 1))
+            });
+            match sides.collect() {
+                Some(path) => path,
+                None => return die("--path hops must be 0 or 1"),
+            }
+        }
+        Some(Ok(_)) => return die("--path must be a JSON array of hop indexes"),
+        Some(Err(e)) => return die(format!("invalid --path JSON: {e}")),
     };
-    let mut p = json!({"ratio":*m.get_one::<f64>("ratio").unwrap(),"path":path});
+    let ratio = m.get_one::<f64>("ratio").unwrap().clamp(0.1, 0.9);
+    let mut p = json!({"ratio":ratio,"path":path});
     if let Some(tab) = s(m, "tab") {
         p["tab_id"] = json!(tab)
     }
@@ -916,11 +929,40 @@ fn cmd_move_pane(m: &ArgMatches) -> i32 {
         Some(format!("moved {id}")),
     )
 }
+fn cmd_release_agent(m: &ArgMatches) -> i32 {
+    let id = s(m, "pane_id").unwrap();
+    let line = Some(format!("released agent {id}"));
+    // Herdr ignores a release from a source that has no claim on the pane.
+    let Some(source) = s(m, "source") else {
+        return run_api(
+            m,
+            "pane.clear_agent_authority",
+            json!({"pane_id": id}),
+            line,
+        );
+    };
+    let agent = match s(m, "agent") {
+        Some(agent) => agent.to_string(),
+        None => match call_api("pane.get", json!({"pane_id": id})) {
+            Ok(outcome) => match outcome.result["pane"]["agent"].as_str() {
+                Some(agent) => agent.to_string(),
+                None => return die(format!("pane {id} has no agent")),
+            },
+            Err(error) => return die(error),
+        },
+    };
+    run_api(
+        m,
+        "pane.release_agent",
+        json!({"pane_id": id, "source": source, "agent": agent}),
+        line,
+    )
+}
 fn cmd_start_agent(m: &ArgMatches) -> i32 {
     let Some(kind) = s(m, "kind").or_else(|| s(m, "agent")) else {
         return die("start-agent: --kind is required (Herdr agent kind, e.g. codex)");
     };
-    let mut p = json!({"name":s(m,"name").unwrap(),"kind":kind,"pane_id":s(m,"pane").unwrap(),"target":s(m,"pane").unwrap()});
+    let mut p = json!({"name":s(m,"name").unwrap(),"kind":kind,"pane_id":s(m,"pane").unwrap()});
     if let Some(t) = timeout_ms(m) {
         p["timeout_ms"] = json!(t)
     }
@@ -936,18 +978,14 @@ fn cmd_start_agent(m: &ArgMatches) -> i32 {
     )
 }
 fn cmd_wait_output(m: &ArgMatches) -> i32 {
-    let literal = s(m, "match").or_else(|| s(m, "pattern"));
-    let regex = s(m, "regex");
-    if literal.is_none() && regex.is_none() {
+    let condition = if let Some(regex) = s(m, "regex") {
+        json!({"type": "regex", "value": regex})
+    } else if let Some(literal) = s(m, "match").or_else(|| s(m, "pattern")) {
+        json!({"type": "substring", "value": literal})
+    } else {
         return die("wait-output: pass --match TEXT or --regex PATTERN");
     };
-    let mut p = json!({"pane_id":s(m,"pane_id").unwrap()});
-    if let Some(r) = regex {
-        p["regex"] = json!(r)
-    } else {
-        p["pattern"] = json!(literal.unwrap());
-        p["match"] = json!(literal.unwrap())
-    }
+    let mut p = json!({"pane_id":s(m,"pane_id").unwrap(),"source":"recent","match":condition});
     if let Some(t) = timeout_ms(m) {
         p["timeout_ms"] = json!(t)
     }
@@ -960,37 +998,26 @@ fn cmd_wait_output(m: &ArgMatches) -> i32 {
 }
 fn cmd_agent_prompt(m: &ArgMatches) -> i32 {
     let target = s(m, "target").unwrap();
-    let mut p = json!({"target":target,"pane_id":target,"prompt":strings(m,"prompt").join(" ")});
-    let t = timeout_ms(m);
+    let mut p = json!({"target":target,"text":strings(m,"prompt").join(" ")});
     if b(m, "wait") || s(m, "until").is_some() {
-        let mut w = Map::new();
-        if let Some(u) = s(m, "until") {
-            w.insert("until".into(), json!(u));
-            p["until"] = json!(u)
-        }
-        if let Some(ms) = t {
-            w.insert("timeout_ms".into(), json!(ms));
-        }
-        p["wait"] = if w.is_empty() {
-            Value::Bool(true)
-        } else {
-            Value::Object(w)
-        }
-    }
-    if let Some(ms) = t {
-        p["timeout_ms"] = json!(ms)
+        p["wait"] = json!({});
+        add_wait_options(m, &mut p["wait"]);
     }
     run_api(m, "agent.prompt", p, Some(format!("prompted {target}")))
 }
+/// `--until` takes one state or several separated by commas.
+fn add_wait_options(m: &ArgMatches, params: &mut Value) {
+    if let Some(until) = s(m, "until") {
+        params["until"] = until.split(',').map(str::trim).collect();
+    }
+    if let Some(timeout) = timeout_ms(m) {
+        params["timeout_ms"] = json!(timeout);
+    }
+}
 fn cmd_agent_wait(m: &ArgMatches) -> i32 {
     let target = s(m, "target").unwrap();
-    let mut p = json!({"target":target,"pane_id":target});
-    if let Some(u) = s(m, "until") {
-        p["until"] = json!(u)
-    }
-    if let Some(t) = timeout_ms(m) {
-        p["timeout_ms"] = json!(t)
-    }
+    let mut p = json!({"target":target});
+    add_wait_options(m, &mut p);
     run_api(
         m,
         "agent.wait",
@@ -1002,25 +1029,29 @@ fn cmd_agent_wait(m: &ArgMatches) -> i32 {
     )
 }
 fn cmd_agent_view(m: &ArgMatches) -> i32 {
-    let target = s(m, "target").unwrap();
-    let mut p = json!({"target":target,"pane_id":target});
+    // Herdr keeps one view per source, so the target names that source.
+    let source = s(m, "target").unwrap();
     if b(m, "clear") {
         return run_api(
             m,
             "agent.view.clear",
-            p,
-            Some(format!("cleared view {target}")),
+            json!({"source": source}),
+            Some(format!("cleared view {source}")),
         );
     }
     let Some(view) = s(m, "view") else {
         return die("agent-view: pass VIEW or --clear");
     };
-    p["view"] = json!(view);
+    let mut p = match serde_json::from_str(view) {
+        Ok(fields @ Value::Object(_)) => fields,
+        _ => json!({"label": view}),
+    };
+    p["source"] = json!(source);
     run_api(
         m,
         "agent.view.set",
         p,
-        Some(format!("view {target}={view}")),
+        Some(format!("view {source}={view}")),
     )
 }
 fn cmd_window_title(m: &ArgMatches) -> i32 {
@@ -1047,8 +1078,18 @@ fn cmd_layout_apply(m: &ArgMatches) -> i32 {
         Ok(v) => v,
         Err(e) => return die(format!("invalid --tree JSON: {e}")),
     };
-    let mut p = json!({"layout":tree,"tree":tree});
+    // Also take what `layout` and `layout --json` print.
+    let root = ["/result/layout/root", "/layout/root", "/root"]
+        .iter()
+        .find_map(|place| tree.pointer(place))
+        .unwrap_or(&tree);
+    let mut p = json!({"root": root});
     if let Some(tab) = s(m, "tab") {
+        if !b(m, "force") {
+            return die(format!(
+                "layout-apply: this closes every pane of tab {tab} and starts new ones; pass --force to do that"
+            ));
+        }
         p["tab_id"] = json!(tab)
     }
     run_api(m, "layout.apply", p, Some("applied layout".into()))
@@ -1070,6 +1111,33 @@ fn cmd_manifests(m: &ArgMatches) -> i32 {
         )
     }
 }
+fn absolute_path(path: &str) -> String {
+    std::path::absolute(path)
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| path.into())
+}
+/// Also through a symbolic link, as for /tmp on macOS.
+fn is_same_path(one: &str, other: &str) -> bool {
+    let resolve = |path: &str| std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
+    resolve(one) == resolve(other)
+}
+/// Herdr removes a worktree by the workspace that shows it.
+fn find_worktree_workspace(path: &str) -> Result<String, String> {
+    let outcome =
+        call_api("worktree.list", json!({"cwd": path})).map_err(|error| error.to_string())?;
+    outcome.result["worktrees"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|worktree| {
+            worktree["path"]
+                .as_str()
+                .is_some_and(|other| is_same_path(other, path))
+        })
+        .and_then(|worktree| worktree["open_workspace_id"].as_str())
+        .map(str::to_string)
+        .ok_or_else(|| format!("worktree {path} is not open in Herdr; run: worktree open {path}"))
+}
 fn cmd_worktree(m: &ArgMatches) -> i32 {
     let action = s(m, "action").unwrap();
     let (method, p, line) = match action {
@@ -1077,10 +1145,10 @@ fn cmd_worktree(m: &ArgMatches) -> i32 {
         "create" => {
             let mut p = json!({});
             if let Some(v) = s(m, "path") {
-                p["path"] = json!(v)
+                p["path"] = json!(absolute_path(v))
             }
             if let Some(v) = s(m, "name") {
-                p["name"] = json!(v)
+                p["branch"] = json!(v)
             }
             ("worktree.create", p, "created worktree".into())
         }
@@ -1088,22 +1156,26 @@ fn cmd_worktree(m: &ArgMatches) -> i32 {
             let Some(t) = s(m, "target") else {
                 return die(format!("worktree {action}: pass TARGET id/path"));
             };
-            (
-                if action == "open" {
-                    "worktree.open"
-                } else {
-                    "worktree.remove"
-                },
-                json!({"id":t,"path":t}),
-                format!(
-                    "{} worktree {t}",
-                    if action == "open" {
-                        "opened"
-                    } else {
-                        "removed"
-                    }
-                ),
-            )
+            let path = t.contains('/').then(|| absolute_path(t));
+            if action == "open" {
+                // The path also tells Herdr which repository is meant.
+                let p = path.map_or_else(
+                    || json!({"branch": t}),
+                    |path| json!({"path": path, "cwd": path}),
+                );
+                ("worktree.open", p, format!("opened worktree {t}"))
+            } else {
+                let workspace = match path.map(|path| find_worktree_workspace(&path)) {
+                    None => t.to_string(),
+                    Some(Ok(workspace)) => workspace,
+                    Some(Err(error)) => return die(error),
+                };
+                (
+                    "worktree.remove",
+                    json!({"workspace_id": workspace}),
+                    format!("removed worktree {t}"),
+                )
+            }
         }
         _ => unreachable!(),
     };
@@ -1111,23 +1183,45 @@ fn cmd_worktree(m: &ArgMatches) -> i32 {
 }
 fn cmd_workspace_move(m: &ArgMatches) -> i32 {
     let id = s(m, "workspace_id").unwrap();
-    let (method, mut p, line) = if let Some(block) = s(m, "block") {
-        (
-            "workspace.move_block",
-            json!({"workspace_id":id,"block":block}),
-            format!("moved block {id}"),
-        )
-    } else {
-        (
+    let index = m.get_one::<i64>("index");
+    let Some(block) = s(m, "block") else {
+        let Some(index) = index else {
+            return die("workspace-move: pass --index N");
+        };
+        return run_api(
+            m,
             "workspace.move",
-            json!({"workspace_id":id}),
-            format!("moved workspace {id}"),
-        )
+            json!({"workspace_id": id, "insert_index": index}),
+            Some(format!("moved workspace {id}")),
+        );
     };
-    if let Some(i) = m.get_one::<i64>("index") {
-        p["index"] = json!(i)
+    // `--block` names the workspaces that move along, separated by commas.
+    let moved: Vec<&str> = std::iter::once(id)
+        .chain(block.split(',').map(str::trim))
+        .collect();
+    let mut p = json!({"workspace_ids": moved});
+    if let Some(index) = index {
+        let outcome = match call_api("workspace.list", json!({})) {
+            Ok(outcome) => outcome,
+            Err(error) => return die(error),
+        };
+        let before = outcome.result["workspaces"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|workspace| workspace["workspace_id"].as_str())
+            .skip(usize::try_from(*index).unwrap_or(0))
+            .find(|workspace| !moved.contains(workspace));
+        if let Some(before) = before {
+            p["before_workspace_id"] = json!(before);
+        }
     }
-    run_api(m, method, p, Some(line))
+    run_api(
+        m,
+        "workspace.move_block",
+        p,
+        Some(format!("moved block {id}")),
+    )
 }
 
 fn cmd_close_pane(m: &ArgMatches) -> i32 {
@@ -1223,19 +1317,11 @@ fn cmd_focus_target(m: &ArgMatches, kind: &str) -> i32 {
         }
         "pane" => {
             let value = s(m, "pane_id").unwrap();
-            (
-                value,
-                "agent.focus",
-                json!({"target":value,"pane_id":value}),
-            )
+            (value, "pane.focus", json!({"pane_id":value}))
         }
         _ => {
             let value = s(m, "target").unwrap();
-            (
-                value,
-                "agent.focus",
-                json!({"target":value,"pane_id":value}),
-            )
+            (value, "agent.focus", json!({"target":value}))
         }
     };
     match call_api(method, params) {
@@ -1383,21 +1469,20 @@ fn cmd_agents(m: &ArgMatches) -> i32 {
     0
 }
 
-fn rail_socket_path(explicit: Option<&str>) -> String {
-    explicit
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            std::env::var("HERDR_SOCKET_PATH")
-                .ok()
-                .filter(|s| !s.is_empty())
+fn current_socket_path() -> String {
+    std::env::var("HERDR_SOCKET_PATH")
+        .ok()
+        .filter(|socket| !socket.is_empty())
+        .unwrap_or_else(|| {
+            crate::live::default_socket_path()
+                .to_string_lossy()
+                .into_owned()
         })
-        .unwrap_or_else(|| default_herdr_socket_path().to_string_lossy().into_owned())
 }
 
 fn persist_rail_snapshot(snap: &crate::model::Snapshot, workspace: Option<&str>) -> Value {
     let fingerprint = state::collect_host_fingerprint(&SystemEnv);
-    let socket = rail_socket_path(None);
+    let socket = current_socket_path();
     let payload =
         crate::rail::project_and_persist(&SystemEnv, snap, &fingerprint, &socket, workspace);
     crate::rail::soft_publish_feed_events(workspace, &payload);
@@ -1435,7 +1520,7 @@ fn cmd_rail(m: &ArgMatches) -> i32 {
         Err(e) => return die(e),
     };
     let workspace = resolve_workspace(s(m, "workspace"));
-    let socket = rail_socket_path(s(m, "socket"));
+    let socket = current_socket_path();
     let payload = if flag("no-write") {
         crate::rail::build_rail_payload(
             &snap,
@@ -1974,13 +2059,6 @@ fn doctor_fingerprint_json(fingerprint: &state::Fingerprint) -> Value {
     })
 }
 
-fn default_herdr_socket_path() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default()
-        .join(".config/herdr/herdr.sock")
-}
-
 fn doctor_socket_info(path: &Path) -> Value {
     use std::os::unix::fs::MetadataExt;
 
@@ -2261,7 +2339,7 @@ fn diagnose_install() -> Value {
     let env_socket = std::env::var("HERDR_SOCKET_PATH")
         .ok()
         .filter(|socket| !socket.is_empty());
-    let default_socket = default_herdr_socket_path();
+    let default_socket = crate::live::default_socket_path();
     let socket_path = env_socket
         .as_deref()
         .map(PathBuf::from)
@@ -2312,6 +2390,10 @@ fn diagnose_install() -> Value {
         "via": api_via,
         "detail": api_detail,
     }));
+
+    checks.push(crate::event_stream::check_event_stream(
+        &event_stream_record_path(),
+    ));
 
     let fingerprint = state::collect_host_fingerprint(&SystemEnv);
     let fingerprint_json = doctor_fingerprint_json(&fingerprint);
@@ -2409,10 +2491,10 @@ fn diagnose_install() -> Value {
     let size_authority = size_env.clone().or(size_file);
     let size_detail = match size_authority.as_deref() {
         Some(authority) if authority == "native" || authority.starts_with("native:") => {
-            format!("size-authority=native (plugin SIGWINCH no-op); value={authority}")
+            format!("size-authority=native; value={authority}")
         }
         Some(authority) => format!("size-authority pane={authority}"),
-        None => "size-authority unset (first attach may claim)".to_string(),
+        None => "size-authority unset".to_string(),
     };
     checks.push(json!({
         "name": "size_authority",
@@ -2702,14 +2784,14 @@ fn cmd_send_key(m: &ArgMatches) -> i32 {
         return die(format!("unknown key name: {name}"));
     };
     if let Some(key) = input.key.as_deref() {
-        if call_api(
-            "pane.send_keys",
-            json!({"pane_id":pane,"keys":key,"key":key}),
-        )
-        .is_ok()
-        {
-            println!("sent {key} to {pane} via send_keys");
-            return 0;
+        match call_api("pane.send_keys", json!({"pane_id":pane,"keys":[key]})) {
+            Ok(_) => {
+                println!("sent {key} to {pane} via send_keys");
+                return 0;
+            }
+            // Only a key that Herdr refused goes out as a terminal sequence.
+            Err(error) if error.is_uncertain => return die(error),
+            Err(_) => {}
         }
     }
     if let Some(csi) = input.csi {
@@ -2749,6 +2831,11 @@ fn cmd_mirror(m: &ArgMatches) -> i32 {
     if crate::mirror::is_attach_process() {
         return die("refusing to nest mirror inside attach-pane");
     }
+    if !b(m, "dry-run") {
+        if let Err(error) = api::require_endpoint() {
+            return die(error);
+        }
+    }
     if let Err(code) = ensure_herdr() {
         return code;
     }
@@ -2785,6 +2872,8 @@ fn cmd_mirror(m: &ArgMatches) -> i32 {
     }
 }
 
+const NEEDS_ABSOLUTE_SOCKET: &str = "need an absolute Herdr socket (--socket or HERDR_SOCKET_PATH)";
+
 type WatchPump = crate::pump::LivePump<crate::pump::ApiTransport<'static>>;
 
 fn watch_fingerprint_key() -> String {
@@ -2799,21 +2888,12 @@ fn watch_note(note: &mut String, text: String) {
     eprintln!("{note}");
 }
 
-fn watch_attach_from_snapshot(
-    m: &ArgMatches,
-) -> Result<(Option<crate::live::LiveApplyHost>, Value), String> {
+fn watch_attach_from_snapshot() -> Result<(Option<crate::live::LiveApplyHost>, Value), String> {
+    let socket = crate::live::resolve_socket_path().ok_or(NEEDS_ABSOLUTE_SOCKET)?;
     let snap = fetch_snapshot().map_err(|error| error.to_string())?;
     let desired = crate::mirror::desired_mirrors(&snap, "all", None, None, true)
         .map_err(|error| error.to_string())?;
     let windows = crate::mirror::build_herdr_windows(&snap, &desired);
-    let explicit_socket = m
-        .try_get_one::<String>("socket")
-        .ok()
-        .flatten()
-        .map(String::as_str);
-    let socket = crate::live::resolve_socket_path(explicit_socket).ok_or_else(|| {
-        "need an absolute Herdr socket (--socket or HERDR_SOCKET_PATH)".to_string()
-    })?;
     let sessions = crate::live::sessions_from_snapshot(&snap);
     Ok(crate::live::attach_live(
         &windows, &sessions, &socket, true, true,
@@ -2865,7 +2945,7 @@ fn watch_reconcile_host(
         }
         return Ok(());
     }
-    let (host, attached) = match watch_attach_from_snapshot(m) {
+    let (host, attached) = match watch_attach_from_snapshot() {
         Ok(attached) => attached,
         Err(error) => {
             watch_note(note, format!("cmux-herdr watch: attach skipped: {error}"));
@@ -2905,8 +2985,7 @@ fn watch_windows_from_live_snapshot() -> Result<Vec<crate::engine::HerdrWindow>,
 }
 
 fn make_watch_pump() -> WatchPump {
-    let mut api = HerdrApi::new(None, API_TIMEOUT);
-    let _ = api.open();
+    let api = HerdrApi::new(None, API_TIMEOUT);
     crate::pump::LivePump::new(crate::pump::ApiTransport::new(Some(api)))
 }
 
@@ -2957,11 +3036,11 @@ fn watch_resync(
     Ok(())
 }
 
-fn watch_apply_event(
+fn watch_apply_events(
     m: &ArgMatches,
     live_host: Option<&mut crate::live::LiveApplyHost>,
     pump: Option<&mut WatchPump>,
-    event: Option<&Value>,
+    events: &[Value],
     event_gap: bool,
 ) -> Result<(), String> {
     if let (Some(live_host), Some(pump)) = (live_host, pump) {
@@ -2969,24 +3048,50 @@ fn watch_apply_event(
             watch_resync(live_host, pump, "event_gap")?;
             return watch_project(m);
         }
-        if let Some(event) = event {
-            let pumped = pump.handle_event(Some(event), Some(live_host));
-            if pumped.resync {
-                watch_resync(live_host, pump, &pumped.log)?;
-            }
-            return match crate::pump::watch_followup(Some(&pumped), true, false) {
-                "project" => watch_project(m),
-                "pills" => watch_sync_pills(m),
-                _ => Ok(()),
-            };
+        if events.is_empty() {
+            let _ = pump.poll(Some(live_host));
+            return Ok(());
         }
-        let _ = pump.poll(Some(live_host));
+        let pumped: Vec<_> = events
+            .iter()
+            .map(|event| pump.handle_event(Some(event), Some(live_host)))
+            .collect();
+        // One projection covers the whole batch.
+        let wants = |result: &&crate::pump::PumpResult, followup: &str| {
+            crate::pump::watch_followup(Some(result), true, false) == followup
+        };
+        if let Some(changed) = pumped.iter().find(|result| wants(result, "project")) {
+            watch_resync(live_host, pump, &changed.log)?;
+            return watch_project(m);
+        }
+        if pumped.iter().any(|result| wants(&result, "pills")) {
+            return watch_sync_pills(m);
+        }
         return Ok(());
     }
-    if event_gap || event.is_none() || tmux_parity(m) {
+    if event_gap || events.is_empty() || tmux_parity(m) {
         watch_project(m)
     } else {
         watch_sync_pills(m)
+    }
+}
+
+/// One record per Herdr socket: `watch` and `doctor` can run in different
+/// terminals, so the host fingerprint of the two may differ.
+fn event_stream_record_path() -> PathBuf {
+    state::state_dir(&SystemEnv).join(format!(
+        "watch-events-{}.json",
+        crate::live::endpoint_hash(&current_socket_path())
+    ))
+}
+
+fn watch_pause(duration: Duration) {
+    let deadline = std::time::Instant::now() + duration;
+    while !WATCH_STOP.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+        std::thread::sleep(
+            Duration::from_millis(250)
+                .min(deadline.saturating_duration_since(std::time::Instant::now())),
+        );
     }
 }
 
@@ -2997,6 +3102,11 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
         } else {
             cmd_mirror(m)
         };
+    }
+    if !b(m, "pills-only") && !b(m, "dry-run") {
+        if let Err(error) = api::require_endpoint() {
+            return die(error);
+        }
     }
     if let Err(code) = ensure_herdr() {
         return code;
@@ -3017,10 +3127,10 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
     );
 
     let want_events = tmux_parity(m) || b(m, "events");
-    let mut event_session = want_events
-        .then(|| crate::socket::EventSession::try_open(None, wait))
-        .flatten();
-    if event_session.is_some() {
+    let mut stream = want_events.then(|| {
+        crate::event_stream::EventStream::new((!b(m, "dry-run")).then(event_stream_record_path))
+    });
+    if stream.as_mut().is_some_and(|stream| stream.refresh()) {
         eprintln!("cmux-herdr watch: holding Herdr events.subscribe session");
     }
     let mut live_host = None;
@@ -3059,43 +3169,34 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
                 watch_project(m)?;
                 initial = false;
                 last_resync = Some(std::time::Instant::now());
+                if let Some(stream) = stream.as_mut() {
+                    stream.note_refresh();
+                }
                 return Ok(());
             }
-            if want_events {
-                let event = if let Some(session) = event_session.as_mut() {
-                    session.wait(wait)
+            if let Some(stream) = stream.as_mut() {
+                let (events, lost) = if stream.is_open() {
+                    stream.wait(wait)
                 } else {
-                    let _ = crate::mirror::wait_herdr_event(interval);
-                    None
+                    watch_pause(wait);
+                    (Vec::new(), false)
                 };
-                let mut event_gap = false;
-                if event.is_none()
-                    && event_session
-                        .as_ref()
-                        .is_some_and(|session| !session.alive())
-                {
-                    if let Some(mut dead) = event_session.take() {
-                        dead.close();
-                    }
-                    event_session = crate::socket::EventSession::try_open(None, wait);
-                    event_gap = true;
-                }
-                if !event_gap
-                    && live_host.is_some()
+                let is_due = live_host.is_some()
                     && pump.is_some()
-                    && last_resync.is_some_and(|last| last.elapsed() >= periodic_resync)
-                {
-                    event_gap = true;
+                    && last_resync.is_none_or(|last| last.elapsed() >= periodic_resync);
+                let panes_changed = events.iter().any(|event| {
+                    crate::pump::classify_event(Some(event)) == crate::pump::KIND_TOPOLOGY
+                });
+                let mut event_gap = lost || is_due;
+                if event_gap || panes_changed || !stream.is_open() {
+                    event_gap |= stream.refresh();
                 }
-                watch_apply_event(
-                    m,
-                    live_host.as_mut(),
-                    pump.as_mut(),
-                    event.as_ref(),
-                    event_gap,
-                )?;
+                watch_apply_events(m, live_host.as_mut(), pump.as_mut(), &events, event_gap)?;
                 if event_gap {
                     last_resync = Some(std::time::Instant::now());
+                }
+                if event_gap || !events.is_empty() || live_host.is_none() {
+                    stream.note_refresh();
                 }
             } else {
                 watch_project(m)?;
@@ -3107,17 +3208,12 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
             Err(error) => {
                 errors.report(format!("cmux-herdr: {error}"));
                 initial = false;
+                // The change is not shown yet, so read a snapshot next time.
+                last_resync = None;
             }
         }
-        if want_events {
-            continue;
-        }
-        let deadline = std::time::Instant::now() + wait;
-        while !WATCH_STOP.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
-            std::thread::sleep(
-                Duration::from_millis(250)
-                    .min(deadline.saturating_duration_since(std::time::Instant::now())),
-            );
+        if !want_events {
+            watch_pause(wait);
         }
     }
 
@@ -3132,13 +3228,15 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
     if let Some(mut pump) = pump {
         pump.close();
     }
-    if let Some(mut session) = event_session {
-        session.close();
-    }
     0
 }
 
 fn cmd_attach_pane(m: &ArgMatches) -> i32 {
+    if !b(m, "read-only") {
+        if let Err(error) = api::require_endpoint() {
+            return die(error);
+        }
+    }
     if let Err(code) = ensure_herdr() {
         return code;
     }
@@ -3148,7 +3246,6 @@ fn cmd_attach_pane(m: &ArgMatches) -> i32 {
         *m.get_one::<i64>("lines").unwrap(),
         !b(m, "read-only"),
         !b(m, "no-raw-tty"),
-        !b(m, "no-resize"),
         !b(m, "no-ansi"),
     ) {
         Ok(code) => code,
@@ -3156,9 +3253,7 @@ fn cmd_attach_pane(m: &ArgMatches) -> i32 {
     }
 }
 
-fn live_inputs(
-    m: &ArgMatches,
-) -> Result<
+fn live_inputs() -> Result<
     (
         crate::model::Snapshot,
         Vec<crate::engine::HerdrWindow>,
@@ -3166,11 +3261,10 @@ fn live_inputs(
     ),
     i32,
 > {
+    let socket = crate::live::resolve_socket_path().ok_or_else(|| die(NEEDS_ABSOLUTE_SOCKET))?;
     let snap = fetch_snapshot().map_err(die)?;
     let desired = crate::mirror::desired_mirrors(&snap, "all", None, None, true).map_err(die)?;
     let windows = crate::mirror::build_herdr_windows(&snap, &desired);
-    let socket = crate::live::resolve_socket_path(s(m, "socket"))
-        .ok_or_else(|| die("need an absolute Herdr socket (--socket or HERDR_SOCKET_PATH)"))?;
     Ok((snap, windows, socket))
 }
 
@@ -3178,23 +3272,21 @@ fn cmd_live(name: &str, m: &ArgMatches) -> i32 {
     if let Err(code) = ensure_herdr() {
         return code;
     }
-    let (snap, windows, socket) = match live_inputs(m) {
+    let (mut snap, windows, socket) = match live_inputs() {
         Ok(v) => v,
         Err(code) => return code,
     };
+    // `observe` calls the whole server "main".
+    let mut session = "main".to_string();
+    if let Some(wanted) = s(m, "session").filter(|wanted| name != "observe" || *wanted != "main") {
+        session = match crate::live::keep_session(&mut snap, wanted) {
+            Ok(id) => id,
+            Err(error) => return die(error),
+        };
+    }
     let payload = match name {
         "attach" => {
-            let mut sessions = crate::live::sessions_from_snapshot(&snap);
-            if let Some(wanted) = s(m, "session") {
-                let matched: Vec<_> = sessions
-                    .iter()
-                    .filter(|item| item.session_id == wanted || item.name == wanted)
-                    .cloned()
-                    .collect();
-                if !matched.is_empty() {
-                    sessions = matched
-                }
-            }
+            let sessions = crate::live::sessions_from_snapshot(&snap);
             let (_, payload) =
                 crate::live::attach_live(&windows, &sessions, &socket, !b(m, "no-activate"), true);
             payload
@@ -3216,12 +3308,7 @@ fn cmd_live(name: &str, m: &ArgMatches) -> i32 {
             if method == "remote.herdr.sessions" {
                 crate::live::list_sessions_live(&snap, &socket)
             } else {
-                let (_, payload) = crate::live::observe_live(
-                    &windows,
-                    &socket,
-                    &method,
-                    s(m, "session").unwrap_or("main"),
-                );
+                let (_, payload) = crate::live::observe_live(&windows, &socket, &method, &session);
                 payload
             }
         }

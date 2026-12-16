@@ -46,7 +46,8 @@ Aktuelle Version: **v0.8.0**.
 ## Installation
 
 Offizielle Installation ist der cmux-Plugin-Manager plus die `cmux-herdr`-CLI.
-Native Herdr-Chrome ist parent cmux (#8736 / #10045). Dieses Plugin kopiert
+Native Herdr-Chrome gehört in cmux selbst; die Vorschläge dafür (#8736 / #10045)
+wurden ohne Merge geschlossen. Dieses Plugin kopiert
 keine Custom-Sidebar nach `~/.config/cmux/sidebars/`.
 
 ```bash

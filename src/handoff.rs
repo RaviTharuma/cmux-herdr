@@ -549,7 +549,7 @@ pub fn resolve_writer(fingerprint: &str, our_pid: Option<i64>, now: Option<i64>)
     }
 }
 
-fn atomic_write(path: &Path, payload: &Value) -> io::Result<()> {
+pub(crate) fn atomic_write(path: &Path, payload: &Value) -> io::Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;

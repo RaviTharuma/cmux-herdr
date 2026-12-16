@@ -27,19 +27,33 @@ use crate::socket::{socket_path_from_env, ErrorStage, SocketClient, SocketError}
 
 /// User-facing Herdr API failure (allowlist, transport, or CLI) (`ApiError`).
 #[derive(Debug)]
-pub struct ApiError(pub String);
+pub struct ApiError {
+    pub message: String,
+    /// Herdr may have carried the request out, so nothing may send it again.
+    pub is_uncertain: bool,
+}
 
 impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
+        write!(f, "{}", self.message)
     }
 }
 
 impl std::error::Error for ApiError {}
 
 impl ApiError {
-    fn new(msg: impl Into<String>) -> Self {
-        ApiError(msg.into())
+    pub fn new(msg: impl Into<String>) -> Self {
+        ApiError {
+            message: msg.into(),
+            is_uncertain: false,
+        }
+    }
+
+    pub fn uncertain(msg: impl Into<String>) -> Self {
+        ApiError {
+            message: msg.into(),
+            is_uncertain: true,
+        }
     }
 }
 
@@ -92,6 +106,7 @@ const ALLOWED_METHODS: &[&str] = &[
     "pane.process_info",
     "pane.neighbor",
     "pane.edges",
+    "pane.focus",
     "pane.focus_direction",
     "pane.resize",
     "pane.list",
@@ -158,6 +173,15 @@ const REPLAY_SAFE_READS: &[&str] = &[
     "agent.read",
 ];
 
+/// Reads that wait or stream. They change nothing, but are not sent twice.
+const WAITING_READS: &[&str] = &[
+    "agent.explain",
+    "agent.wait",
+    "pane.wait_for_output",
+    "events.subscribe",
+    "events.wait",
+];
+
 /// Return `method` if it is a published, non-forbidden RPC
 /// (`assert_method_allowed`). Errors when empty, forbidden, or not allowlisted.
 pub fn assert_method_allowed(method: &str) -> Result<String> {
@@ -180,6 +204,17 @@ pub fn assert_method_allowed(method: &str) -> Result<String> {
 
 fn is_replay_safe(method: &str) -> bool {
     REPLAY_SAFE_READS.contains(&method)
+}
+
+/// Refuse a change while nobody said which Herdr server is meant. Reads may
+/// fall back to Herdr's default server, changes may not.
+pub fn require_endpoint() -> Result<()> {
+    if std::env::var_os("HERDR_SOCKET_PATH").is_some_and(|path| !path.is_empty()) {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        "which Herdr server? Nothing was changed. Run this inside a Herdr pane, or name the socket with --socket PATH or HERDR_SOCKET_PATH (`herdr status server --json` prints it)",
+    ))
 }
 
 /// Pull pane/agent text out of a socket result or CLI blob (`extract_read_text`).
@@ -205,7 +240,7 @@ pub fn extract_read_text(payload: &Value) -> String {
                     .collect::<Vec<_>>()
                     .join("\n");
             }
-            for key in ["result", "pane", "agent"] {
+            for key in ["result", "read", "pane", "agent"] {
                 if let Some(nested) = map.get(key) {
                     if !std::ptr::eq(nested, payload) {
                         let text = extract_read_text(nested);
@@ -276,6 +311,32 @@ fn s_or(params: &Value, a: &str, b: &str) -> String {
     } else {
         s(params, b)
     }
+}
+
+/// A string, or each string of an array. Herdr wants arrays for `keys` and
+/// `until`; `api --params` may still carry a single string.
+fn words(value: Option<&Value>) -> Vec<String> {
+    match value {
+        Some(Value::Array(items)) => items.iter().map(|item| str_of(Some(item))).collect(),
+        other => Some(str_of(other))
+            .filter(|word| !word.is_empty())
+            .into_iter()
+            .collect(),
+    }
+}
+
+/// The time a waiting method may need beyond a normal request. Without a
+/// `timeout_ms` Herdr waits until the condition is true.
+fn wait_time(method: &str, params: &Value) -> Duration {
+    const WITHOUT_LIMIT: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+    let options = match method {
+        "pane.wait_for_output" | "agent.wait" => params,
+        "agent.prompt" if params["wait"].is_object() => &params["wait"],
+        _ => return Duration::ZERO,
+    };
+    options["timeout_ms"]
+        .as_u64()
+        .map_or(WITHOUT_LIMIT, Duration::from_millis)
 }
 
 /// Render a numeric/JSON param as Python's `str(x)` would for argv (used for
@@ -407,6 +468,10 @@ pub fn build_cli_argv(method: &str, params: &Value) -> Option<Vec<String>> {
     if method == "pane.get" && !pane.is_empty() {
         return v(&["pane", "get", &pane]);
     }
+    if method == "pane.focus" && !pane.is_empty() {
+        // `herdr pane focus` only takes a direction; this focuses agent panes.
+        return Some(vec!["agent".into(), "focus".into(), pane]);
+    }
     if method == "pane.focus_direction" && !direction.is_empty() {
         let mut argv = vec![
             "pane".into(),
@@ -427,7 +492,7 @@ pub fn build_cli_argv(method: &str, params: &Value) -> Option<Vec<String>> {
         if keys.is_empty() {
             return None;
         }
-        return Some(vec!["pane".into(), "send-keys".into(), pane, keys]);
+        return Some([vec!["pane".into(), "send-keys".into(), pane], keys].concat());
     }
     if method == "pane.read" && !pane.is_empty() {
         let mut argv = vec!["pane".into(), "read".into(), pane];
@@ -436,14 +501,15 @@ pub fn build_cli_argv(method: &str, params: &Value) -> Option<Vec<String>> {
             if src.is_empty() {
                 "recent".into()
             } else {
-                src
+                // The socket says `recent_unwrapped`, the CLI `recent-unwrapped`.
+                src.replace('_', "-")
             }
         };
         argv.extend(["--source".into(), source]);
         if let Some(lines) = non_null(params.get("lines")) {
             argv.extend(["--lines".into(), num_str(lines)]);
         }
-        if truthy(params.get("ansi")) {
+        if truthy(params.get("ansi")) || s(params, "format") == "ansi" {
             argv.push("--ansi".into());
         }
         return Some(argv);
@@ -555,17 +621,30 @@ pub fn build_cli_argv(method: &str, params: &Value) -> Option<Vec<String>> {
         argv.extend(cli_pane_target(&pane));
         return Some(argv);
     }
-    if method == "pane.release_agent" && !pane.is_empty() {
-        return Some(vec!["pane".into(), "release-agent".into(), pane]);
-    }
-    if method == "pane.clear_agent_authority" && !pane.is_empty() {
-        return Some(vec!["pane".into(), "clear-agent-authority".into(), pane]);
+    if method == "pane.release_agent" {
+        let (source, agent) = (s(params, "source"), s(params, "agent"));
+        if pane.is_empty() || source.is_empty() || agent.is_empty() {
+            return None;
+        }
+        return v(&[
+            "pane",
+            "release-agent",
+            &pane,
+            "--source",
+            &source,
+            "--agent",
+            &agent,
+        ]);
     }
     if method == "pane.rename" && !pane.is_empty() && !label.is_empty() {
         return Some(vec!["pane".into(), "rename".into(), pane, label]);
     }
     if method == "pane.wait_for_output" && !pane.is_empty() {
-        let mat = {
+        let condition = &params["match"];
+        let value = s(condition, "value");
+        let mat = if condition["type"] == "substring" {
+            value.clone()
+        } else {
             let m = s(params, "pattern");
             if !m.is_empty() {
                 m
@@ -578,7 +657,11 @@ pub fn build_cli_argv(method: &str, params: &Value) -> Option<Vec<String>> {
                 }
             }
         };
-        let regex = s(params, "regex");
+        let regex = if condition["type"] == "regex" {
+            value
+        } else {
+            s(params, "regex")
+        };
         if mat.is_empty() && regex.is_empty() {
             return None;
         }
@@ -614,28 +697,23 @@ pub fn build_cli_argv(method: &str, params: &Value) -> Option<Vec<String>> {
     if method == "agent.prompt" && !pane.is_empty() && !text.is_empty() {
         let mut argv = vec!["agent".into(), "prompt".into(), pane, text];
         let wait = params.get("wait");
-        let mut until = s(params, "until");
-        if let Some(w) = wait.and_then(Value::as_object) {
-            if until.is_empty() {
-                until = str_of(w.get("until"));
-            }
+        let mut until = words(params.get("until"));
+        if until.is_empty() {
+            until = words(wait.and_then(|wait| wait.get("until")));
         }
-        let wants_wait =
-            truthy(wait) || !until.is_empty() || matches!(wait, Some(Value::Bool(true)));
-        if wants_wait {
+        if truthy(wait) || wait.is_some_and(Value::is_object) || !until.is_empty() {
             argv.push("--wait".into());
         }
-        if !until.is_empty() {
-            argv.extend(["--until".into(), until]);
+        for status in until {
+            argv.extend(["--until".into(), status]);
         }
         argv.extend(cli_timeout(params));
         return Some(argv);
     }
     if method == "agent.wait" && !pane.is_empty() {
         let mut argv = vec!["agent".into(), "wait".into(), pane];
-        let until = s(params, "until");
-        if !until.is_empty() {
-            argv.extend(["--until".into(), until]);
+        for status in words(params.get("until")) {
+            argv.extend(["--until".into(), status]);
         }
         argv.extend(cli_timeout(params));
         return Some(argv);
@@ -663,48 +741,14 @@ pub fn build_cli_argv(method: &str, params: &Value) -> Option<Vec<String>> {
         if keys.is_empty() {
             return None;
         }
-        return Some(vec!["agent".into(), "send-keys".into(), pane, keys]);
+        return Some([vec!["agent".into(), "send-keys".into(), pane], keys].concat());
     }
-    if method == "agent.rename" && !pane.is_empty() && !label.is_empty() {
-        return Some(vec!["agent".into(), "rename".into(), pane, label]);
+    if method == "agent.rename" && !pane.is_empty() {
+        let name = s_or(params, "name", "label");
+        return (!name.is_empty()).then(|| vec!["agent".into(), "rename".into(), pane, name]);
     }
     if method == "agent.explain" && !pane.is_empty() {
         return Some(vec!["agent".into(), "explain".into(), pane]);
-    }
-    if method == "agent.view.set" && !pane.is_empty() {
-        let view = s(params, "view");
-        if view.is_empty() {
-            return None;
-        }
-        return Some(vec![
-            "agent".into(),
-            "view".into(),
-            "set".into(),
-            pane,
-            view,
-        ]);
-    }
-    if method == "agent.view.clear" && !pane.is_empty() {
-        return Some(vec!["agent".into(), "view".into(), "clear".into(), pane]);
-    }
-    if method == "client.window_title.set" {
-        let title = s(params, "title");
-        if title.is_empty() {
-            return None;
-        }
-        return Some(vec![
-            "client".into(),
-            "window-title".into(),
-            "set".into(),
-            title,
-        ]);
-    }
-    if method == "client.window_title.clear" {
-        return v(&["client", "window-title", "clear"]);
-    }
-    if method == "layout.apply" {
-        // Layout trees are JSON; prefer socket. No stable CLI tree passthrough.
-        return None;
     }
     if method == "server.agent_manifests" {
         return v(&["server", "agent-manifests"]);
@@ -715,49 +759,18 @@ pub fn build_cli_argv(method: &str, params: &Value) -> Option<Vec<String>> {
     if method == "worktree.list" {
         return v(&["worktree", "list"]);
     }
-    if method == "worktree.create" {
-        let mut argv = vec!["worktree".into(), "create".into()];
-        let path = s(params, "path");
-        let name = s(params, "name");
-        if !path.is_empty() {
-            argv.extend(["--path".into(), path]);
-        }
-        if !name.is_empty() {
-            argv.extend(["--name".into(), name]);
+    if method == "worktree.create" || method == "worktree.open" {
+        let mut argv = vec!["worktree".into(), method["worktree.".len()..].into()];
+        for key in ["cwd", "path", "branch"] {
+            let value = s(params, key);
+            if !value.is_empty() {
+                argv.extend([format!("--{key}"), value]);
+            }
         }
         return Some(argv);
     }
-    if method == "worktree.open" {
-        let target = s_or(params, "id", "path");
-        if target.is_empty() {
-            return None;
-        }
-        return Some(vec!["worktree".into(), "open".into(), target]);
-    }
-    if method == "worktree.remove" {
-        let target = s_or(params, "id", "path");
-        if target.is_empty() {
-            return None;
-        }
-        return Some(vec!["worktree".into(), "remove".into(), target]);
-    }
-    if method == "workspace.move" && !workspace.is_empty() {
-        let mut argv = vec!["workspace".into(), "move".into(), workspace];
-        if let Some(index) = non_null(params.get("index")) {
-            argv.extend(["--index".into(), num_str(index)]);
-        }
-        return Some(argv);
-    }
-    if method == "workspace.move_block" && !workspace.is_empty() {
-        let block = s(params, "block");
-        if block.is_empty() {
-            return None;
-        }
-        let mut argv = vec!["workspace".into(), "move-block".into(), workspace, block];
-        if let Some(index) = non_null(params.get("index")) {
-            argv.extend(["--index".into(), num_str(index)]);
-        }
-        return Some(argv);
+    if method == "worktree.remove" && !workspace.is_empty() {
+        return v(&["worktree", "remove", "--workspace", &workspace]);
     }
     if method == "notification.show" {
         let title = s(params, "title");
@@ -771,20 +784,18 @@ pub fn build_cli_argv(method: &str, params: &Value) -> Option<Vec<String>> {
         }
         return Some(argv);
     }
+    // Herdr has no CLI for the rest: tab.move, workspace.move, agent.view.*,
+    // pane.clear_agent_authority, client.window_title.*, layout.apply.
     None
 }
 
 /// `params.get("keys") or params.get("key") or text`, stripped.
-fn keys_param(params: &Value, text: &str) -> String {
-    let k = s(params, "keys");
-    if !k.is_empty() {
-        return k;
-    }
-    let k = s(params, "key");
-    if !k.is_empty() {
-        return k;
-    }
-    text.to_string()
+fn keys_param(params: &Value, text: &str) -> Vec<String> {
+    [params.get("keys"), params.get("key"), Some(&json!(text))]
+        .map(words)
+        .into_iter()
+        .find(|keys| !keys.is_empty())
+        .unwrap_or_default()
 }
 
 /// `pane.move` argv builder (`cmux_herdr_api.py:305-356`).
@@ -919,15 +930,10 @@ pub trait CliRunner {
 
 /// Allowlisted Herdr RPC: socket first, documented CLI fallback (`HerdrApi`).
 ///
-/// [`open`](Self::open) holds one RPC socket (native
-/// `HerdrNestedTopologyClient`). Never reuse an `events.subscribe` stream for
-/// requests.
+/// Herdr answers one request per connection, so every call opens its own.
 pub struct HerdrApi<'r> {
     socket_path: Option<String>,
     client: Option<SocketClient>,
-    /// Whether `client` is owned by this instance (openable/closable). An
-    /// injected client (tests) is used as-is and never reconnected.
-    owned_client: bool,
     cli_runner: Option<&'r dyn CliRunner>,
     timeout: Duration,
 }
@@ -938,7 +944,6 @@ impl<'r> HerdrApi<'r> {
         HerdrApi {
             socket_path,
             client: None,
-            owned_client: false,
             cli_runner: None,
             timeout,
         }
@@ -947,7 +952,6 @@ impl<'r> HerdrApi<'r> {
     /// Inject a pre-connected client (tests). Used as-is, never reconnected.
     pub fn with_client(mut self, client: SocketClient) -> Self {
         self.client = Some(client);
-        self.owned_client = false;
         self
     }
 
@@ -957,48 +961,10 @@ impl<'r> HerdrApi<'r> {
         self
     }
 
-    /// Connect a persistent RPC socket. No-op when a client is injected
-    /// (`open`).
-    pub fn open(&mut self) -> Result<()> {
-        if self.client.is_some() {
-            if self.client.as_ref().map(|c| c.connected()).unwrap_or(false) {
-                return Ok(());
-            }
-            if !self.owned_client {
-                return Ok(());
-            }
-            if let Some(c) = self.client.as_mut() {
-                c.close();
-            }
-            self.client = None;
-            self.owned_client = false;
-        }
-        let path = self
-            .resolved_socket_path()
-            .ok_or_else(|| ApiError::new("Herdr socket not available"))?;
-        let mut client = SocketClient::new(path, self.timeout);
-        client.connect().map_err(|e| ApiError::new(e.message))?;
-        self.client = Some(client);
-        self.owned_client = true;
-        Ok(())
-    }
-
-    /// Close an owned persistent socket. Injected clients are left alone
-    /// (`close`).
-    pub fn close(&mut self) {
-        if !self.owned_client {
-            return;
-        }
-        if let Some(mut c) = self.client.take() {
-            c.close();
-        }
-        self.owned_client = false;
-    }
-
     /// Invoke `method` with `params` (`call`).
     ///
-    /// Socket first. On an ambiguous transport/protocol failure the socket is
-    /// reconnected and retried **once**, but only for replay-safe reads
+    /// Socket first. An ambiguous transport/protocol failure is retried **once**
+    /// on a new connection, but only for replay-safe reads
     /// (oracle decision_2); a mutation whose bytes may have hit the wire is not
     /// resent and not CLI-fallback'd — it returns an indeterminate error. A
     /// remote RPC error is authoritative (no retry, no fallback). CLI fallback
@@ -1011,6 +977,10 @@ impl<'r> HerdrApi<'r> {
             json!({})
         };
         let replay_safe = is_replay_safe(&name);
+        let is_read = replay_safe || WAITING_READS.contains(&name.as_str());
+        if !is_read && self.client.is_none() && self.socket_path.is_none() {
+            require_endpoint()?;
+        }
 
         let first = self.request_socket(&name, &payload);
         let socket_error = match first {
@@ -1037,40 +1007,26 @@ impl<'r> HerdrApi<'r> {
         let mut socket_error_msg = socket_error.message;
 
         if bytes_maybe_sent && !replay_safe {
-            return Err(ApiError::new(format!(
-                "{name} outcome indeterminate: request may have been delivered; not retrying a non-idempotent method ({socket_error_msg})"
+            return Err(ApiError::uncertain(format!(
+                "{name}: delivery uncertain, not sent again ({socket_error_msg})"
             )));
         }
 
-        // Retry once on an owned client for replay-safe reads (or any
-        // BeforeSend failure). Injected clients are never reconnected.
-        if self.owned_client && (replay_safe || !bytes_maybe_sent) {
-            self.close();
-            match self.open() {
-                Ok(()) => match self.request_socket(&name, &payload) {
-                    Ok(result) => {
-                        return Ok(ApiOutcome {
-                            ok: true,
-                            method: name,
-                            via: "socket",
-                            result,
-                            error: None,
-                        })
-                    }
-                    Err(e) => {
-                        if e.stage == ErrorStage::Remote {
-                            return Err(ApiError::new(e.message));
-                        }
-                        if e.stage == ErrorStage::AfterSend && !replay_safe {
-                            return Err(ApiError::new(format!(
-                                "{name} outcome indeterminate on retry ({})",
-                                e.message
-                            )));
-                        }
-                        socket_error_msg = e.message;
-                    }
-                },
-                Err(e) => socket_error_msg = e.0,
+        // Only a replay-safe read gets here with `bytes_maybe_sent`. Ask once
+        // more. An injected client is never reconnected.
+        if bytes_maybe_sent && self.client.is_none() {
+            match self.request_socket(&name, &payload) {
+                Ok(result) => {
+                    return Ok(ApiOutcome {
+                        ok: true,
+                        method: name,
+                        via: "socket",
+                        result,
+                        error: None,
+                    })
+                }
+                Err(e) if e.stage == ErrorStage::Remote => return Err(ApiError::new(e.message)),
+                Err(e) => socket_error_msg = e.message,
             }
         }
 
@@ -1106,12 +1062,18 @@ impl<'r> HerdrApi<'r> {
                 error: None,
             }),
             Err(e) => {
-                let detail = if e.0.is_empty() {
+                let detail = if e.message.is_empty() {
                     socket_error_msg
                 } else {
-                    e.0
+                    e.message
                 };
-                Err(ApiError::new(format!("{name} failed: {detail}")))
+                Err(if e.is_uncertain && !is_read {
+                    ApiError::uncertain(format!(
+                        "{name}: delivery uncertain, not sent again ({detail})"
+                    ))
+                } else {
+                    ApiError::new(format!("{name} failed: {detail}"))
+                })
             }
         }
     }
@@ -1132,7 +1094,7 @@ impl<'r> HerdrApi<'r> {
         Some(path)
     }
 
-    /// One RPC on the persistent client, or a one-shot connection
+    /// One RPC on the injected client, or on a connection of its own
     /// (`_request_socket` / `_socket_request`).
     fn request_socket(&mut self, method: &str, params: &Value) -> Result<Value, SocketError> {
         if let Some(client) = self.client.as_mut() {
@@ -1141,7 +1103,7 @@ impl<'r> HerdrApi<'r> {
         let path = self
             .resolved_socket_path()
             .ok_or_else(|| SocketError::before_send("Herdr socket not available"))?;
-        let mut client = SocketClient::new(path, self.timeout);
+        let mut client = SocketClient::new(path, self.timeout + wait_time(method, params));
         client.connect()?;
         let out = client.request(method, params.clone());
         client.close();

@@ -7,9 +7,9 @@ They are working notes and paste-ready drafts for giving **cmux itself**
 lives on GitHub, not here:
 
 - Poll: https://github.com/manaflow-ai/cmux/discussions/10106
-- Design issue: https://github.com/manaflow-ai/cmux/issues/8737
-- Compat dispatcher PR: https://github.com/manaflow-ai/cmux/pull/8736
-- Nested topology PR: https://github.com/manaflow-ai/cmux/pull/10045
+- Design issue: https://github.com/manaflow-ai/cmux/issues/8737 (closed)
+- Compat dispatcher PR: https://github.com/manaflow-ai/cmux/pull/8736 (closed without a merge on 2026-09-24)
+- Nested topology PR: https://github.com/manaflow-ai/cmux/pull/10045 (closed without a merge on 2026-09-24)
 
 If a draft here disagrees with those links, **believe GitHub**.
 

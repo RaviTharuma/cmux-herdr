@@ -1033,15 +1033,15 @@
       },
       "specs": [
         {
-          "pane_id": "b",
-          "split_from_pane_id": "a",
-          "direction": "down",
-          "ratio": 0.5
-        },
-        {
           "pane_id": "c",
           "split_from_pane_id": "a",
           "direction": "right",
+          "ratio": 0.5
+        },
+        {
+          "pane_id": "b",
+          "split_from_pane_id": "a",
+          "direction": "down",
           "ratio": 0.5
         }
       ]

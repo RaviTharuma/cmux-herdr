@@ -20,3 +20,20 @@ Product docs for **cmux-herdr**, the cmux plugin for Herdr.
 Runtime is a checksum-verified Rust binary. `./scripts/test.sh` runs the exact
 Cargo checks: `cargo fmt --check`, `cargo clippy -- -D warnings`, and
 `cargo test`.
+
+## Live check
+
+`e2e/live.sh [path/to/cmux-herdr]` runs the plugin against a real Herdr. It needs
+`herdr` and `python3`, takes about three minutes and skips with a message when one
+is missing.
+
+- It starts two Herdr servers of its own under `/tmp` and removes them at the end.
+  It refuses to run when Herdr would use your default session or the one you are in.
+- cmux is the strict fake from the test suite. A pass says nothing about the cmux
+  app.
+- It checks the event subscription, one reaction each to a rename, a split and a
+  close, a Herdr restart, a marker that reaches only the selected pane, a lost
+  answer that is not sent again, an unknown session, an emoji paste, an agent
+  rename and the terminal mode.
+- It prints a PASS/FAIL table and writes it to `target/live-e2e.txt`
+  (`CMUX_HERDR_LIVE_REPORT` names another file). The table has no path or host name.

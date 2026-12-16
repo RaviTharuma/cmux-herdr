@@ -319,6 +319,7 @@ mod tests {
             pane_id: Some(id.into()),
             children: Vec::new(),
             rect: LayoutRect::default(),
+            ratio: None,
         }
     }
 

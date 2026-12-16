@@ -953,18 +953,53 @@ pub fn restore_record_path(socket_path: &str) -> PathBuf {
         .unwrap_or_default()
 }
 
-pub fn resolve_socket_path(explicit: Option<&str>) -> Option<String> {
-    let home_default = std::env::var("HOME")
+/// Where Herdr's default session listens, whether it runs or not.
+pub fn default_socket_path() -> PathBuf {
+    let directory = |name: &str| std::env::var_os(name).filter(|path| !path.is_empty());
+    directory("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(directory("HOME").unwrap_or_default()).join(".config"))
+        .join("herdr/herdr.sock")
+}
+
+/// The server of this process: `HERDR_SOCKET_PATH`, which `--socket` sets, else
+/// the default session. A wrong path is not replaced by another server.
+pub fn resolve_socket_path() -> Option<String> {
+    let path = std::env::var("HERDR_SOCKET_PATH")
         .ok()
-        .map(|home| format!("{home}/.config/herdr/herdr.sock"));
-    [
-        explicit.map(str::to_string),
-        std::env::var("HERDR_SOCKET_PATH").ok(),
-        home_default,
-    ]
-    .into_iter()
-    .flatten()
-    .find_map(|path| validate_socket_path(Some(&path)))
+        .filter(|path| !path.is_empty())
+        .unwrap_or_else(|| default_socket_path().to_string_lossy().into_owned());
+    validate_socket_path(Some(&path))
+}
+
+/// Keep only the workspace that `--session` names by id, or else by name.
+pub fn keep_session(snapshot: &mut Snapshot, wanted: &str) -> Result<String, String> {
+    let sessions = sessions_from_snapshot(snapshot);
+    let mut matched: Vec<_> = sessions.iter().filter(|s| s.session_id == wanted).collect();
+    if matched.is_empty() {
+        matched = sessions.iter().filter(|s| s.name == wanted).collect();
+    }
+    let list = |sessions: &[&DiscoveredSession]| -> String {
+        let names = sessions
+            .iter()
+            .map(|s| format!("{} ({})", s.session_id, s.name));
+        names.collect::<Vec<_>>().join(", ")
+    };
+    match matched.as_slice() {
+        [one] => {
+            let id = one.session_id.clone();
+            snapshot.workspaces.retain(|w| w.workspace_id == id);
+            Ok(id)
+        }
+        [] => Err(format!(
+            "session not found: {wanted}. Known: {}",
+            list(&sessions.iter().collect::<Vec<_>>())
+        )),
+        several => Err(format!(
+            "ambiguous session name '{wanted}': {}. Pass the id.",
+            list(several)
+        )),
+    }
 }
 
 pub fn sessions_from_snapshot(snapshot: &Snapshot) -> Vec<DiscoveredSession> {
@@ -1224,6 +1259,7 @@ mod tests {
                 pane_id: Some(pane_id.into()),
                 children: Vec::new(),
                 rect: LayoutRect::default(),
+                ratio: None,
             },
             None,
             false,
@@ -1243,6 +1279,7 @@ mod tests {
                 pane_id: Some("p".into()),
                 children: Vec::new(),
                 rect: LayoutRect::default(),
+                ratio: None,
             },
             None,
             false,

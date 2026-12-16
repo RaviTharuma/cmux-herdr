@@ -12,6 +12,7 @@
 //! returned the first line and only locked id allocation
 //! (`cmux_herdr_socket.py:194-205`, `:238-241`).
 
+use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -23,8 +24,9 @@ use serde_json::{json, Value};
 /// 512 KiB line cap, matching `MAX_LINE_BYTES`.
 pub const MAX_LINE_BYTES: usize = 512 * 1024;
 
-/// Same subscription set as `HerdrProtocol17Compatibility.defaultSubscriptions`
-/// and the Python `DEFAULT_SUBSCRIPTIONS` (exact membership and order).
+/// Global subscriptions that Herdr 0.8.0, 0.8.2 and 0.9.5 all accept. Herdr
+/// rejects the whole request for one unknown name, or for a pane subscription
+/// without its `pane_id`.
 pub const DEFAULT_SUBSCRIPTIONS: &[&str] = &[
     "workspace.created",
     "workspace.updated",
@@ -46,11 +48,14 @@ pub const DEFAULT_SUBSCRIPTIONS: &[&str] = &[
     "pane.moved",
     "pane.exited",
     "pane.agent_detected",
-    "pane.agent_status_changed",
-    "pane.resized",
     "layout.updated",
-    "layout.changed",
 ];
+
+/// The subscription that Herdr accepts only together with a `pane_id`.
+const PANE_STATUS_SUBSCRIPTION: &str = "pane.agent_status_changed";
+
+/// How long a subscription may take until Herdr confirms it.
+const SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Where a [`SocketError`] occurred relative to the request write, so callers
 /// can decide replay safety (oracle decision_2: never replay a mutation once
@@ -72,6 +77,8 @@ pub enum ErrorStage {
 #[derive(Debug)]
 pub struct SocketError {
     pub message: String,
+    /// Herdr's own error code, for a remote error.
+    pub code: Option<String>,
     pub stage: ErrorStage,
 }
 
@@ -88,6 +95,7 @@ impl SocketError {
     fn new(msg: impl Into<String>) -> Self {
         SocketError {
             message: msg.into(),
+            code: None,
             stage: ErrorStage::BeforeSend,
         }
     }
@@ -229,8 +237,11 @@ impl SocketClient {
         };
         // A valid, id-matched remote error is authoritative (Remote stage):
         // no reconnect retry, no CLI fallback.
+        // Herdr 0.8 answers an unreadable request with an empty id.
+        let is_error = obj.get("error").is_some_and(Value::is_object);
         match obj.get("id").and_then(Value::as_str) {
             Some(id) if id == req_id => {}
+            Some("") | None if is_error => {}
             Some(id) => {
                 self.close();
                 return Err(SocketError::new(format!(
@@ -251,7 +262,12 @@ impl SocketClient {
                 .map(str::to_string)
                 .or_else(|| error.get("code").map(|c| c.to_string()))
                 .unwrap_or_else(|| error.to_string());
-            return Err(SocketError::new(message).at(ErrorStage::Remote));
+            let mut refusal = SocketError::new(message).at(ErrorStage::Remote);
+            refusal.code = error
+                .get("code")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            return Err(refusal);
         }
         Ok(obj.get("result").cloned().unwrap_or(Value::Null))
     }
@@ -280,16 +296,20 @@ impl SocketClient {
         self.request("session.snapshot", json!({}))
     }
 
-    /// Start `events.subscribe`. Later events are read via [`read_event`].
+    /// Start `events.subscribe` for all global events and for the agent status
+    /// of each pane in `pane_ids`. Later events are read via [`read_event`].
     ///
     /// [`read_event`]: Self::read_event
-    pub fn subscribe(&mut self, subscriptions: Option<Vec<Value>>) -> Result<Value> {
-        let subs = subscriptions.unwrap_or_else(|| {
-            DEFAULT_SUBSCRIPTIONS
-                .iter()
-                .map(|t| json!({ "type": t }))
-                .collect()
-        });
+    pub fn subscribe(&mut self, pane_ids: &BTreeSet<String>) -> Result<Value> {
+        let subs: Vec<Value> = DEFAULT_SUBSCRIPTIONS
+            .iter()
+            .map(|name| json!({ "type": name }))
+            .chain(
+                pane_ids
+                    .iter()
+                    .map(|id| json!({ "type": PANE_STATUS_SUBSCRIPTION, "pane_id": id })),
+            )
+            .collect();
         self.request("events.subscribe", json!({ "subscriptions": subs }))
     }
 
@@ -392,35 +412,37 @@ impl SocketClient {
 /// (`HerdrEventSession`).
 pub struct EventSession {
     client: SocketClient,
+    pane_ids: BTreeSet<String>,
 }
 
 impl EventSession {
-    /// Connect and subscribe, or return `None` when the socket is unusable.
+    /// Connect, subscribe and wait until Herdr confirms the subscription.
     ///
-    /// Mirrors `try_open` (`cmux_herdr_socket.py:246-274`): accepts a subscribe
-    /// result whose `type` is absent, `subscription_started`, or `ok`.
-    pub fn try_open(path: Option<String>, timeout: Duration) -> Option<EventSession> {
-        let resolved = path.or_else(socket_path_from_env)?;
-        if resolved.is_empty() || !Path::new(&resolved).exists() {
-            return None;
-        }
-        let mut client = SocketClient::new(resolved, timeout);
-        client.connect().ok()?;
-        match client.subscribe(None) {
-            Ok(result) => {
-                if let Some(kind) = result.get("type").and_then(Value::as_str) {
-                    if kind != "subscription_started" && kind != "ok" {
-                        client.close();
-                        return None;
-                    }
-                }
-                Some(EventSession { client })
+    /// A pane can close between its listing and this call. Herdr then refuses
+    /// the whole request, so ask again for the global events alone.
+    pub fn open(path: Option<String>, pane_ids: BTreeSet<String>) -> Result<EventSession> {
+        let path = path
+            .or_else(socket_path_from_env)
+            .ok_or_else(|| SocketError::before_send("Herdr socket not available"))?;
+        let mut client = SocketClient::new(path, SUBSCRIBE_TIMEOUT);
+        client.connect()?;
+        match client.subscribe(&pane_ids) {
+            Ok(_) => Ok(EventSession { client, pane_ids }),
+            Err(error) if error.code.as_deref() == Some("pane_not_found") => {
+                client.connect()?;
+                client.subscribe(&BTreeSet::new())?;
+                Ok(EventSession {
+                    client,
+                    pane_ids: BTreeSet::new(),
+                })
             }
-            Err(_) => {
-                client.close();
-                None
-            }
+            Err(error) => Err(error),
         }
+    }
+
+    /// Panes whose agent status this session reports.
+    pub fn pane_ids(&self) -> &BTreeSet<String> {
+        &self.pane_ids
     }
 
     /// Block until one event arrives. Returns the event dict, or `None`.
@@ -444,15 +466,6 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
-
-    #[test]
-    fn default_subscriptions_locked() {
-        // Exact 24-entry set and order (parity with Python DEFAULT_SUBSCRIPTIONS).
-        assert_eq!(DEFAULT_SUBSCRIPTIONS.len(), 24);
-        assert_eq!(DEFAULT_SUBSCRIPTIONS[0], "workspace.created");
-        assert_eq!(DEFAULT_SUBSCRIPTIONS[13], "pane.created");
-        assert_eq!(DEFAULT_SUBSCRIPTIONS[23], "layout.changed");
-    }
 
     #[test]
     fn reject_symlink_socket() {
