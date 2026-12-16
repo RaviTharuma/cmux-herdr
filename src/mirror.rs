@@ -18,7 +18,7 @@ use serde_json::{json, Map, Value};
 use crate::api::extract_read_text;
 use crate::bridge::{self, CmdOutput};
 use crate::control::encode_named_key;
-use crate::divider::plan_divider_move;
+use crate::divider::find_divider;
 use crate::engine::{self, HerdrWindow, WindowMirrorState};
 use crate::handoff;
 use crate::impose::specs_with_impose_fractions;
@@ -1382,12 +1382,16 @@ fn close_surface_with<R: CmuxRunner>(
     surface: &str,
     workspace: Option<&str>,
 ) -> Result<(), MirrorError> {
-    cmux_json_with(
-        runner,
-        &["close-surface".into(), "--surface".into(), surface.into()],
-        workspace,
-    )
-    .map(drop)
+    let mut args = vec!["close-surface".into(), "--surface".into(), surface.into()];
+    match cmux_json_with(runner, &args, workspace) {
+        // The running process is the viewer this plugin started. A cmux that asks
+        // never gives an old ref to another surface, so this is still ours.
+        Err(error) if error.0.contains("confirmation_required") => {
+            args.push("--force".into());
+            cmux_json_with(runner, &args, workspace).map(drop)
+        }
+        result => result.map(drop),
+    }
 }
 
 pub fn close_surface(surface: &str, workspace: Option<&str>) -> Result<(), MirrorError> {
@@ -1419,11 +1423,17 @@ fn set_split_ratio_with<R: CmuxRunner>(
         Err(error) => return Err(error),
     };
     let tree = read(runner, "tree")?;
-    let Some(args) = plan_divider_move(&tree, &listing, surface, ratio) else {
+    let Some(mut divider) = find_divider(&tree, &listing, surface) else {
         return Ok(false);
     };
-    if !args.is_empty() {
-        cmux_json_with(runner, &args, workspace)?;
+    for _ in 0..3 {
+        let Some((points, args)) = divider.plan_move(ratio) else {
+            break;
+        };
+        let reply = cmux_json_with(runner, &args, workspace)?;
+        if !divider.note_move(points, &reply) {
+            break;
+        }
     }
     Ok(true)
 }
@@ -1461,23 +1471,87 @@ fn order_tabs_with<R: CmuxRunner>(
     surfaces: &[String],
     workspace: Option<&str>,
 ) -> Result<(), MirrorError> {
-    for (index, surface) in surfaces.iter().enumerate() {
-        for before in surfaces[..index].iter().rev() {
+    let tree = cmux_json_with(
+        runner,
+        &["tree".into(), "--id-format".into(), "both".into()],
+        workspace,
+    )?;
+    let mut panes = Vec::new();
+    collect_cmux_panes(&tree, &mut panes);
+    // cmux selects every tab it moves, so note what to select again afterwards.
+    let mut selected = Vec::new();
+    for pane in panes {
+        let tabs: Vec<&Value> = pane.iter().collect();
+        let wanted: Vec<&String> = surfaces
+            .iter()
+            .filter(|surface| tabs.iter().any(|tab| has_cmux_id(tab, surface)))
+            .collect();
+        let mut current = wanted.clone();
+        current.sort_by_key(|surface| tabs.iter().position(|tab| has_cmux_id(tab, surface)));
+        if current == wanted {
+            continue;
+        }
+        for pair in wanted.windows(2) {
             let args = [
                 "reorder-surface".into(),
                 "--surface".into(),
-                surface.clone(),
+                pair[1].clone(),
                 "--after".into(),
-                before.clone(),
+                pair[0].clone(),
             ];
-            match cmux_json_with(runner, &args, workspace) {
-                Ok(_) => break,
-                Err(error) if error.0.contains("must be in the same pane") => {}
-                Err(error) => return Err(error),
-            }
+            cmux_json_with(runner, &args, workspace)?;
         }
+        let chosen = tabs.iter().find(|tab| tab["selected"] == json!(true));
+        selected.extend(chosen.and_then(|tab| tab["id"].as_str()));
+    }
+    if selected.is_empty() {
+        return Ok(());
+    }
+    selected.extend(tree["active"]["surface_id"].as_str());
+    for surface in selected {
+        focus_surface_with(runner, surface, workspace)?;
     }
     Ok(())
+}
+
+/// The tabs of every cmux pane in a `tree` reply.
+fn collect_cmux_panes<'a>(node: &'a Value, panes: &mut Vec<&'a Vec<Value>>) {
+    match node {
+        Value::Object(object) => {
+            for (key, value) in object {
+                match value.as_array() {
+                    Some(surfaces) if key == "surfaces" => panes.push(surfaces),
+                    _ => collect_cmux_panes(value, panes),
+                }
+            }
+        }
+        Value::Array(values) => values
+            .iter()
+            .for_each(|value| collect_cmux_panes(value, panes)),
+        _ => {}
+    }
+}
+
+fn has_cmux_id(node: &Value, id: &str) -> bool {
+    ["id", "ref"]
+        .iter()
+        .any(|key| node.get(key).and_then(Value::as_str) == Some(id))
+}
+
+/// True when a person looks at this workspace, or cmux does not tell. Choosing a
+/// tab in another workspace would pull them over to it.
+fn is_workspace_shown<R: CmuxRunner>(runner: &mut R, workspace: Option<&str>) -> bool {
+    let args = ["identify".into(), "--id-format".into(), "both".into()];
+    let Ok(payload) = cmux_json_with(runner, &args, workspace) else {
+        return true;
+    };
+    let shown = |key: &str| payload["focused"][key].as_str();
+    match (workspace, shown("workspace_id"), shown("workspace_ref")) {
+        (Some(workspace), id, reference) if id.is_some() || reference.is_some() => {
+            id == Some(workspace) || reference == Some(workspace)
+        }
+        _ => true,
+    }
 }
 
 /// The tab command of an older cmux without `reorder-surface`.
@@ -1705,6 +1779,15 @@ fn now_seconds() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// The cmux pane that holds the mirrored tabs.
+fn tab_pane(mirrors: &Map<String, Value>) -> Option<String> {
+    mirrors
+        .values()
+        .filter(|entry| entry["role"] == "tab-root")
+        .find_map(|entry| entry["cmux_pane_id"].as_str())
+        .map(str::to_string)
+}
+
 /// The surfaces of the planned tab roots in Herdr's tab order.
 fn root_surfaces(plan: &MirrorPlan, mirrors: &Map<String, Value>) -> Vec<String> {
     let mut roots: Vec<&MirrorAction> = plan
@@ -1751,6 +1834,7 @@ pub fn apply_mirror_plan_with<R: CmuxRunner>(
     let mut moved = Vec::new();
     let mut focused = Vec::new();
     let mut errors = Vec::new();
+    let mut is_shown = None;
     let mut tab_order: Option<Result<(), MirrorError>> = None;
     let mut tab_root_surface = HashMap::new();
     for entry in mirrors.values().filter_map(Value::as_object) {
@@ -1779,6 +1863,12 @@ pub fn apply_mirror_plan_with<R: CmuxRunner>(
             continue;
         }
         if dry_run {
+            continue;
+        }
+        // Wait with these until the workspace is in front; the next run plans them again.
+        if matches!(action.op.as_str(), "move_tab" | "focus")
+            && !*is_shown.get_or_insert_with(|| is_workspace_shown(runner, workspace))
+        {
             continue;
         }
         let outcome: Result<(), MirrorError> = (|| {
@@ -1874,6 +1964,7 @@ pub fn apply_mirror_plan_with<R: CmuxRunner>(
                                 "no split-from surface (refusing orphan-tab fallback)".to_string(),
                             ));
                         };
+                        let focus_before = focused_surface_ids(runner, workspace);
                         let split = split_pane_with(
                             runner,
                             &split_from,
@@ -1898,16 +1989,34 @@ pub fn apply_mirror_plan_with<R: CmuxRunner>(
                             }
                             return Err(error);
                         }
+                        // cmux moves the focus to the pane it starts a command in.
+                        if let Some(previous) = focus_before.iter().next() {
+                            if focused_surface_ids(runner, workspace).contains(surface) {
+                                // The viewer runs; a failure here must not lose track of it.
+                                let _ = focus_surface_with(runner, previous, workspace);
+                            }
+                        }
                         split
                     } else {
-                        create_terminal_with(
-                            runner,
-                            &action.key,
-                            &action.title,
-                            &command,
-                            workspace,
-                            None,
-                        )?
+                        // Next to the other tabs, not in whatever pane has the focus.
+                        let pane = tab_pane(&mirrors);
+                        let create = |runner: &mut R, pane: Option<&str>| {
+                            create_terminal_with(
+                                runner,
+                                &action.key,
+                                &action.title,
+                                &command,
+                                workspace,
+                                pane,
+                            )
+                        };
+                        match create(runner, pane.as_deref()) {
+                            // That pane is gone.
+                            Err(error) if pane.is_some() && error.0.contains("not_found") => {
+                                create(runner, None)?
+                            }
+                            created => created?,
+                        }
                     };
                     let surface = created_info
                         .get_mut("cmux_surface_id")
@@ -3008,6 +3117,8 @@ mod tests {
             None,
         );
         let mut runner = FakeCmuxRunner::default();
+        let focus = r#"{"focused":{"surface_id":"s1"}}"#;
+        runner.replies.push_back(Ok(command_output(0, focus, "")));
         for _ in 0..2 {
             runner
                 .replies
@@ -3026,7 +3137,7 @@ mod tests {
         assert!(runner
             .calls
             .iter()
-            .all(|args| args.first().is_some_and(|arg| arg == "new-split")));
+            .all(|args| ["identify", "new-split"].contains(&args[0].as_str())));
     }
 
     // Swift CLI 829c6a: reject aliases/flags absent from actual dispatch.
@@ -3182,6 +3293,8 @@ mod tests {
             ..MirrorPlan::default()
         };
         let mut runner = FakeCmuxRunner::default();
+        let focus = r#"{"focused":{"surface_id":"source"}}"#;
+        runner.replies.push_back(Ok(command_output(0, focus, "")));
         runner
             .replies
             .push_back(Ok(command_output(0, r#"{"surface_id":"new-surface"}"#, "")));

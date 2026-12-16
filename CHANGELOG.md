@@ -19,7 +19,12 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   old ones. A ratio that cmux could not set yet is tried again.
 - A second `mirror` or `watch` recognises the cmux tabs that are already there.
 - Tabs follow the order in which Herdr shows them, also after a tab moved.
-- A focus change in cmux reaches Herdr again.
+- A focus change in cmux reaches Herdr again. Starting a viewer, sorting tabs or
+  a mirror in the background no longer moves the focus.
+- The cmux tab of a closed Herdr pane goes away. cmux 0.65.2 asks for
+  confirmation while the viewer still runs.
+- A new Herdr tab opens next to the other mirrored tabs, not in whichever cmux
+  pane has the focus.
 - `move-tab`, `workspace-move`, `rename-agent`, `agent-prompt`, `agent-wait`,
   `wait-output`, `agent-view`, `release-agent`, `worktree`, `layout-apply`,
   `send-key`, `read-pane --ansi` and `set-ratio --path` send the parameters that

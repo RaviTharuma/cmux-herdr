@@ -98,6 +98,23 @@ impl Projection {
         found.unwrap().0.clone()
     }
 
+    /// What a click on a viewer does.
+    fn click(&self, pane_id: &str) {
+        let surface = self.surface_of(pane_id);
+        self.change_cmux(|cmux| {
+            for pane in cmux["panes"].as_object_mut().unwrap().values_mut() {
+                if pane["surfaces"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(surface))
+                {
+                    pane["selected"] = json!(surface);
+                }
+            }
+            cmux["focused"] = json!(surface);
+        });
+    }
+
     fn focused_viewer(&self) -> String {
         let cmux = self.cmux();
         let focused = cmux["focused"].as_str().unwrap();
@@ -221,6 +238,14 @@ fn snapshot(tabs: &[(&str, Value)]) -> Value {
     })
 }
 
+/// The same snapshot with the Herdr focus on this pane.
+fn focus(mut snapshot: Value, pane_id: &str) -> Value {
+    for pane in snapshot["panes"].as_array_mut().unwrap() {
+        pane["focused"] = json!(pane["pane_id"] == pane_id);
+    }
+    snapshot
+}
+
 #[test]
 fn split_panes_keep_the_herdr_shape() {
     let mut shapes = Vec::new();
@@ -255,9 +280,12 @@ fn split_panes_keep_the_herdr_shape() {
             "H0.60(H0.30(p1,p2),H0.70(p3,p4))",
         ),
     ] {
-        let run = Projection::start(snapshot(&[("w1:t1", tree)]));
-        run.mirror_cleanly(&["--ratios"]);
-        shapes.push((run.shape(), shape.to_string()));
+        for slow in [false, true] {
+            let run = Projection::start(snapshot(&[("w1:t1", tree.clone())]));
+            run.change_cmux(|cmux| cmux["slow"] = json!(slow));
+            run.mirror_cleanly(&["--ratios"]);
+            shapes.push((run.shape(), shape.to_string()));
+        }
     }
     let (projected, expected): (Vec<String>, Vec<String>) = shapes.into_iter().unzip();
     assert_eq!(projected, expected);
@@ -350,19 +378,15 @@ fn cmux_tabs_follow_the_herdr_tab_order() {
 #[test]
 fn focus_moves_both_ways() {
     let focused = |pane_id: &str| {
-        let mut snapshot = snapshot(&[("w1:t1", json!(["down", 0.5, "p1", "p2"]))]);
-        for pane in snapshot["panes"].as_array_mut().unwrap() {
-            pane["focused"] = json!(pane["pane_id"] == pane_id);
-        }
-        snapshot
+        let tree = json!(["down", 0.5, "p1", "p2"]);
+        focus(snapshot(&[("w1:t1", tree)]), pane_id)
     };
     let run = Projection::start(focused("p2"));
     run.mirror_cleanly(&["--focus"]);
     assert_eq!(run.focused_viewer(), "p2");
     assert!(run.herdr.requests("pane.focus").is_empty());
 
-    let first = run.surface_of("p1");
-    run.change_cmux(|cmux| cmux["focused"] = json!(first));
+    run.click("p1");
     run.mirror_cleanly(&["--focus"]);
     assert_eq!(run.herdr.requests("pane.focus"), [json!({"pane_id": "p1"})]);
     assert_eq!(run.focused_viewer(), "p1");
@@ -371,11 +395,8 @@ fn focus_moves_both_ways() {
 #[test]
 fn a_failed_command_is_reported_and_tried_again() {
     let focused = |pane_id: &str, ratio: f64| {
-        let mut snapshot = snapshot(&[("w1:t1", json!(["down", ratio, "p1", "p2"]))]);
-        for pane in snapshot["panes"].as_array_mut().unwrap() {
-            pane["focused"] = json!(pane["pane_id"] == pane_id);
-        }
-        snapshot
+        let tree = json!(["down", ratio, "p1", "p2"]);
+        focus(snapshot(&[("w1:t1", tree)]), pane_id)
     };
     let flags = ["--ratios", "--focus"];
     let run = Projection::start(focused("p1", 0.3));
@@ -397,6 +418,91 @@ fn a_failed_command_is_reported_and_tried_again() {
     run.mirror_cleanly(&flags);
     assert_eq!(run.shape(), "V0.60(p1,p2)");
     assert_eq!(run.focused_viewer(), "p2");
+}
+
+#[test]
+fn sorting_tabs_does_not_move_the_focus() {
+    let tabs = |order: [&str; 3]| {
+        let rows = order.map(|id| match id {
+            "1" => ("w1:t1", json!(["down", 0.5, "p1", "p2"])),
+            "2" => ("w1:t2", json!("p3")),
+            _ => ("w1:t3", json!("p4")),
+        });
+        focus(snapshot(&rows), "p2")
+    };
+    let flags = ["--order", "--focus"];
+    let run = Projection::start(tabs(["1", "2", "3"]));
+    run.mirror_cleanly(&flags);
+    run.herdr.set_snapshot(tabs(["3", "1", "2"]));
+    run.mirror_cleanly(&flags);
+    assert_eq!(run.shape(), "V0.50(p4+p1+p3,p2)");
+    assert_eq!(run.focused_viewer(), "p2");
+    assert!(run.herdr.requests("pane.focus").is_empty());
+}
+
+#[test]
+fn a_workspace_in_the_background_stays_there() {
+    let state = |order: [&str; 2], focused: &str| {
+        let rows = order.map(|id| match id {
+            "1" => ("w1:t1", json!(["down", 0.5, "p1", "p2"])),
+            _ => ("w1:t2", json!("p3")),
+        });
+        focus(snapshot(&rows), focused)
+    };
+    let flags = ["--order", "--focus"];
+    let run = Projection::start(state(["1", "2"], "p1"));
+    run.mirror_cleanly(&flags);
+    run.change_cmux(|cmux| cmux["shown"] = json!(false));
+    run.herdr.set_snapshot(state(["2", "1"], "p2"));
+    run.mirror_cleanly(&flags);
+    assert_eq!(run.cmux()["shown"], false, "the person was pulled away");
+
+    run.change_cmux(|cmux| cmux["shown"] = json!(true));
+    run.mirror_cleanly(&flags);
+    assert_eq!(run.shape(), "V0.50(p3+p1,p2)");
+    assert_eq!(run.focused_viewer(), "p2");
+    assert!(run.herdr.requests("pane.focus").is_empty());
+}
+
+#[test]
+fn a_new_herdr_tab_joins_the_other_tabs() {
+    let first = ("w1:t1", json!(["down", 0.5, "p1", "p2"]));
+    let run = Projection::start(snapshot(std::slice::from_ref(&first)));
+    run.mirror_cleanly(&[]);
+    run.click("p2");
+    run.herdr
+        .set_snapshot(snapshot(&[first, ("w1:t2", json!("p3"))]));
+    run.mirror_cleanly(&[]);
+    assert_eq!(run.shape(), "V0.50(p1+p3,p2)");
+}
+
+#[test]
+fn a_new_split_leaves_the_focus_alone() {
+    let run = Projection::start(snapshot(&[("w1:t1", json!(["down", 0.5, "p1", "p2"]))]));
+    run.mirror_cleanly(&["--focus"]);
+    run.click("p1");
+    run.mirror_cleanly(&["--focus"]);
+    let tree = json!(["down", 0.5, "p1", ["right", 0.5, "p2", "p3"]]);
+    run.herdr
+        .set_snapshot(focus(snapshot(&[("w1:t1", tree)]), "p1"));
+    run.mirror_cleanly(&["--focus"]);
+    assert_eq!(run.shape(), "V0.50(p1,H0.50(p2,p3))");
+    assert_eq!(run.focused_viewer(), "p1");
+    assert!(run.herdr.requests("pane.focus").is_empty());
+}
+
+#[test]
+fn the_viewer_of_a_closed_pane_goes_away() {
+    let run = Projection::start(snapshot(&[(
+        "w1:t1",
+        json!(["down", 0.3, ["right", 0.4, "p1", "p2"], "p3"]),
+    )]));
+    run.mirror_cleanly(&["--ratios", "--prune"]);
+    run.herdr
+        .set_snapshot(snapshot(&[("w1:t1", json!(["down", 0.6, "p1", "p3"]))]));
+    let report = run.mirror_cleanly(&["--ratios", "--prune"]);
+    assert_eq!(report["plan"]["pruned"], json!(["p2"]), "{report}");
+    assert_eq!(run.shape(), "V0.60(p1,p3)");
 }
 
 #[test]
@@ -428,20 +534,26 @@ fn a_closed_viewer_comes_back_in_its_place() {
 
 #[test]
 fn an_older_cmux_still_gets_its_own_commands() {
-    let run = Projection::start(snapshot(&[
-        ("w1:t1", json!(["down", 0.3, "p1", "p2"])),
-        ("w1:t2", json!("p3")),
-    ]));
+    let first = ("w1:t1", json!(["down", 0.3, "p1", "p2"]));
+    let second = ("w1:t2", json!("p3"));
+    let flags = ["--ratios", "--order", "--focus"];
+    let run = Projection::start(snapshot(&[first.clone(), second.clone()]));
     run.change_cmux(|cmux| cmux["old"] = json!(true));
-    let report = run.mirror(&["--ratios", "--order", "--focus"]);
-    assert!(report.status.success(), "{report:?}");
-    assert_eq!(run.shape(), "V0.30(p1+p3,p2)");
-    assert_eq!(run.focused_viewer(), "p1");
+    for (tabs, shape) in [
+        ([first.clone(), second.clone()], "V0.30(p1+p3,p2)"),
+        ([second, first], "V0.30(p3+p1,p2)"),
+    ] {
+        run.herdr.set_snapshot(focus(snapshot(&tabs), "p1"));
+        let report = run.mirror(&flags);
+        assert!(report.status.success(), "{report:?}");
+        assert_eq!(run.shape(), shape);
+        assert_eq!(run.focused_viewer(), "p1");
+    }
     let calls = run.cmux_calls();
-    assert!(
-        calls
-            .iter()
-            .any(|call| call.starts_with("move-tab --surface ")),
-        "{calls:?}"
-    );
+    for command in ["set-ratio --pane ", "move-tab --surface ", "focus-surface "] {
+        assert!(
+            calls.iter().any(|call| call.starts_with(command)),
+            "{calls:?}"
+        );
+    }
 }

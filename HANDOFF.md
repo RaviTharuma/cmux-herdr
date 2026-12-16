@@ -15,8 +15,12 @@ work[6]{order,item,branch,state}:
 ## Gotchas
 
 - Compatibility part 1 (events, requests, layout, cmux commands) is committed on
-  its branch. Its cmux side is proven only against `tests/fake_cmux.py`, which
-  follows the 0.65.2 source, not against a running cmux.
+  its branch. Its cmux side was run against `tests/fake_cmux.py` and an isolated,
+  modified copy of cmux 0.65.2, not against the untouched app.
+- In cmux 0.65.2 `reorder-surface` and `respawn-pane` move the focus, also with
+  `--focus false`, and `focus-panel` brings its workspace to the front.
+- A focus change in Herdr reaches cmux with the next resync, up to 15 seconds
+  later. Focus events do not start a projection yet.
 - `tab.move` and `workspace.move` take the gap to insert into, not the final
   position: `insert_index` 1 leaves the first tab where it is.
 - All Herdr tabs of a projection share one cmux pane, so the splits of several

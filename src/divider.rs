@@ -6,18 +6,68 @@ use serde_json::Value;
 
 use crate::layout::{pane_rects_from_dicts, tree_from_rects, LayoutNode, LayoutRect};
 
-/// The `resize-pane` call that brings the divider in front of `surface` to
-/// `ratio`. Empty when it is already there, `None` when cmux cannot tell where
+/// The divider in front of a mirrored pane.
+pub struct Divider {
+    horizontal: bool,
+    /// The panes that touch it on either side.
+    before: String,
+    after: String,
+    position: f64,
+    /// Size of the split in points.
+    span: f64,
+}
+
+impl Divider {
+    /// Points to move by and the `resize-pane` call for it, or `None` when the
+    /// divider is at `ratio` already.
+    pub fn plan_move(&self, ratio: f64) -> Option<(f64, Vec<String>)> {
+        let points = ((ratio - self.position) * self.span).round();
+        if points == 0.0 {
+            return None;
+        }
+        // cmux moves the nearest divider on that side of the pane.
+        let (pane, direction) = match (points > 0.0, self.horizontal) {
+            (true, true) => (&self.before, "-R"),
+            (true, false) => (&self.before, "-D"),
+            (false, true) => (&self.after, "-L"),
+            (false, false) => (&self.after, "-U"),
+        };
+        let args = vec![
+            "resize-pane".into(),
+            "--pane".into(),
+            pane.clone(),
+            direction.into(),
+            "--amount".into(),
+            points.abs().to_string(),
+        ];
+        Some((points, args))
+    }
+
+    /// Take over what cmux did with a move. Its reply is exact, while `tree` and
+    /// `list-panes` can be some 100 ms behind an earlier resize. False when the
+    /// reply does not tell.
+    pub fn note_move(&mut self, points: f64, reply: &Value) -> bool {
+        let number = |key: &str| reply.get(key).and_then(Value::as_f64);
+        let (Some(old), Some(new)) = (
+            number("old_divider_position"),
+            number("new_divider_position"),
+        ) else {
+            return false;
+        };
+        self.position = new;
+        if new != old {
+            self.span = points / (new - old);
+        }
+        new != old
+    }
+}
+
+/// Find the divider in front of `surface`, or `None` when cmux cannot tell where
 /// it is, as for a workspace that was never shown and has no size yet.
 ///
 /// `tree` and `listing` are the replies to `tree` and `list-panes`, both with
 /// `--id-format both`.
-pub fn plan_divider_move(
-    tree: &Value,
-    listing: &Value,
-    surface: &str,
-    ratio: f64,
-) -> Option<Vec<String>> {
+pub fn find_divider(tree: &Value, listing: &Value, surface: &str) -> Option<Divider> {
     let mut own = None;
     let mut rects = Vec::new();
     for pane in listing.get("panes")?.as_array()? {
@@ -39,33 +89,19 @@ pub fn plan_divider_move(
     // cmux leaves the layout out while a Dock has panes, and before 0.64.25.
     let root = find_layout(tree, &rect_by_pane, own).or_else(|| tree_from_rects(&rects))?;
     let split = split_before(&root, own)?;
-
     let horizontal = split.kind == "horizontal";
     let span = if horizontal {
         split.rect.width
     } else {
         split.rect.height
     };
-    let points = ((ratio - split.first_child_ratio()?) * span as f64).round() as i64;
-    if points == 0 {
-        return Some(Vec::new());
-    }
-    // cmux moves the nearest divider on that side of the pane, so the pane has
-    // to touch this divider.
-    let (pane, direction) = match (points > 0, horizontal) {
-        (true, true) => (edge_pane(&split.children[0], &split.kind, true), "-R"),
-        (true, false) => (edge_pane(&split.children[0], &split.kind, true), "-D"),
-        (false, true) => (edge_pane(&split.children[1], &split.kind, false), "-L"),
-        (false, false) => (edge_pane(&split.children[1], &split.kind, false), "-U"),
-    };
-    Some(vec![
-        "resize-pane".into(),
-        "--pane".into(),
-        pane?,
-        direction.into(),
-        "--amount".into(),
-        points.abs().to_string(),
-    ])
+    Some(Divider {
+        horizontal,
+        before: edge_pane(&split.children[0], &split.kind, true)?,
+        after: edge_pane(&split.children[1], &split.kind, false)?,
+        position: split.first_child_ratio()?,
+        span: span as f64,
+    })
 }
 
 fn has_surface(pane: &Value, surface: &str) -> bool {

@@ -6,7 +6,9 @@ with the text and exit code of the real tool. Shapes and resize arithmetic
 follow the cmux v0.65.2 source. State: $FAKE_CMUX_STATE (JSON), calls:
 $FAKE_CMUX_LOG. A state with "old": true plays a cmux without rpc pane.resize,
 reorder-surface and focus-panel, but with the commands the plugin used before.
-"fail" lists commands that exist but fail.
+"fail" lists commands that exist but fail, "shown": false puts another workspace
+in front, "slow": true serves the geometry from before a resize once more, as
+the real app does for up to some 100 ms.
 """
 import fcntl
 import json
@@ -39,6 +41,7 @@ def new_state():
         "panes": {"pane:1": {"surfaces": ["surface:1"], "selected": "surface:1"}},
         "tree": "pane:1",
         "focused": "surface:1",
+        "shown": True,
         "status": {},
     }
 
@@ -164,6 +167,7 @@ class Cmux:
         self.state["next"] += 1
         self.state["surfaces"][ref] = {"title": "Terminal", "command": None}
         self.state["panes"][pane]["surfaces"].append(ref)
+        self.state["panes"][pane]["selected"] = self.state["panes"][pane]["selected"] or ref
         return dict(both("surface", ref), **both("pane", pane), **both("workspace", self.state["workspace"]))
 
     def run(self, command, args):
@@ -174,7 +178,8 @@ class Cmux:
             opts, rest = self.options(args, ["--type", "--pane", "--workspace", "--focus"])
             if rest:
                 raise CmuxError("new-surface: unexpected argument")
-            return self.new_surface(self.resolve("pane", opts["--pane"]) if "--pane" in opts else "pane:1")
+            # Without --pane the real cmux takes the focused pane.
+            return self.new_surface(self.resolve("pane", opts["--pane"]) if "--pane" in opts else self.pane_of(s["focused"]))
         if command == "new-split":
             opts, rest = self.options(args, ["--surface", "--workspace", "--focus"])
             if len(rest) != 1 or rest[0] not in ("left", "right", "up", "down"):
@@ -188,21 +193,32 @@ class Cmux:
             return self.new_surface(pane)
         if command == "respawn-pane":
             opts, _ = self.options(args, ["--surface", "--command", "--workspace"])
-            s["surfaces"][self.resolve("surface", opts["--surface"])]["command"] = opts["--command"]
+            surface = self.resolve("surface", opts["--surface"])
+            s["surfaces"][surface]["command"] = opts["--command"]
+            # The real cmux moves the focus to a respawned surface that its pane shows.
+            if s["panes"][self.pane_of(surface)]["selected"] == surface:
+                self.select(surface)
             return {"ok": True}
         if command == "rename-tab":
             opts, rest = self.options(args, ["--surface", "--title", "--workspace"])
             s["surfaces"][self.resolve("surface", opts["--surface"])]["title"] = opts.get("--title") or " ".join(rest)
             return {"ok": True}
         if command == "close-surface":
-            opts, _ = self.options(args, ["--surface", "--workspace"])
+            opts, _ = self.options(args, ["--surface", "--workspace"], ["--force"])
             surface = self.resolve("surface", opts["--surface"])
             pane = self.pane_of(surface)
+            if s["surfaces"][surface]["command"] and "--force" not in opts and not s["old"]:
+                raise CmuxError("confirmation_required: Surface has a running process; retry with force=true")
             s["panes"][pane]["surfaces"].remove(surface)
             del s["surfaces"][surface]
-            if not s["panes"][pane]["surfaces"]:
+            left = s["panes"][pane]["surfaces"]
+            if left:
+                s["panes"][pane]["selected"] = left[-1]
+            else:
                 del s["panes"][pane]
                 s["tree"] = self.replace(s["tree"], pane, None)
+            if s["focused"] == surface:
+                s["focused"] = s["panes"][next(iter(s["panes"])) if not left else pane]["selected"]
             return {"ok": True}
         if command == "reorder-surface":
             opts, _ = self.options(args, ["--surface", "--index", "--before", "--after", "--workspace", "--focus"])
@@ -218,18 +234,21 @@ class Cmux:
                     raise CmuxError("invalid_params: Anchor surface must be in the same pane")
                 siblings.remove(surface)
                 siblings.insert(siblings.index(anchor) + (side == "--after"), surface)
+            # The real cmux selects the moved tab, whatever --focus says.
+            self.select(surface)
             return both("surface", surface)
         if command == "focus-panel":
             opts, _ = self.options(args, ["--panel", "--workspace"])
-            s["focused"] = self.resolve("surface", opts["--panel"])
-            return both("surface", s["focused"])
+            surface = self.resolve("surface", opts["--panel"])
+            s["shown"] = True
+            self.select(surface)
+            return both("surface", surface)
         if command == "tree":
             self.options(args, ["--workspace", "--window"], ["--all"])
-            path = dict(both("surface", s["focused"]), **both("workspace", s["workspace"]))
-            return {"active": path, "caller": None, "windows": [{"id": uuid("window:1"), "ref": "window:1", "workspaces": [self.workspace_node()]}]}
+            return {"active": self.focus_path(), "caller": None, "windows": [{"id": uuid("window:1"), "ref": "window:1", "workspaces": [self.workspace_node()]}]}
         if command == "list-panes":
             self.options(args, ["--workspace"])
-            frames = self.frames()
+            frames = self.frames(self.visible_tree("list-panes"))
             panes = [
                 dict(id=uuid(ref), ref=ref, surface_ids=[uuid(x) for x in pane["surfaces"]], surface_refs=pane["surfaces"],
                      pixel_frame=dict(zip(("x", "y", "width", "height"), frames[ref])))
@@ -251,8 +270,7 @@ class Cmux:
         if command == "identify":
             self.options(args, ["--surface", "--workspace"], ["--no-caller"])
             caller = dict(both("surface", "surface:1"), **both("workspace", s["workspace"]))
-            focused = dict(both("surface", s["focused"]), **both("workspace", s["workspace"]))
-            return {"caller": caller, "focused": focused}
+            return {"caller": caller, "focused": self.focus_path()}
         if command == "set-status":
             opts, rest = self.options(args, ["--workspace", "--icon", "--color", "--priority"])
             s["status"][rest[0]] = " ".join(rest[1:])
@@ -278,17 +296,40 @@ class Cmux:
         s["focused"] = self.resolve("surface", rest[0])
         return {"ok": True}
 
+    def select(self, surface):
+        self.state["panes"][self.pane_of(surface)]["selected"] = surface
+        if self.state["shown"]:
+            self.state["focused"] = surface
+
+    def focus_path(self):
+        if not self.state["shown"]:
+            return dict(both("surface", "surface:99"), **both("workspace", "workspace:99"))
+        return dict(both("surface", self.state["focused"]), **both("workspace", self.state["workspace"]))
+
+    def visible_tree(self, command):
+        def visit(node):
+            if isinstance(node, str):
+                return node
+            split = node["split"]
+            if command in node.get("stale_for", []):
+                node["stale_for"].remove(command)
+                split = node["split_before"]
+            return dict(node, split=split, children=[visit(child) for child in node["children"]])
+
+        return visit(self.state["tree"])
+
     def workspace_node(self):
         s = self.state
         node = {"id": uuid(s["workspace"]), "ref": s["workspace"], "title": "test"}
         if not s["old"]:
-            node["layout"] = None if s.get("dock") else self.layout(s["tree"])
+            node["layout"] = None if s.get("dock") else self.layout(self.visible_tree("tree"))
         node["panes"] = [
             {
                 "id": uuid(ref),
                 "ref": ref,
                 "surfaces": [
-                    dict(id=uuid(x), ref=x, title=s["surfaces"][x]["title"], type="terminal", **both("pane", ref))
+                    dict(id=uuid(x), ref=x, title=s["surfaces"][x]["title"], type="terminal",
+                         selected=x == pane["selected"], **both("pane", ref))
                     for x in pane["surfaces"]
                 ],
             }
@@ -318,6 +359,8 @@ class Cmux:
                 raise CmuxError("invalid_state: Pane has no adjacent border in direction %s" % direction)
             split, _, axis = found[0]
             wanted = split["split"] + (1 if in_first else -1) * params["amount"] / axis
+        if self.state.get("slow"):
+            split.update(split_before=split["split"], stale_for=["tree", "list-panes"])
         old, split["split"] = split["split"], min(max(wanted, 0.1), 0.9)
         return dict(both("pane", pane), old_divider_position=old, new_divider_position=split["split"])
 
