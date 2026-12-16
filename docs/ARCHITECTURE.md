@@ -59,6 +59,7 @@ Runtime modules live in `src/*.rs`; `bin/*` only resolves and execs the binary.
 | `src/session.rs`, `src/control.rs`, `src/lifecycle.rs` | Session, focus, attach/detach/restore |
 | `src/api.rs`, `src/socket.rs`, `src/pump.rs` | Allowlisted RPC and event pump |
 | `src/state.rs`, `src/handoff.rs` | State store and writer lease |
+| `src/viewers.rs`, `src/plain_shell.rs`, `src/viewer_writer.rs` | Viewers after a cmux restart, proof of an idle shell, one writer per workspace |
 | `src/update.rs` | Opt-in `update-service` and platform registration |
 
 Version comes from the `VERSION` file at the repo root.
@@ -107,6 +108,41 @@ answer about a pane is one of three:
 pane list is valid there, but `mirror`, the pills and the association cache remove
 nothing because of it.
 
+### When cmux restarts
+
+| | After a quit and a new start with its session |
+|---|---|
+| Workspace and surface UUID | the same |
+| Short refs, pane ids | new, and an old ref can name something else |
+| Programs and status pills | gone; a surface shows a plain shell, or nothing before it was shown |
+| `boot_id` (`cmux events --snapshot`) | new |
+
+`Listing` in `src/viewers.rs` compares one `tree` and `list-panels` with the record. A
+recorded tab that now has a plain shell is *emptied*. If the `boot_id` is still the noted
+one, a person emptied it and it stays. Otherwise `ShellFinder` in `src/plain_shell.rs`
+asks for proof, and what cannot be proven counts as used:
+
+1. `debug.terminals` says that the surface never started a process: free.
+2. The process table shows a shell that leads the foreground group of its terminal,
+   with nothing else on it, and the terminal is in line-editor mode.
+3. `agent.resolve_delivery_target` with `controlling_tty` says that this shell has the
+   live terminal of this very surface. The `tty` that cmux prints is no proof: it can be
+   from before the restart.
+
+Between the proof and `respawn-pane` a moment is left in which somebody could start
+something.
+
+### Two writers, pause and sleep
+
+`ViewerWriter` in `src/viewer_writer.rs` holds a lease for one Herdr endpoint and one cmux
+workspace, beside the lease of the host. It is renewed before every cmux command, so a
+process that hung does not go on next to the one that took over.
+
+`watch` asks cmux with `ping` only after a turn failed. While cmux is away it keeps its
+leases and tries again after 0.5 to 5 seconds. A steady and a wall clock that drift apart
+by more than 5 seconds mean sleep; a wait that took 5 seconds too long means that the
+process stood still. Both lead to a new subscription and one full read.
+
 ## Runtime data (stays on your machine)
 
 Default directory: `$XDG_STATE_HOME/cmux-herdr/`
@@ -121,6 +157,7 @@ do not overwrite each other.
 | `parent-<fp>.json` | Which outer cmux workspace this host writes to |
 | `associations-<fp>.json` | Pane → status / mirror / title-lock map |
 | `writer-<fp>.json` | One-writer lease (`owner`, `pid`, heartbeat) |
+| `writer-view-<hash>-<workspace uuid>.json` | The same for the viewers of one Herdr in one cmux workspace |
 | `rail-<fingerprint>.json` | Right-rail agent snapshot for sessions/feed/dock |
 | `restore-<hash>.json` | Last attach, `mode: reattach` only |
 

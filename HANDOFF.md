@@ -5,7 +5,7 @@ Last updated: 2026-12-16. Read docs/superpowers/specs/2026-12-16-native-sync-des
 ```toon
 work[6]{order,item,branch,state}:
   1,Compatibility with Herdr 0.9.5 and cmux 0.65.2,fix/herdr-095-compat,in progress
-  2,Reconnect and restore,feat/reconnect,"Herdr side and viewers done; cmux restart, sleep, two writers, restore and doctor since-when open"
+  2,Reconnect and restore,feat/reconnect,"steps 1 and 2 done and tested; review, pull request and merge open"
   3,Divider resizing,feat/divider-resize,not started
   4,Two-way layout sync,feat/layout-sync,not started
   5,Multi-machine navigation,feat/multi-machine,not started
@@ -19,9 +19,18 @@ work[6]{order,item,branch,state}:
   a real Herdr. It passed with 0.9.5 on Linux and macOS and with 0.8.2 on Linux. The
   same three were run with viewers in the isolated copy of cmux 0.65.2. A dead or
   silent forward and a replaced socket file were only tested with fakes, not over ssh.
-- For step 2: the event stream record that `doctor` reads has the mode `offline`.
-  The sample LaunchAgent still ends when the socket file is missing (`test -e`),
-  although `watch` could wait by itself now.
+- Reconnect, cmux side: the failure cases are tests in `tests/cmux_restart.rs`, and
+  `e2e/live.sh` repeats three of them with real shells and a fake cmux. A quit and a new
+  start with session restore, a busy tab, `sh` and `zsh` prompts, two watches and a stopped
+  watch were also run in the isolated copy of cmux 0.65.2. A real sleep, a crash of cmux
+  and the untouched app were not tested for this.
+- macOS throttles a hidden cmux about 30 seconds after its start. Under heavy load its
+  commands then time out. For tests of the copy set `NSAppSleepDisabled` in its own
+  preferences. A `new-split` that timed out in a frozen cmux was not carried out later.
+- The event stream record that `doctor` reads has the modes `stream`, `polling`, `offline`
+  and `cmux_away`, and `since_ms`.
+- The sample LaunchAgent still ends when the socket file is missing (`test -e`), although
+  `watch` could wait by itself now.
 - A Herdr that shuts down still answers for a moment, with an error. Only
   `pane_not_found` counts as an answer about a pane.
 - `herdr pane list` against a frozen server waits for more than a minute. Do not fall

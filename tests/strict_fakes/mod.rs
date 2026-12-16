@@ -209,7 +209,10 @@ impl FakeHerdr {
             if !wants(subscriber) {
                 return true;
             }
-            let delivered = writeln!(subscriber.stream, "{frame}").is_ok();
+            // One write for each frame. A write for each piece of it fills the socket
+            // after a few events, and this thread then holds the lock for seconds.
+            let line = format!("{frame}\n");
+            let delivered = subscriber.stream.write_all(line.as_bytes()).is_ok();
             sent += usize::from(delivered);
             delivered
         });

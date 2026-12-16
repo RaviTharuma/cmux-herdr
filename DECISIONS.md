@@ -3,7 +3,13 @@
 Locked choices for this repository, newest first.
 
 ```toon
-decisions[25]{date,choice,why}:
+decisions[31]{date,choice,why}:
+  2026-12-16,A viewer replaces a shell after a cmux restart only with proof that it idles,What cannot be proven may be the work of a person
+  2026-12-16,The tty that cmux prints is only a first guess; controlling_tty decides,cmux shows the one from before the restart until a shell reports again
+  2026-12-16,watch stops trying for a used tab after two minutes; restore always tries,After that a person has made the tab theirs
+  2026-12-16,Address cmux workspaces and tabs by UUID and keep the short refs beside them,Refs change with every start of cmux; older state files have only refs
+  2026-12-16,"One lease per Herdr endpoint and cmux workspace, beside the lease of the host",Two watches in different cmux tabs have different hosts and still write to the same place
+  2026-12-16,A pill counts as unchanged only while cmux still shows it,cmux forgets its pills in a restart
   2026-12-16,A viewer ends only when Herdr lists other panes but not its own,cmux closes the tab of a viewer that ends; a lost link proves nothing about the pane
   2026-12-16,Keys typed while Herdr is away are dropped and never kept for later,A command that was typed blind can hit a new program
   2026-12-16,A viewer looks up terminal_id before every send,"Herdr restarts in about 0.1 s, between two polls, and reuses pane ids after a crash; the price is a second round trip per send"

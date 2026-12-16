@@ -64,8 +64,14 @@ Cross-links: PR and issue reference each other; both point back here as the fall
 
    When Herdr does not answer, `watch` and the viewers wait and go on later. They
    cannot tell the last closed pane from a Herdr that lost its session, so that one
-   viewer stays. Programs in the panes do not survive a Herdr restart. After a restart
-   of cmux the tabs are there without their viewers; nothing starts them again yet.
+   viewer stays. Programs in the panes do not survive a Herdr restart.
+
+   After a restart of cmux the viewers come back in their own tabs, where only an idle
+   shell is. Open limits: a `watch` inside cmux ends with it; a tab with a prompt that the
+   plugin does not know (for example `dash`, or a shell under `tmux`) counts as used; when
+   cmux hangs so long that a new tab, its viewer and the clean-up all fail, one empty tab
+   stays. A real sleep of the computer was not tested, only a stopped process and the
+   comparison of the two clocks.
 
 3. **Live apply runs in the plugin; Ghostty panels are still native.**
    `src/live.rs` is the ssh-tmux apply machine (makePanel, output, drag,

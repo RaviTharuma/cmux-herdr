@@ -99,6 +99,7 @@ not additional features shipped by the plugin.
 | **External pane viewers** | Shipped plugin path | cmux terminal surfaces run `attach-pane`; Herdr retains the TTYs. |
 | **Live watch and mirror** | Shipped plugin path | Userspace tab/split, layout, focus, order and prune projection; not builtin ssh-tmux output streaming or native TTY takeover. |
 | **Return after a Herdr stop, crash or hang** | Plugin path, unreleased | Viewers and `watch` wait and go on; keys typed meanwhile are dropped. Programs in the panes do not survive a Herdr restart. |
+| **Return after a cmux restart** | Plugin path, unreleased | The viewers start again in the tabs they had, only where an idle shell is. Needs a `watch` outside cmux, or one run of `watch`, `mirror` or `restore` after the start. Not native session restore. |
 | **Status pills** | Shipped plugin path | Agent status chips and session progress on the containing cmux workspace. |
 | **CLI and agent skill** | Shipped plugin path | Topology, control, external viewers and the allowlisted Herdr socket API; never `server.stop`. |
 | **Writer coordination** | Shipped protocol | Instance-owned leases and recognition of native ownership records; a record does not prove a native controller exists. |
@@ -159,7 +160,7 @@ error. They do not guess a server.
 | `sync` | One-shot status pills |
 | `mirror` | Project Herdr tabs/panes into cmux tabs/splits (`--all`, `--prune`, `--dry-run`) |
 | `attach-pane` | Follow one Herdr pane in this terminal |
-| `attach` / `detach` / `restore` | Live apply host; detach leaves Herdr running; restore never replays a stale tree |
+| `attach` / `detach` / `restore` | Live apply host; detach leaves Herdr running; restore never replays a stale tree. `restore` also brings the recorded viewers back into their cmux tabs |
 | `associations` | Read the pane → status-key cache |
 | `lock-title` / `unlock-title` | Pin a pill display name |
 | `lease` | Inspect the plugin ↔ native writer lease |
@@ -329,7 +330,31 @@ a short pause that grows to 5 seconds. cmux tabs stay open meanwhile.
 - When Herdr lists no pane at all, nothing is closed, because a Herdr that lost its
   session looks the same. The viewer of the last pane you close therefore stays; end
   it with Ctrl-C.
-- A restart of cmux is another matter: cmux brings the tabs back without the viewers.
+
+### When cmux restarts
+
+cmux brings its tabs back as plain shells. `watch`, `mirror` and `restore` start each
+viewer again in the tab it had. They find it by its UUID, because the short ids
+change.
+
+- Only a tab that the plugin filled is touched, and only with proof that nothing runs
+  there but a shell at its prompt. A program of yours stays, and the tab is reported as
+  `left as it is`. cmux says which tab a shell belongs to, the Mac says what it does.
+- `watch` looks again for two minutes and then leaves such a tab to you. `restore`
+  tries again whenever you ask.
+- A tab that did not come back is opened once. Running it twice adds nothing.
+- A `watch` that runs in a cmux tab ends with cmux. Start it again, or run it outside,
+  for example with the sample LaunchAgent. That one waits while cmux is closed. cmux must
+  then accept commands from outside (its `automation` socket mode).
+- This was checked with cmux 0.65.2. An older cmux may not be able to say what runs in a
+  tab; its tabs then stay plain shells. Close them and run `mirror` for new viewers.
+
+After sleep, or when `watch` itself stood still, it reads everything once more.
+
+Only one `watch` or `mirror` writes the viewers of one Herdr into one cmux workspace.
+A second `watch` says which process it waits for and takes over when that one ends or
+does not move for 45 seconds. A second `mirror` is skipped and says so.
+`doctor` shows since when `watch` is connected or waits, and its last refresh.
 
 Reconcile is idempotent: each pane is keyed `herdr-mirror:<pane_id>`. A second
 `watch` keeps existing surfaces and only creates, renames, or prunes diffs.

@@ -395,6 +395,8 @@ class Check:
         stop()
         try:
             expect(wait_for(lambda: b"Typing is ignored" in self.viewer.shown[shown:]), "no offline line: %r" % self.viewer.shown[shown:])
+            # What was painted just before the outage is no sign of the return.
+            shown = self.viewer.shown.index(b"Typing is ignored", shown)
             for _ in range(10):
                 self.viewer.type("touch %s\r" % blind)
                 time.sleep(0.2)
@@ -479,7 +481,7 @@ class Check:
         # A real shell for each of the two tabs, as cmux starts them.
         tabs = [uuid for uuid, command in before.items() if command]
         options = {"bash": "--norc --noprofile -i", "zsh": "-f -i"}
-        shells = [Viewer("%s %s" % (name, options[name]), self.home.env(PS1="free> "), b"free> ") for name in ("bash", "zsh" if shutil.which("zsh") else "bash")]
+        shells = [Viewer("env PS1='free> ' %s %s" % (name, options[name]), self.home.env(), b"free> ") for name in ("bash", "zsh" if shutil.which("zsh") else "bash")]
         self.viewers += shells
         owner = dict(zip(tabs, shells))
         (idle_tab, busy_tab), busy = tabs, shells[1]
@@ -526,9 +528,9 @@ class Check:
         return "stopped for 10 s; what changed meanwhile was shown %.1f s later, one full read" % delay
 
     def yields_to_one_writer(self):
-        cmux = self.cmux()
         first = self.watch
-        second, said = self.start_watch("surface-other", cmux["uuids"][cmux["workspace"]])
+        workspace = json.loads(self.ask_cmux("list-panels", "--id-format", "both"))["workspace_id"]
+        second, said = self.start_watch("surface-other", workspace)
         try:
             expect(wait_for(lambda: "another cmux-herdr" in said()), "the second watch said: %s" % said())
             for writer in ("first", "second"):

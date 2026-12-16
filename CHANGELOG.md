@@ -61,6 +61,12 @@ modified, isolated copy of cmux 0.65.2, not with the untouched app.
   `detach`, `sessions` and `observe`. A wrong `--socket` no longer falls back to
   another server.
 - The Dock actions of `rail` run as they are written.
+- `sync` and `watch` write the pills again that cmux forgot in a restart, and find the
+  workspace again although its short id changed. When cmux does not know your tab, they
+  no longer take the workspace you happen to look at.
+- Two `watch` or `mirror` runs for the same Herdr and cmux workspace open no second
+  viewer for a pane, also from different cmux tabs. One writes. A second `watch` waits and
+  takes over, a second `mirror` prints `SKIPPED` and ends with success.
 
 ### Changed
 
@@ -82,6 +88,12 @@ modified, isolated copy of cmux 0.65.2, not with the untouched app.
 
 ### Added
 
+- After a restart of cmux, `watch`, `mirror` and `restore` start the viewers again in
+  the tabs they had. They replace only a shell that waits at its prompt. A tab with
+  anything else in it is left alone and reported. This needs calls that cmux 0.65.2 has.
+- `watch` waits for a closed cmux with one line for each outage, can be started before
+  cmux, and reads everything again after the computer or the process slept.
+- `doctor` says since when `watch` is connected or waits.
 - `doctor` shows whether `watch` receives Herdr events or polls, the last refusal
   and the last refresh.
 - `release-agent --source` and `--agent`.
