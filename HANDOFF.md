@@ -8,9 +8,15 @@ work[6]{order,item,branch,state}:
   2,Reconnect and restore,feat/reconnect,done
   3,Divider resizing,feat/divider-resize,not started
   4,Two-way layout sync,feat/layout-sync,not started
-  5,Multi-machine navigation,feat/multi-machine,not started
+  5,Multi-machine navigation,feat/multi-machine,step 1 done (machines and --machine); groups in cmux open
   6,Version PR and notes (no tag without the maintainer's go),release/next,not started
 ```
+
+## Multi-machine, next step
+
+`MachineLink::open` gives the socket of a machine and keeps it connected until it is
+dropped. The path is the same after a reconnect, so a viewer gets it once as
+`HERDR_SOCKET_PATH`. `tests/machines.rs` and `tests/fake_ssh.py` have the outages.
 
 ## Gotchas
 
@@ -48,6 +54,8 @@ work[6]{order,item,branch,state}:
   back to the command line after a socket timeout (`ApiError::is_timeout`).
 - A socket read timeout can end a few milliseconds early, and Ctrl-C interrupts the
   read. Recognise a timeout by its error, not by the time that passed.
+- `tests/fake_ssh.py` knows only the ssh options in use; a new one fails there first.
+
 - Compatibility part 2 (one named server, no second send, viewer terminal,
   `e2e/live.sh`) is committed on the same branch. The live check passed on Linux and
   macOS with Herdr 0.9.5 and the fake cmux. Viewers, focus, pruning and ratios also

@@ -102,6 +102,7 @@ not additional features shipped by the plugin.
 | **Return after a cmux restart** | Plugin path, unreleased | cmux brings back its tabs; the plugin starts its viewers again in them, only where an idle shell is. Needs a `watch` outside cmux, or one run of `watch`, `mirror` or `restore` after the start. Not native session restore. |
 | **Status pills** | Shipped plugin path | Agent status chips and session progress on the containing cmux workspace. |
 | **CLI and agent skill** | Shipped plugin path | Topology, control, external viewers and the allowlisted Herdr socket API; never `server.stop`. |
+| **Other machines** | Unreleased | `machines` and `--machine NAME` over your own `ssh`. No groups in the cmux sidebar yet. |
 | **Writer coordination** | Shipped protocol | Instance-owned leases and recognition of native ownership records; a record does not prove a native controller exists. |
 | **Native Herdr attach / window mirror** | Planned, not shipped | Requires upstream AppKit/Bonsplit/Ghostty integration; plugin lifecycle models are not native attachment. |
 | **Integrated multi-workspace native sidebars** | Planned, blocked | Native Sidebar issue #75 remains blocked. The plugin sidebar TUI and experimental custom sidebars are not this integration. |
@@ -133,6 +134,30 @@ cmux-herdr --socket /path/to/herdr.sock send w1:p1 "hello"
 read use Herdr's default session, and commands that change something stop with an
 error. They do not guess a server.
 
+### Other machines
+
+Save a machine in Herdr once (`herdr machine add user@host --remote-session NAME`).
+Then:
+
+```bash
+cmux-herdr machines                          # state and workspaces of each one
+cmux-herdr --machine devbox tree
+cmux-herdr --machine devbox send w1:p1 "hello"
+```
+
+`machines` asks all of them at the same time and says `online`, `offline`,
+`sign-in needed`, `server stopped` or `turned off`. One that does not answer is
+listed as such after about 10 seconds. `--machine` takes the name or the id. An
+unknown, ambiguous or unreachable machine is an error; the command never goes to
+another server instead.
+
+The plugin reads Herdr's list and never writes it. It starts one `ssh` per machine
+that never asks for a password, so sign in once with `ssh` or
+`herdr machine reconnect NAME` first. `watch --machine` connects again after a
+lost link; its viewers work as long as it runs. `mirror`, `attach`, `restore` and
+`rail` do not take `--machine`, because the link ends with the command. Machines do
+not appear as groups in the cmux sidebar yet.
+
 
 ## Sidebar philosophy (cmux-native)
 
@@ -154,6 +179,7 @@ error. They do not guess a server.
 |---|---|
 | `doctor` | Diagnose plugin install, host fingerprint, LaunchAgent |
 | `status` | Show nested cmux + Herdr context |
+| `machines` | This computer and the machines saved in Herdr, with state and workspaces |
 | `tree` / `agents` | Inner topology, compact agent list (`agents --rail` → right-rail JSON) |
 | `rail` | Project deduped agents into cmux right-rail JSON + `rail-<fp>.json` |
 | `watch` | Live pills + real cmux tabs/panes (`--pills-only` skips projection) |
@@ -391,6 +417,7 @@ the live Herdr session — the same idea as attaching a second tmux client.
 ## Limitations
 
 - Extra viewers, not TTY takeover. `RemoteHerdrWindowMirror` is roadmap work, absent from the audited cmux source. Native Sidebar issue #75 remains blocked.
+- `--machine` needs a saved machine with a Unix Herdr. If your ssh configuration has a `LocalForward` for that host and its port is in use, the link does not start.
 - Nested shells can carry stale outer cmux IDs. The plugin re-resolves the live containing workspace before writing status.
 - Multi-parent hosts need a complete fingerprint (`CMUX_SURFACE_ID` + `HERDR_SOCKET_PATH`).
 - The plugin does not inject a fake `tmux` binary; see [shims/README.md](shims/README.md).

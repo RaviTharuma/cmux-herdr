@@ -481,6 +481,44 @@ class Check:
         expect(result.returncode == 0 and name == "reviewer", "Herdr has %r: %s" % (name, result.stderr))
         return "agent.get returns the new name"
 
+    def reaches_a_machine(self):
+        """The second server stands for another computer. Only the ssh is a fake."""
+        there = self.home.file("ssh/devbox")
+        for path in (there + "/.local/bin", self.home.file("run"), self.home.file("state/herdr/client")):
+            os.makedirs(path, exist_ok=True)
+        shutil.copy(os.path.join(ROOT, "tests/fake_ssh.py"), self.home.file("bin/ssh"))
+        with open(there + "/.local/bin/herdr", "w") as script:
+            script.write('#!/bin/sh\nXDG_CONFIG_HOME=%s exec %s "$@"\n' % (self.home.file("config"), HERDR))
+        for path in (self.home.file("bin/ssh"), there + "/.local/bin/herdr"):
+            os.chmod(path, 0o755)
+        names = {"devbox": self.other.name, "empty": self.other.name + "-none"}
+        saved = [{"id": str(index) * 32, "label": label, "target": "devbox", "session": session, "enabled": True} for index, (label, session) in enumerate(names.items())]
+        with open(self.home.file("state/herdr/client/endpoints.json"), "w") as catalog:
+            json.dump({"version": 1, "ssh": saved}, catalog)
+        os.chmod(catalog.name, 0o600)
+        env = {"HERDR_SOCKET_PATH": self.herdr.socket, "FAKE_SSH_ROOT": self.home.file("ssh"), "XDG_RUNTIME_DIR": self.home.file("run")}
+
+        self.other.call("workspace.create", cwd="/tmp", label="over-there")
+        result = self.plugin("machines", "--json", **env)
+        rows = {row["name"]: row for row in json.loads(result.stdout)}
+        states = [(rows[name]["state"], rows[name]["workspaces"] is None) for name in names]
+        expect(states == [("online", False), ("server stopped", True)], "machines: %s" % rows)
+        labels = [row["label"] for row in rows["devbox"]["workspaces"]]
+        expect("over-there" in labels, "workspaces: %s" % labels)
+
+        count = lambda marker: [server.text(self.pane).count(marker) for server in (self.other, self.herdr)]
+        send = lambda marker: self.plugin("--machine", "devbox", "send", self.pane, "echo %s$((30+3))\r" % marker, **env)
+        sent = send("VIA-")
+        expect(sent.returncode == 0 and wait_for(lambda: count("VIA-33") == [1, 0]), "%s %s" % (count("VIA-33"), sent.stderr))
+        with open(there + "/mode", "w") as mode:
+            mode.write("offline")
+        refused = send("LOST-")
+        expect(refused.returncode == 1 and "offline" in refused.stderr, "offline: %s" % refused.stderr)
+        expect(count("LOST-") == [0, 0], "a refused text arrived: %s" % count("LOST-"))
+        left = [file for _, _, files in os.walk(self.home.file("run")) for file in files if file != "lock"]
+        expect(not left, "still there: %s" % left)
+        return "marker in pane %s of the machine only; offline: exit 1 and nothing sent" % self.pane
+
     def gives_terminal_back(self):
         mode = lambda: termios.tcgetattr(self.viewer.keyboard)[3] & (termios.ICANON | termios.ECHO)
         expect(mode() == 0, "the viewer did not take the keys")
@@ -616,6 +654,7 @@ class Check:
         self.run("lost acknowledgement is not sent again", self.sends_a_lost_one_once)
         self.run("a link to the socket works", self.follows_a_link)
         self.run("agent rename reads back", self.renames_agent)
+        self.run("a saved machine is reached by name", self.reaches_a_machine)
         self.run("terminal mode comes back", self.gives_terminal_back)
         self.run("viewers return after a cmux restart", self.survives_cmux_restart)
         self.run("a typed line stays until restore", self.keeps_a_typed_line)

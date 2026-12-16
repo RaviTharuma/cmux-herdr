@@ -108,6 +108,8 @@ modified, isolated copy of cmux 0.65.2, not with the untouched app.
   and the last refresh.
 - `release-agent --source` and `--agent`.
 - `--socket PATH` works with every command.
+- `machines` lists this computer and the machines saved in Herdr, with their state
+  and workspaces. `--machine NAME` sends a command to one of them over ssh.
 - `e2e/live.sh` checks the plugin against a real Herdr server of its own.
 
 ### Changed

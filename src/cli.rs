@@ -15,6 +15,7 @@ use serde_json::{json, Map, Value};
 
 use crate::api::{self, ApiError, ApiOutcome, HerdrApi};
 use crate::bridge::{self, BridgeError, API_TIMEOUT};
+use crate::machine_link::MachineLink;
 use crate::state::{self, SystemEnv};
 use crate::viewer_writer::ViewerWriter;
 
@@ -528,6 +529,9 @@ pub fn build_parser() -> Command {
         .subcommand_required(true)
         .arg_required_else_help(true)
         .subcommands([update_install, update_uninstall, update_run, update_status]);
+    let machines = Command::new("machines")
+        .about("List this computer and the machines saved in Herdr, with state and workspaces")
+        .arg(json_flag());
 
     Command::new("cmux-herdr")
         .about("cmux plugin for Herdr — project Herdr into cmux chrome the way cmux ssh-tmux projects remote tmux (status pills, tab/pane mirror, sessions/attach/detach/restore).")
@@ -538,6 +542,12 @@ pub fn build_parser() -> Command {
                 .global(true)
                 .help("Herdr server to talk to, as the absolute path of its socket (default: HERDR_SOCKET_PATH)"),
         )
+        .arg(
+            opt("machine")
+                .value_name("NAME")
+                .global(true)
+                .help("Talk to the Herdr server of this saved machine over ssh (`cmux-herdr machines` lists them)"),
+        )
         .subcommands([status, doctor, lease, tree, sync, watch, mirror, attach_pane,
             focus_tab, focus_pane, focus_workspace, focus_agent, read_pane, read_agent,
             split, agents, associations, lock_title, unlock_title, clear, json_dump,
@@ -547,7 +557,7 @@ pub fn build_parser() -> Command {
             move_pane, focus_dir, move_tab, rename_pane, rename_agent, start_agent,
             notify, wait_output, agent_prompt, agent_wait, agent_explain, agent_view,
             process_info, release_agent, clear_agent_authority, window_title,
-            layout_apply, manifests, worktree, workspace_move, sidebar, update_service])
+            layout_apply, manifests, worktree, workspace_move, sidebar, update_service, machines])
 }
 
 fn s<'a>(m: &'a ArgMatches, key: &str) -> Option<&'a str> {
@@ -797,6 +807,7 @@ fn dispatch(name: &str, m: &ArgMatches) -> i32 {
             crate::sidebar::main(&args)
         }
         "update-service" => cmd_update_service(m),
+        "machines" => crate::machine_list::print_machines(b(m, "json")),
         _ => unreachable!("clap produced an unregistered subcommand: {name}"),
     }
 }
@@ -808,6 +819,11 @@ fn use_named_socket(m: &ArgMatches) -> Result<(), String> {
     };
     let socket = crate::lifecycle::validate_socket_path(Some(given))
         .ok_or_else(|| format!("--socket needs an absolute path, not {given:?}"))?;
+    use_socket(socket);
+    Ok(())
+}
+
+fn use_socket(socket: String) {
     if std::env::var("HERDR_SOCKET_PATH").ok().as_ref() != Some(&socket) {
         // These belong to the server of the pane that this command runs in.
         for name in [
@@ -820,7 +836,102 @@ fn use_named_socket(m: &ArgMatches) -> Result<(), String> {
         }
         std::env::set_var("HERDR_SOCKET_PATH", socket);
     }
-    Ok(())
+}
+
+/// Connect to the machine of `--machine` and point this process at it. The link
+/// lasts as long as the returned value.
+fn use_named_machine(
+    matches: &ArgMatches,
+    command: &str,
+    m: &ArgMatches,
+) -> Result<Option<MachineLink>, String> {
+    let Some(name) = s(matches, "machine") else {
+        return Ok(None);
+    };
+    if s(matches, "socket").is_some() {
+        return Err("pass --machine or --socket, not both".into());
+    }
+    if let Some(reason) = find_machine_refusal(command, m) {
+        return Err(format!("{command} does not work with --machine: {reason}"));
+    }
+    let machine = crate::machine::find_machine(name)?;
+    let link = MachineLink::open(&machine)
+        .map_err(|failure| format!("machine {name:?}: {failure}. Nothing was sent."))?;
+    use_socket(link.socket().to_string_lossy().into_owned());
+    Ok(Some(link))
+}
+
+/// A command that is not named here does not take a machine.
+fn find_machine_refusal(command: &str, m: &ArgMatches) -> Option<&'static str> {
+    const LINK_ENDS: &str =
+        "the link ends with the command, and what it opens would lose its server; use watch";
+    match command {
+        "watch" if b(m, "once") && !b(m, "pills-only") => Some(LINK_ENDS),
+        "agents" if b(m, "rail") => Some(LINK_ENDS),
+        "mirror" | "attach" | "restore" | "rail" => Some(LINK_ENDS),
+        "worktree" => s(m, "path")
+            .into_iter()
+            .chain(s(m, "target").filter(|target| target.contains('/')))
+            .any(|path| !path.starts_with('/'))
+            .then_some("a path on another machine has to be absolute"),
+        "watch"
+        | "agents"
+        | "status"
+        | "tree"
+        | "sync"
+        | "attach-pane"
+        | "focus-tab"
+        | "focus-pane"
+        | "focus-workspace"
+        | "focus-agent"
+        | "focus-dir"
+        | "read-pane"
+        | "read-agent"
+        | "split"
+        | "associations"
+        | "lock-title"
+        | "unlock-title"
+        | "clear"
+        | "json-dump"
+        | "send-key"
+        | "send"
+        | "observe"
+        | "sessions"
+        | "lease"
+        | "api"
+        | "new-tab"
+        | "close-tab"
+        | "rename-tab"
+        | "move-tab"
+        | "new-workspace"
+        | "close-workspace"
+        | "rename-workspace"
+        | "workspace-move"
+        | "close-pane"
+        | "zoom-pane"
+        | "resize-pane"
+        | "swap-pane"
+        | "move-pane"
+        | "rename-pane"
+        | "neighbor"
+        | "layout"
+        | "set-ratio"
+        | "layout-apply"
+        | "rename-agent"
+        | "start-agent"
+        | "notify"
+        | "wait-output"
+        | "agent-prompt"
+        | "agent-wait"
+        | "agent-explain"
+        | "agent-view"
+        | "process-info"
+        | "release-agent"
+        | "clear-agent-authority"
+        | "window-title"
+        | "manifests" => None,
+        _ => Some("it is about this computer"),
+    }
 }
 
 /// Parse and dispatch process arguments, returning the exact process exit code.
@@ -839,6 +950,10 @@ where
             if let Err(error) = use_named_socket(&matches) {
                 return die(error);
             }
+            let _link = match use_named_machine(&matches, name, sub) {
+                Ok(link) => link,
+                Err(error) => return die(error),
+            };
             dispatch(name, sub)
         }
         Err(error) => {
@@ -3757,7 +3872,7 @@ mod tests {
             .map(|v| v.as_str().unwrap().to_string())
             .collect();
         assert_eq!(expected.len(), 62);
-        let extras = ["sidebar", "update-service", "rail"];
+        let extras = ["sidebar", "update-service", "rail", "machines"];
         let mut actual: Vec<String> = build_parser()
             .get_subcommands()
             .map(|c| c.get_name().to_string())

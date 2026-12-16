@@ -62,6 +62,7 @@ cmux-herdr status
   `SKIPPED` or `another cmux-herdr` means another process already does the work; a
   `watch` gets the request of `restore` and does it
 - Compact agent list: `cmux-herdr agents`
+- Other machines saved in Herdr: `cmux-herdr machines --json`, then `cmux-herdr --machine NAME <command>` (an error never falls back to this computer)
 - Focus helpers: `focus-workspace`, `focus-tab`, `focus-pane`, `focus-agent`
 - Read helpers: `read-pane <pane_id>`, `read-agent <target>`
 - Inner mux control (socket-first, same methods as native): `api`, `new-tab`,
