@@ -22,7 +22,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - A focus change in cmux reaches Herdr again. Starting a viewer, sorting tabs or
   a mirror in the background no longer moves the focus.
 - The cmux tab of a closed Herdr pane goes away. cmux 0.65.2 asks for
-  confirmation while the viewer still runs.
+  confirmation while the viewer still runs. An entry from before a restart of cmux
+  no longer closes a new viewer that got the same short id.
 - A new Herdr tab opens next to the other mirrored tabs, not in whichever cmux
   pane has the focus.
 - `move-tab`, `workspace-move`, `rename-agent`, `agent-prompt`, `agent-wait`,

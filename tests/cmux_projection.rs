@@ -538,6 +538,20 @@ fn a_new_tab_finds_the_others_after_a_cmux_restart() {
 }
 
 #[test]
+fn an_old_entry_does_not_close_a_new_viewer() {
+    let tabs = [("w1:t1", json!("p1")), ("w1:t2", json!("p2"))];
+    let run = Projection::start(snapshot(&tabs));
+    run.mirror_cleanly(&["--prune"]);
+    // A new start. An older cmux counts its refs from 1 again.
+    fs::remove_file(run.temp.path().join("cmux.json")).unwrap();
+    run.herdr.set_snapshot(snapshot(&tabs[1..]));
+    for _ in 0..2 {
+        run.mirror_cleanly(&["--prune"]);
+        assert_eq!(run.shape(), "p2");
+    }
+}
+
+#[test]
 fn a_new_split_leaves_the_focus_alone() {
     let run = Projection::start(snapshot(&[("w1:t1", json!(["down", 0.5, "p1", "p2"]))]));
     run.mirror_cleanly(&["--focus"]);

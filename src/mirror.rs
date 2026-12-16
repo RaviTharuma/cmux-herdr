@@ -614,10 +614,8 @@ pub fn plan_mirror(
                 role: value_or_default_string(entry.get("role"), "split"),
                 split_direction: "right".to_string(),
                 key: value_or_default_string(entry.get("key"), &mirror_key_for_pane(pane_id)),
-                surface_id: entry
-                    .get("cmux_surface_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
+                // A surface that is gone can come back as the ref of a new one.
+                surface_id: mapped_surface(pane_id),
                 split_from_surface_id: None,
                 split_from_pane_id: None,
                 ratio: None,
@@ -1905,9 +1903,9 @@ pub fn apply_mirror_plan_with<R: CmuxRunner>(
                 "prune" => {
                     if let Some(surface) = action.surface_id.as_deref() {
                         close_surface_with(runner, surface, workspace)?;
-                        mirrors.remove(&action.pane_id);
-                        pruned.push(action.pane_id.clone());
                     }
+                    mirrors.remove(&action.pane_id);
+                    pruned.push(action.pane_id.clone());
                 }
                 "set_ratio" => {
                     if let (Some(surface), Some(ratio)) =
