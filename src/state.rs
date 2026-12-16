@@ -648,6 +648,11 @@ pub fn update_association_map(
         live.insert(pane.pane_id.clone(), record);
     }
 
+    // A Herdr without any pane may have lost its session, or not loaded it yet.
+    if let Some(known) = previous.as_object().filter(|_| snapshot.panes.is_empty()) {
+        live = known.clone();
+    }
+
     // pruned = sorted(set(previous) - set(live))
     let prev_keys: BTreeSet<String> = previous
         .as_object()

@@ -56,7 +56,9 @@ pub struct FakeHerdr {
 }
 
 impl FakeHerdr {
+    /// Start at `path`, also when a killed server left its socket file there.
     pub fn start(path: &Path, snapshot: Value) -> Self {
+        let _ = fs::remove_file(path);
         let listener = UnixListener::bind(path).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -92,6 +94,15 @@ impl FakeHerdr {
             stop,
             thread: Some(thread),
         }
+    }
+
+    /// End like a killed Herdr: every stream ends and the socket file stays.
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        self.disconnect();
     }
 
     fn state(&self) -> MutexGuard<'_, HerdrState> {
@@ -221,6 +232,44 @@ impl FakeHerdr {
 }
 
 impl Drop for FakeHerdr {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// A forwarded socket whose server is gone: it accepts a connection and then
+/// closes it without a word, or never says anything.
+pub struct DeadForward {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl DeadForward {
+    pub fn start(path: &Path, is_silent: bool) -> Self {
+        let _ = fs::remove_file(path);
+        let listener = UnixListener::bind(path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let is_stopped = Arc::clone(&stop);
+        let thread = thread::spawn(move || {
+            let mut held = Vec::new();
+            while !is_stopped.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) if is_silent => held.push(stream),
+                    Ok(_) => {}
+                    Err(_) => thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+        Self {
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for DeadForward {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(thread) = self.thread.take() {

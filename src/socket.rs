@@ -54,8 +54,10 @@ pub const DEFAULT_SUBSCRIPTIONS: &[&str] = &[
 /// The subscription that Herdr accepts only together with a `pane_id`.
 const PANE_STATUS_SUBSCRIPTION: &str = "pane.agent_status_changed";
 
-/// How long a subscription may take until Herdr confirms it.
-const SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long Herdr may take for an answer that somebody waits for.
+pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub const OVERSIZED_LINE: &str = "oversized line";
 
 /// Where a [`SocketError`] occurred relative to the request write, so callers
 /// can decide replay safety (oracle decision_2: never replay a mutation once
@@ -156,6 +158,13 @@ pub fn assert_socket_secure(path: &str) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// Ask once, on a connection of its own, and do not wait long.
+pub fn request_once(path: &str, method: &str, params: Value) -> Result<Value> {
+    let mut client = SocketClient::new(path, ANSWER_TIMEOUT);
+    client.connect()?;
+    client.request(method, params)
 }
 
 /// One connected NDJSON session (request/response + optional subscribe).
@@ -380,7 +389,7 @@ impl SocketClient {
                     self.buf.extend_from_slice(&chunk[..n]);
                     if self.buf.len() > MAX_LINE_BYTES {
                         self.close();
-                        return Err(SocketError::new("oversized line"));
+                        return Err(SocketError::new(OVERSIZED_LINE));
                     }
                 }
                 Err(e)
@@ -424,7 +433,7 @@ impl EventSession {
         let path = path
             .or_else(socket_path_from_env)
             .ok_or_else(|| SocketError::before_send("Herdr socket not available"))?;
-        let mut client = SocketClient::new(path, SUBSCRIBE_TIMEOUT);
+        let mut client = SocketClient::new(path, ANSWER_TIMEOUT);
         client.connect()?;
         match client.subscribe(&pane_ids) {
             Ok(_) => Ok(EventSession { client, pane_ids }),

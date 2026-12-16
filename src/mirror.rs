@@ -19,7 +19,7 @@ use rustix::termios::{
 };
 use serde_json::{json, Map, Value};
 
-use crate::api::extract_read_text;
+use crate::api::{extract_read_text, HerdrApi};
 use crate::bridge::{self, CmdOutput};
 use crate::divider::find_divider;
 use crate::engine::{self, HerdrWindow, WindowMirrorState};
@@ -30,6 +30,7 @@ use crate::layout::{
     LayoutNode, SplitSpec,
 };
 use crate::model::{Pane, Snapshot, Tab};
+use crate::socket::{request_once, ErrorStage, SocketError, ANSWER_TIMEOUT, OVERSIZED_LINE};
 use crate::state::{self, SystemEnv};
 
 pub const ATTACH_ENV: &str = "CMUX_HERDR_ATTACH_PANE";
@@ -38,6 +39,12 @@ pub const MIRROR_KEY_PREFIX: &str = "herdr-mirror:";
 /// When Herdr was first read without panes, in the association file.
 const EMPTY_SINCE: &str = "empty_since";
 pub const DEFAULT_ATTACH_INTERVAL: f64 = 0.25;
+
+/// How often a viewer looks for a Herdr that does not answer.
+const FIRST_RETRY: Duration = Duration::from_millis(250);
+const LAST_RETRY: Duration = Duration::from_secs(5);
+/// After a pause this long, the user has stopped the typing that went nowhere.
+const KEY_PAUSE: Duration = Duration::from_millis(300);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MirrorError(pub String);
@@ -2348,7 +2355,7 @@ fn sync_status_to_cmux(snapshot: &Snapshot, workspace: &str, log: bool) -> Value
     }
     let mut stale = Vec::new();
     for key in status_keys_with(&mut runner, workspace) {
-        if desired.contains(&key) {
+        if desired.contains(&key) || snapshot.panes.is_empty() {
             continue;
         }
         if runner
@@ -2672,10 +2679,56 @@ pub fn mirror_to_cmux(
     )
 }
 
-fn send_pane_text(pane_id: &str, text: &str) -> Result<(), MirrorError> {
-    let mut api = bridge::herdr_api().with_cli_runner(&bridge::ProcessCliRunner);
+/// What a viewer shows of its pane.
+struct PaneView {
+    /// Herdr gives every program a new terminal, also after a restart.
+    terminal_id: Option<String>,
+    text: String,
+}
+
+/// Look the pane up and read it. `None`: Herdr lists other panes, but not this
+/// one. An error proves nothing about the pane.
+fn view_pane(
+    socket: &str,
+    pane_id: &str,
+    lines: i64,
+    ansi: bool,
+) -> Result<Option<PaneView>, String> {
+    let Some(terminal_id) = find_terminal(socket, pane_id)? else {
+        return Ok(None);
+    };
+    let text = read_pane_text(socket, pane_id, lines, ansi).map_err(|error| error.message)?;
+    Ok(Some(PaneView { terminal_id, text }))
+}
+
+/// The terminal that runs in the pane now. The outer `None`: the pane is gone.
+fn find_terminal(socket: &str, pane_id: &str) -> Result<Option<Option<String>>, String> {
+    let refusal = match request_once(socket, "pane.get", json!({"pane_id": pane_id})) {
+        Ok(reply) => {
+            return Ok(Some(
+                reply["pane"]["terminal_id"].as_str().map(str::to_string),
+            ))
+        }
+        Err(error) if error.code.as_deref() == Some("pane_not_found") => error.message,
+        Err(error) => return Err(error.message),
+    };
+    let reply = request_once(socket, "pane.list", json!({})).map_err(|error| error.message)?;
+    let panes = reply["panes"].as_array().map_or(&[][..], Vec::as_slice);
+    // A Herdr without any pane may have lost its session, or not loaded it yet.
+    let is_proof = !panes.is_empty()
+        && panes
+            .iter()
+            .all(|pane| pane["pane_id"].as_str().is_some_and(|id| id != pane_id));
+    if is_proof {
+        Ok(None)
+    } else {
+        Err(refusal)
+    }
+}
+
+fn send_pane_text(socket: &str, pane_id: &str, text: &str) -> Result<(), MirrorError> {
     bridge::herdr_rpc(
-        &mut api,
+        &mut HerdrApi::new(Some(socket.to_string()), ANSWER_TIMEOUT),
         "pane.send_text",
         json!({"pane_id": pane_id, "text": text}),
     )
@@ -2683,14 +2736,31 @@ fn send_pane_text(pane_id: &str, text: &str) -> Result<(), MirrorError> {
     .map_err(|error| MirrorError(error.to_string()))
 }
 
-pub fn read_pane_text(pane_id: &str, lines: i64, ansi: bool) -> Result<String, MirrorError> {
+fn read_pane_text(
+    socket: &str,
+    pane_id: &str,
+    lines: i64,
+    ansi: bool,
+) -> Result<String, SocketError> {
     let params = json!({"pane_id": pane_id, "source": "recent", "lines": lines,
         "format": if ansi { "ansi" } else { "text" }});
-    let mut api = bridge::herdr_api();
-    // An empty text is a blank pane, not a failed read.
-    if let Ok(payload) = bridge::herdr_rpc(&mut api, "pane.read", params) {
-        return Ok(extract_read_text(&payload));
+    match request_once(socket, "pane.read", params) {
+        // An empty text is a blank pane, not a failed read.
+        Ok(payload) => Ok(extract_read_text(&payload)),
+        // Herdr is there, but not with this answer: another version, or a text
+        // that is too long for one line.
+        Err(error)
+            if error.message == OVERSIZED_LINE
+                || error.stage == ErrorStage::Remote
+                    && error.code.as_deref() != Some("pane_not_found") =>
+        {
+            read_pane_text_by_command(pane_id, lines, ansi).map_err(|_| error)
+        }
+        Err(error) => Err(error),
     }
+}
+
+fn read_pane_text_by_command(pane_id: &str, lines: i64, ansi: bool) -> Result<String, MirrorError> {
     let lines_text = lines.to_string();
     let mut attempts = Vec::new();
     if ansi {
@@ -2861,9 +2931,66 @@ impl Drop for KeyMode {
     }
 }
 
-/// Show one pane and send it what the user types, until the pane or the
-/// terminal is gone.
+/// Read and throw away every key until nobody types for a moment. What comes
+/// after that was typed by a user who saw the pane. False: the terminal is gone.
+fn discard_typed_bytes() -> io::Result<bool> {
+    let mut typed = Vec::new();
+    loop {
+        if !read_typed_bytes(&mut typed, KEY_PAUSE)? {
+            return Ok(false);
+        }
+        if typed.is_empty() {
+            return Ok(true);
+        }
+        typed.clear();
+    }
+}
+
+/// Look for the pane until Herdr gives an answer about it, and throw away every
+/// key meanwhile. The outer `None`: the terminal of the viewer is gone.
+fn wait_for_pane(
+    socket: &str,
+    pane_id: &str,
+    lines: i64,
+    ansi: bool,
+    reads_keys: bool,
+) -> io::Result<Option<Option<PaneView>>> {
+    let (tell, told) = std::sync::mpsc::channel();
+    let (socket, pane_id) = (socket.to_string(), pane_id.to_string());
+    // Herdr can keep a request waiting, and the keys must not wait with it.
+    std::thread::spawn(move || {
+        let mut pause = FIRST_RETRY;
+        loop {
+            std::thread::sleep(pause);
+            if let Ok(view) = view_pane(&socket, &pane_id, lines, ansi) {
+                let _ = tell.send(view);
+                return;
+            }
+            pause = (pause * 2).min(LAST_RETRY);
+        }
+    });
+    let lost = |_| io::Error::other("the search for the pane ended");
+    if !reads_keys {
+        return told.recv().map(Some).map_err(lost);
+    }
+    loop {
+        if !read_typed_bytes(&mut Vec::new(), KEY_PAUSE)? {
+            return Ok(None);
+        }
+        match told.try_recv() {
+            Ok(view) => return Ok(discard_typed_bytes()?.then_some(view)),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                return Err(lost(std::sync::mpsc::RecvError))
+            }
+        }
+    }
+}
+
+/// Show one pane and send it what the user types, until Herdr says that the pane
+/// is gone or the user leaves. A Herdr that does not answer is waited for.
 pub fn attach_pane_loop(
+    socket: &str,
     pane_id: &str,
     interval: f64,
     lines: i64,
@@ -2885,18 +3012,44 @@ pub fn attach_pane_loop(
     let mut last: Option<String> = None;
     let mut typed = Vec::new();
     let mut notice = String::new();
+    let mut terminal_id = None;
+    let mut answer = view_pane(socket, pane_id, lines, ansi);
     loop {
-        let text = match read_pane_text(pane_id, lines, ansi) {
-            Ok(text) => text,
-            Err(error) => {
-                if reads_keys {
-                    // Keys meant for the pane must not reach the local shell.
-                    let _ = tcflush(io::stdin(), QueueSelector::IFlush);
-                }
-                writeln!(stdout, "\ncmux-herdr: pane {pane_id} gone ({error})").map_err(failed)?;
-                return Ok(1);
+        if let Err(reason) = &answer {
+            let ignored = if reads_keys {
+                " Typing is ignored."
+            } else {
+                ""
+            };
+            writeln!(
+                stdout,
+                "\ncmux-herdr: offline, Herdr does not answer ({reason}).{ignored} Trying again until it is back."
+            )
+            .map_err(failed)?;
+            typed.clear();
+            let Some(view) =
+                wait_for_pane(socket, pane_id, lines, ansi, reads_keys).map_err(failed)?
+            else {
+                return Ok(0);
+            };
+            notice = "Herdr answers again.\n".to_string();
+            last = None;
+            answer = Ok(view);
+        }
+        let Ok(Some(view)) = answer else {
+            if reads_keys {
+                // Keys meant for the pane must not reach the local shell.
+                let _ = tcflush(io::stdin(), QueueSelector::IFlush);
             }
+            writeln!(stdout, "\ncmux-herdr: pane {pane_id} is gone").map_err(failed)?;
+            return Ok(1);
         };
+        if terminal_id.is_some() && terminal_id != view.terminal_id {
+            notice = "Herdr was restarted: a new program runs in this pane.\n".to_string();
+            last = None;
+        }
+        terminal_id = view.terminal_id;
+        let text = view.text;
         let (chunk, full_redraw) = engine::output_delta(last.as_deref(), &text);
         if last.is_none() || full_redraw {
             let end = if text.ends_with('\n') { "" } else { "\n" };
@@ -2908,28 +3061,53 @@ pub fn attach_pane_loop(
         last = Some(text);
         if !reads_keys {
             std::thread::sleep(pause);
-            continue;
-        }
-        if !read_typed_bytes(&mut typed, pause).map_err(failed)? {
+        } else if !read_typed_bytes(&mut typed, pause).map_err(failed)? {
             return Ok(0);
         }
         let text = take_complete_text(&mut typed);
-        if text.is_empty() {
-            continue;
-        }
-        let outcome = match send_pane_text(pane_id, &text) {
-            Ok(()) => String::new(),
-            Err(error) => {
-                // What was typed while Herdr did not answer was typed blind.
-                typed.clear();
-                let _ = tcflush(io::stdin(), QueueSelector::IFlush);
-                format!("! {error}\n")
+        if !text.is_empty() {
+            // Herdr restarts faster than this loop turns, and gives the id of a
+            // lost pane to another one.
+            match find_terminal(socket, pane_id) {
+                Ok(Some(found)) if found == terminal_id => {}
+                found => {
+                    typed.clear();
+                    if found.is_ok() && !discard_typed_bytes().map_err(failed)? {
+                        return Ok(0);
+                    }
+                    answer = match found {
+                        Err(reason) => Err(reason),
+                        Ok(_) => view_pane(socket, pane_id, lines, ansi),
+                    };
+                    continue;
+                }
             }
-        };
-        if outcome != notice {
-            notice = outcome;
-            last = None;
+            let outcome = match send_pane_text(socket, pane_id, &text) {
+                Ok(()) => String::new(),
+                Err(error) => {
+                    // What was typed while Herdr did not answer was typed blind.
+                    typed.clear();
+                    if !discard_typed_bytes().map_err(failed)? {
+                        return Ok(0);
+                    }
+                    format!("! {error}\n")
+                }
+            };
+            if outcome != notice {
+                notice = outcome;
+                last = None;
+            }
         }
+        answer = match read_pane_text(socket, pane_id, lines, ansi) {
+            Ok(text) => Ok(Some(PaneView {
+                terminal_id: terminal_id.clone(),
+                text,
+            })),
+            Err(error) if error.stage == ErrorStage::Remote => {
+                view_pane(socket, pane_id, lines, ansi)
+            }
+            Err(error) => Err(error.message),
+        };
     }
 }
 

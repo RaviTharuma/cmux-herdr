@@ -258,33 +258,40 @@ impl PumpTransport for MemoryTransport {
 
 pub struct ApiTransport<'a> {
     pub api: HerdrApi<'a>,
+    /// Herdr left a request without an answer. Nobody asks it again until this is
+    /// reset, because every pane would wait as long.
+    pub is_silent: bool,
 }
 
 impl<'a> ApiTransport<'a> {
     pub fn new(api: Option<HerdrApi<'a>>) -> Self {
         Self {
             api: api.unwrap_or_else(|| HerdrApi::new(None, Duration::from_secs(8))),
+            is_silent: false,
         }
+    }
+
+    fn ask(&mut self, method: &str, pane_id: &str, mut params: Value) -> Option<Value> {
+        if self.is_silent {
+            return None;
+        }
+        params["pane_id"] = json!(pane_id);
+        let answer = self.api.call(method, params, false);
+        self.is_silent = answer.as_ref().is_err_and(|error| error.is_timeout);
+        answer.ok().map(|outcome| outcome.result)
     }
 }
 
 impl PumpTransport for ApiTransport<'_> {
     fn read_pane(&mut self, pane_id: &str) -> String {
-        self.api
-            .call(
-                "pane.read",
-                json!({"pane_id": pane_id, "source": "recent", "lines": 200, "format": "ansi"}),
-                false,
-            )
-            .map(|outcome| extract_read_text(&outcome.result))
+        let params = json!({"source": "recent", "lines": 200, "format": "ansi"});
+        self.ask("pane.read", pane_id, params)
+            .map(|result| extract_read_text(&result))
             .unwrap_or_default()
     }
 
     fn pane_info(&mut self, pane_id: &str) -> Value {
-        self.api
-            .call("pane.get", json!({"pane_id": pane_id}), false)
-            .ok()
-            .map(|result| result.result)
+        self.ask("pane.get", pane_id, json!({}))
             .filter(Value::is_object)
             .unwrap_or_else(|| json!({}))
     }

@@ -19,7 +19,7 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -31,6 +31,8 @@ pub struct ApiError {
     pub message: String,
     /// Herdr may have carried the request out, so nothing may send it again.
     pub is_uncertain: bool,
+    /// Herdr took the request and did not answer in time.
+    pub is_timeout: bool,
 }
 
 impl std::fmt::Display for ApiError {
@@ -46,6 +48,7 @@ impl ApiError {
         ApiError {
             message: msg.into(),
             is_uncertain: false,
+            is_timeout: false,
         }
     }
 
@@ -53,6 +56,7 @@ impl ApiError {
         ApiError {
             message: msg.into(),
             is_uncertain: true,
+            is_timeout: false,
         }
     }
 }
@@ -982,6 +986,7 @@ impl<'r> HerdrApi<'r> {
             require_endpoint()?;
         }
 
+        let started = Instant::now();
         let first = self.request_socket(&name, &payload);
         let socket_error = match first {
             Ok(result) => {
@@ -1013,8 +1018,10 @@ impl<'r> HerdrApi<'r> {
         }
 
         // Only a replay-safe read gets here with `bytes_maybe_sent`. Ask once
-        // more. An injected client is never reconnected.
-        if bytes_maybe_sent && self.client.is_none() {
+        // more, but not a Herdr that is silent. An injected client is never
+        // reconnected.
+        let is_timeout = bytes_maybe_sent && started.elapsed() >= self.timeout;
+        if bytes_maybe_sent && !is_timeout && self.client.is_none() {
             match self.request_socket(&name, &payload) {
                 Ok(result) => {
                     return Ok(ApiOutcome {
@@ -1031,18 +1038,22 @@ impl<'r> HerdrApi<'r> {
         }
 
         if socket_only {
-            return Err(ApiError::new(if socket_error_msg.is_empty() {
+            let mut error = ApiError::new(if socket_error_msg.is_empty() {
                 format!("{name} socket request failed")
             } else {
                 socket_error_msg
-            }));
+            });
+            error.is_timeout = is_timeout;
+            return Err(error);
         }
 
         // CLI fallback is only safe when no socket byte was written.
         if bytes_maybe_sent {
-            return Err(ApiError::new(format!(
+            let mut error = ApiError::new(format!(
                 "{name} outcome indeterminate: request may have been delivered; no CLI fallback ({socket_error_msg})"
-            )));
+            ));
+            error.is_timeout = is_timeout;
+            return Err(error);
         }
 
         let argv = build_cli_argv(&name, &payload).ok_or_else(|| {

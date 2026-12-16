@@ -1886,6 +1886,7 @@ fn cmd_sync(m: &ArgMatches) -> i32 {
     if !b(m, "no-clear-stale") {
         for key in list_status_keys(&workspace) {
             if !desired.contains(&key)
+                && !snap.panes.is_empty()
                 && bridge::cmux_cmd(&["clear-status", &key], Some(&workspace))
                     .is_ok_and(|proc| proc.returncode == 0)
             {
@@ -2874,6 +2875,9 @@ fn cmd_mirror(m: &ArgMatches) -> i32 {
 
 const NEEDS_ABSOLUTE_SOCKET: &str = "need an absolute Herdr socket (--socket or HERDR_SOCKET_PATH)";
 
+const FIRST_OFFLINE_PAUSE: Duration = Duration::from_millis(500);
+const LAST_OFFLINE_PAUSE: Duration = Duration::from_secs(5);
+
 type WatchPump = crate::pump::LivePump<crate::pump::ApiTransport<'static>>;
 
 fn watch_fingerprint_key() -> String {
@@ -3085,6 +3089,19 @@ fn event_stream_record_path() -> PathBuf {
     ))
 }
 
+/// Does the named server answer? Any answer counts. Without a name there is
+/// nothing to ask: the `herdr` command finds the server.
+fn find_named_herdr() -> Result<(), String> {
+    use crate::socket::{request_once, ErrorStage};
+    if api::require_endpoint().is_err() {
+        return Ok(());
+    }
+    match request_once(&current_socket_path(), "ping", json!({})) {
+        Err(error) if error.stage != ErrorStage::Remote => Err(error.message),
+        _ => Ok(()),
+    }
+}
+
 fn watch_pause(duration: Duration) {
     let deadline = std::time::Instant::now() + duration;
     while !WATCH_STOP.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
@@ -3108,8 +3125,11 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
             return die(error);
         }
     }
-    if let Err(code) = ensure_herdr() {
-        return code;
+    // A named server may come up later. Without a name there is only the command.
+    if api::require_endpoint().is_err() {
+        if let Err(code) = ensure_herdr() {
+            return code;
+        }
     }
     let interval = (*m.get_one::<f64>("interval").unwrap()).max(0.5);
     let wait = Duration::from_secs_f64(interval);
@@ -3130,32 +3150,55 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
     let mut stream = want_events.then(|| {
         crate::event_stream::EventStream::new((!b(m, "dry-run")).then(event_stream_record_path))
     });
-    if stream.as_mut().is_some_and(|stream| stream.refresh()) {
-        eprintln!("cmux-herdr watch: holding Herdr events.subscribe session");
-    }
     let mut live_host = None;
     let mut pump: Option<WatchPump> = None;
     let mut note = String::new();
     let mut errors = ErrorDeduplicator::default();
-    if tmux_parity(m) {
-        let _ = watch_reconcile_host(m, &mut live_host, &mut note);
-        if live_host.is_some() {
-            pump = Some(make_watch_pump());
-            eprintln!(
-                "cmux-herdr watch: pumping pane.read / focus / agent_status into the live apply host"
-            );
-        }
-    }
 
     let mut initial = true;
+    let mut offline_pause: Option<Duration> = None;
     let mut last_resync: Option<std::time::Instant> = None;
     let periodic_resync = Duration::from_secs_f64((interval * 10.0).max(15.0));
     while !WATCH_STOP.load(Ordering::Relaxed) {
+        if let Err(reason) = find_named_herdr() {
+            let pause = match offline_pause {
+                Some(pause) => (pause * 2).min(LAST_OFFLINE_PAUSE),
+                None => {
+                    eprintln!("cmux-herdr watch: Herdr does not answer ({reason}). cmux stays as it is; trying again until Herdr is back");
+                    if let Some(stream) = stream.as_mut() {
+                        stream.note_offline(reason);
+                    }
+                    FIRST_OFFLINE_PAUSE
+                }
+            };
+            if live_host.is_some() {
+                // Only the heartbeat: this is still the writer.
+                let _ = watch_reconcile_host(m, &mut live_host, &mut note);
+            }
+            offline_pause = Some(pause);
+            watch_pause(pause);
+            continue;
+        }
+        let is_back = offline_pause.take().is_some();
+        if is_back {
+            eprintln!("cmux-herdr watch: Herdr answers again");
+            last_resync = None;
+        }
+        if let Some(pump) = pump.as_mut() {
+            pump.transport.is_silent = false;
+        }
         let iteration = (|| -> Result<(), String> {
+            // Events count from here on, so the first snapshot comes after this.
+            if initial && stream.as_mut().is_some_and(|stream| stream.refresh()) {
+                eprintln!("cmux-herdr watch: holding Herdr events.subscribe session");
+            }
             if tmux_parity(m) {
                 watch_reconcile_host(m, &mut live_host, &mut note)?;
                 if live_host.is_some() && pump.is_none() {
                     pump = Some(make_watch_pump());
+                    eprintln!(
+                        "cmux-herdr watch: pumping pane.read / focus / agent_status into the live apply host"
+                    );
                 } else if live_host.is_none() {
                     if let Some(mut old_pump) = pump.take() {
                         old_pump.close();
@@ -3178,9 +3221,12 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
                 let (events, lost) = if stream.is_open() {
                     stream.wait(wait)
                 } else {
-                    watch_pause(wait);
+                    if !is_back {
+                        watch_pause(wait);
+                    }
                     (Vec::new(), false)
                 };
+                let lost = stream.leave_replaced_server() || lost;
                 let is_due = live_host.is_some()
                     && pump.is_some()
                     && last_resync.is_none_or(|last| last.elapsed() >= periodic_resync);
@@ -3237,10 +3283,8 @@ fn cmd_attach_pane(m: &ArgMatches) -> i32 {
             return die(error);
         }
     }
-    if let Err(code) = ensure_herdr() {
-        return code;
-    }
     match crate::mirror::attach_pane_loop(
+        &current_socket_path(),
         s(m, "pane_id").unwrap(),
         (*m.get_one::<f64>("interval").unwrap()).max(0.05),
         *m.get_one::<i64>("lines").unwrap(),

@@ -11,12 +11,25 @@ use std::thread;
 use std::time::Duration;
 
 use rustix::termios::{tcgetattr, InputModes, LocalModes};
-use serde_json::json;
+use serde_json::{json, Value};
 
 mod strict_fakes;
-use strict_fakes::{wait_until, write_executable, FakeHerdr};
+use strict_fakes::{wait_until, write_executable, DeadForward, FakeHerdr};
 
 const SOON: Duration = Duration::from_secs(10);
+/// After an outage the viewer throws keys away until nobody typed for a moment.
+const PAUSE: Duration = Duration::from_millis(600);
+
+/// Panes with the terminal that runs in each.
+fn panes(rows: &[(&str, &str)]) -> Value {
+    let panes: Vec<Value> = rows
+        .iter()
+        .map(|(pane_id, terminal_id)| {
+            json!({"pane_id": pane_id, "terminal_id": terminal_id, "tab_id": "w1:t1", "workspace_id": "w1"})
+        })
+        .collect();
+    json!({ "panes": panes })
+}
 
 /// One viewer of pane w1:p1 in a pseudo terminal of its own.
 struct Viewer {
@@ -32,11 +45,17 @@ struct Viewer {
 
 impl Viewer {
     fn start() -> Self {
+        Self::start_with(&[], true)
+    }
+
+    fn start_with(options: &[&str], is_herdr_up: bool) -> Self {
         let temp = tempfile::tempdir().unwrap();
-        let herdr = FakeHerdr::start(
-            &temp.path().join("herdr.sock"),
-            json!({"panes": [{"pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1"}]}),
-        );
+        let herdr = is_herdr_up.then(|| {
+            FakeHerdr::start(
+                &temp.path().join("herdr.sock"),
+                panes(&[("w1:p1", "term_1")]),
+            )
+        });
         // It answers every command, so a second delivery would look fine.
         write_executable(
             &temp.path().join("herdr"),
@@ -47,6 +66,7 @@ impl Viewer {
         let mut command = Command::new(env!("CARGO_BIN_EXE_cmux-herdr"));
         command
             .args(["attach-pane", "w1:p1", "--interval", "0.1"])
+            .args(options)
             .env("PATH", format!("{}:{path}", temp.path().display()))
             .env("HOME", temp.path())
             .env("XDG_STATE_HOME", temp.path().join("state"))
@@ -73,14 +93,37 @@ impl Viewer {
         });
         let viewer = Self {
             temp,
-            herdr: Some(herdr),
+            herdr,
             child,
             keyboard,
             _terminal: terminal,
             screen,
         };
-        viewer.wait_for_text("watch frame");
+        if is_herdr_up {
+            viewer.wait_for_text("watch frame");
+        }
         viewer
+    }
+
+    /// Start Herdr again at the same path.
+    fn restart_herdr(&mut self, rows: &[(&str, &str)]) {
+        self.herdr = Some(FakeHerdr::start(
+            &self.temp.path().join("herdr.sock"),
+            panes(rows),
+        ));
+    }
+
+    fn count_on_screen(&self, text: &str) -> usize {
+        self.screen().matches(text).count()
+    }
+
+    /// Keys that the viewer has not read from its terminal.
+    fn unread_keys(&self) -> u64 {
+        rustix::io::ioctl_fionread(&self._terminal).unwrap()
+    }
+
+    fn is_running(&mut self) -> bool {
+        self.child.try_wait().unwrap().is_none()
     }
 
     fn herdr(&self) -> &FakeHerdr {
@@ -226,12 +269,14 @@ fn keys_typed_while_herdr_is_silent_go_nowhere() {
 fn keys_for_a_gone_pane_do_not_reach_the_shell() {
     let mut viewer = Viewer::start();
     assert!(wait_until(SOON, || !viewer.is_line_mode()));
-    write_executable(
-        &viewer.temp.path().join("herdr"),
-        "#!/bin/sh\necho read > \"$0.log\"\nsleep 1\nexit 1\n",
-    );
-    viewer.herdr = None;
-    assert!(wait_until(SOON, || !viewer.cli_calls().is_empty()));
+    viewer.herdr().delay_replies(Duration::from_millis(500));
+    viewer.herdr().set_snapshot(panes(&[("w1:p2", "term_2")]));
+    let before = viewer.herdr().requests("pane.list").len();
+    assert!(wait_until(SOON, || viewer
+        .herdr()
+        .requests("pane.list")
+        .len()
+        > before));
     viewer.type_bytes(b"rm -r x\r");
     viewer.wait_for_exit();
     let mut mode = tcgetattr(&viewer._terminal).unwrap();
@@ -242,8 +287,7 @@ fn keys_for_a_gone_pane_do_not_reach_the_shell() {
         &mode,
     )
     .unwrap();
-    let waiting = rustix::io::ioctl_fionread(&viewer._terminal).unwrap();
-    assert_eq!(waiting, 0, "bytes wait for the shell");
+    assert_eq!(viewer.unread_keys(), 0, "bytes wait for the shell");
 }
 
 #[test]
@@ -268,10 +312,145 @@ fn the_terminal_gets_its_mode_back() {
     detached.wait_for_exit();
     assert!(detached.is_line_mode(), "after Ctrl-C");
 
-    let mut failed = Viewer::start();
-    assert!(wait_until(SOON, || !failed.is_line_mode()));
-    failed.herdr = None;
-    write_executable(&failed.temp.path().join("herdr"), "#!/bin/sh\nexit 1\n");
-    assert_eq!(failed.wait_for_exit().code(), Some(1));
-    assert!(failed.is_line_mode(), "after an error");
+    let mut gone = Viewer::start();
+    assert!(wait_until(SOON, || !gone.is_line_mode()));
+    gone.herdr().set_snapshot(panes(&[("w1:p2", "term_2")]));
+    assert_eq!(gone.wait_for_exit().code(), Some(1));
+    assert!(gone.is_line_mode(), "after the pane is gone");
+}
+
+const OFFLINE: &str = "Typing is ignored";
+
+#[test]
+fn a_viewer_outlives_every_outage_and_sends_nothing_that_was_typed_meanwhile() {
+    let mut viewer = Viewer::start();
+    let socket = viewer.temp.path().join("herdr.sock");
+    for (round, outage) in ["killed", "stopped", "dead forward", "silent forward"]
+        .into_iter()
+        .enumerate()
+    {
+        viewer.herdr = None;
+        let forward = match outage {
+            "stopped" => {
+                fs::remove_file(&socket).unwrap();
+                None
+            }
+            "dead forward" => Some(DeadForward::start(&socket, false)),
+            "silent forward" => Some(DeadForward::start(&socket, true)),
+            _ => None,
+        };
+        let is_offline = || viewer.count_on_screen(OFFLINE) == round + 1;
+        assert!(
+            wait_until(SOON, is_offline),
+            "{outage}: {}",
+            viewer.screen()
+        );
+        for _ in 0..3 {
+            viewer.type_bytes(b"touch marker\r");
+            assert!(
+                wait_until(Duration::from_secs(1), || viewer.unread_keys() == 0),
+                "{outage}: keys wait in the terminal"
+            );
+            thread::sleep(Duration::from_millis(400));
+        }
+        assert!(viewer.is_running(), "{outage}: {}", viewer.screen());
+        assert_eq!(viewer.count_on_screen(OFFLINE), round + 1, "{outage}");
+
+        drop(forward);
+        viewer.restart_herdr(&[("w1:p1", "term_1")]);
+        let is_back = || viewer.count_on_screen("Herdr answers again") > round;
+        assert!(wait_until(SOON, is_back), "{outage}: {}", viewer.screen());
+        thread::sleep(PAUSE);
+        assert_eq!(viewer.sent_text(), "", "{outage}");
+        viewer.type_bytes(b"ok\r");
+        viewer.wait_for_sent_text("ok\r");
+        assert_eq!(viewer.cli_calls(), "", "{outage}");
+    }
+}
+
+#[test]
+fn a_paste_that_runs_into_the_reconnection_is_thrown_away_whole() {
+    let mut viewer = Viewer::start();
+    viewer.herdr = None;
+    viewer.wait_for_text(OFFLINE);
+    viewer.type_bytes(b"echo a; ");
+    viewer.restart_herdr(&[("w1:p1", "term_1")]);
+    let found = wait_until(SOON, || {
+        viewer.type_bytes(b"rm -r /tmp/x\r");
+        !viewer.herdr().requests("pane.read").is_empty()
+    });
+    assert!(found, "{}", viewer.screen());
+    for _ in 0..50 {
+        viewer.type_bytes(b"rm -r /tmp/x\r");
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(viewer.count_on_screen("Herdr answers again"), 0);
+    viewer.wait_for_text("Herdr answers again");
+    assert_eq!(viewer.sent_text(), "");
+    viewer.type_bytes(b"ls\r");
+    viewer.wait_for_sent_text("ls\r");
+}
+
+#[test]
+fn keys_for_the_old_program_never_reach_a_new_one_in_the_same_pane() {
+    let mut viewer = Viewer::start();
+    viewer.type_bytes(b"a");
+    viewer.wait_for_sent_text("a");
+    // Herdr was killed and started between two looks of the viewer.
+    viewer.herdr().set_snapshot(panes(&[("w1:p1", "term_2")]));
+    viewer.type_bytes(b"rm -r x\r");
+    viewer.wait_for_text("a new program runs in this pane");
+    thread::sleep(PAUSE);
+    assert_eq!(viewer.sent_text(), "a");
+    viewer.type_bytes(b"y");
+    viewer.wait_for_sent_text("ay");
+
+    // The same after an outage that the viewer did see.
+    viewer.herdr = None;
+    viewer.wait_for_text(OFFLINE);
+    viewer.restart_herdr(&[("w1:p1", "term_3")]);
+    let is_told = || viewer.count_on_screen("a new program runs in this pane") > 1;
+    assert!(wait_until(SOON, is_told), "{}", viewer.screen());
+}
+
+#[test]
+fn only_a_list_with_other_panes_proves_that_a_pane_is_gone() {
+    let mut viewer = Viewer::start();
+    // A Herdr that lost its session, or has not loaded it, has no panes at all.
+    viewer.herdr().set_snapshot(panes(&[]));
+    viewer.wait_for_text(OFFLINE);
+    thread::sleep(Duration::from_secs(1));
+    assert!(viewer.is_running(), "{}", viewer.screen());
+    // A refused list proves nothing either.
+    let herdr = viewer.herdr();
+    herdr.refuse("pane.list", "internal_error", "busy");
+    herdr.set_snapshot(panes(&[("w1:p2", "term_2")]));
+    thread::sleep(Duration::from_secs(3));
+    assert!(viewer.is_running(), "{}", viewer.screen());
+    viewer.herdr().accept("pane.list");
+    assert_eq!(viewer.wait_for_exit().code(), Some(1));
+    viewer.wait_for_text("pane w1:p1 is gone");
+}
+
+#[test]
+fn a_viewer_waits_for_a_herdr_that_is_not_up_yet() {
+    for options in [&[][..], &["--read-only"]] {
+        let mut viewer = Viewer::start_with(options, false);
+        viewer.wait_for_text("offline");
+        viewer.restart_herdr(&[("w1:p1", "term_1")]);
+        viewer.wait_for_text("watch frame");
+        viewer.herdr = None;
+        let is_offline = || viewer.count_on_screen("offline") == 2;
+        assert!(wait_until(SOON, is_offline), "{}", viewer.screen());
+        assert!(viewer.is_running());
+    }
+}
+
+#[test]
+fn the_end_of_the_input_ends_a_viewer_that_is_offline() {
+    let mut viewer = Viewer::start_with(&["--no-raw-tty"], true);
+    viewer.herdr = None;
+    viewer.wait_for_text(OFFLINE);
+    viewer.type_bytes(b"\x04");
+    assert_eq!(viewer.wait_for_exit().code(), Some(0));
 }

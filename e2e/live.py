@@ -88,6 +88,11 @@ class Server:
                 self.process.wait()
         self.process = None
 
+    def kill(self):
+        """End without a word, and leave the socket file behind."""
+        self.process.kill()
+        self.process.wait()
+
     def call(self, method, **params):
         reply = json.loads(exchange(self.socket, json.dumps({"id": "e2e", "method": method, "params": params}).encode() + b"\n"))
         if "error" in reply:
@@ -348,6 +353,63 @@ class Check:
         expect(wait_for(lambda: read() == text + "\n", 5), "the pane got %r" % read())
         return "%d bytes are equal, with an emoji across byte 64" % len(text.encode())
 
+    def outlives(self, stop, start, limit=SOON):
+        """Type into a viewer while its server is away, and again after that."""
+        closed = lambda: sum("close-" in call and "--force" in call for call in self.cmux_calls())
+        blind, seen = self.home.file("typed-blind"), self.home.file("typed-after")
+        before, shown = closed(), len(self.viewer.shown)
+        stop()
+        try:
+            expect(wait_for(lambda: b"Typing is ignored" in self.viewer.shown[shown:]), "no offline line: %r" % self.viewer.shown[shown:])
+            for _ in range(10):
+                self.viewer.type("touch %s\r" % blind)
+                time.sleep(0.2)
+            expect(wait_for(lambda: self.stream()["mode"] == "offline", 30), "doctor: %s" % self.stream())
+        finally:
+            back = time.monotonic()
+            start()
+        expect(wait_for(lambda: b"\x1b[H" in self.viewer.shown[shown:], limit), "the viewer did not come back: %r" % self.viewer.shown[shown:])
+        delay = time.monotonic() - back
+        told = self.viewer.shown[shown:]
+        self.viewer.type("touch %s\r" % seen)
+        expect(wait_for(lambda: os.path.exists(seen)), "keys typed after the return do not arrive: %r" % told)
+        expect(not os.path.exists(blind), "a command that was typed offline ran")
+        os.remove(seen)
+        expect(wait_for(lambda: self.stream()["mode"] == "stream", 40), "doctor: %s" % self.stream())
+        expect(closed() == before, "cmux tabs were closed")
+        return told, "back after %.1f s; 10 commands typed offline, none ran; no tab closed" % delay
+
+    def outlives_stop(self):
+        told, detail = self.outlives(self.herdr.stop, self.herdr.start)
+        expect(b"a new program runs in this pane" in told, "the viewer does not say that the program is new: %r" % told)
+        return detail
+
+    def outlives_kill(self):
+        # Herdr saves its session every few seconds.
+        time.sleep(7)
+        told, detail = self.outlives(self.herdr.kill, self.herdr.start)
+        expect(b"a new program runs in this pane" in told, "the viewer does not say that the program is new: %r" % told)
+        return detail
+
+    def outlives_freeze(self):
+        process = self.herdr.process
+        told, detail = self.outlives(lambda: process.send_signal(signal.SIGSTOP), lambda: process.send_signal(signal.SIGCONT))
+        expect(b"answers again" in told and b"new program" not in told, "the viewer said %r" % told)
+        return detail
+
+    def ends_with_its_pane(self):
+        pane = self.herdr.call("pane.split", target_pane_id=self.pane, direction="down")["pane"]["pane_id"]
+        expect(wait_for(lambda: pane in self.viewer_commands()), "the new pane has no viewer")
+        viewer = self.view(self.viewer_commands()[pane])
+        self.herdr.call("pane.close", pane_id=pane)
+        ended = wait_for(lambda: os.waitpid(viewer.pid, os.WNOHANG)[0])
+        expect(ended, "the viewer still runs: %r" % viewer.shown[-300:])
+        self.viewers.remove(viewer)
+        expect(wait_for(lambda: pane not in self.viewer_commands()), "the tab is still there")
+        self.viewer.type("echo STILL-$((60+6))\r")
+        expect(wait_for(lambda: b"STILL-66" in self.viewer.shown), "the other viewer stopped too")
+        return "the viewer of the closed pane ended, the other one goes on"
+
     def sends_a_lost_one_once(self):
         path = self.home.file("lost")
         proxy = LossyProxy(self.home.file("proxy.sock"), self.herdr.socket)
@@ -394,6 +456,10 @@ class Check:
         self.run("one marker reaches the selected pane only", self.delivers_one_marker)
         self.run("output flows while nobody types", self.shows_idle_output)
         self.run("pasted emoji stays intact", self.pastes_emoji)
+        self.run("viewer outlives a Herdr stop", self.outlives_stop)
+        self.run("viewer outlives a Herdr kill", self.outlives_kill)
+        self.run("viewer outlives a frozen Herdr", self.outlives_freeze)
+        self.run("viewer ends with its pane", self.ends_with_its_pane)
         self.run("lost acknowledgement is not sent again", self.sends_a_lost_one_once)
         self.run("agent rename reads back", self.renames_agent)
         self.run("terminal mode comes back", self.gives_terminal_back)
