@@ -288,6 +288,11 @@ fn applies_layouts_and_ratios() {
         "layout.set_split_ratio",
         json!({"ratio": 0.6, "path": []}),
     );
+    let plugin = Plugin::new();
+    let output = plugin.run(&["set-ratio", "--ratio", "0.6", "--path", "[0, 2]"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("must be 0 or 1"));
+    assert_eq!(plugin.herdr.methods(), [""; 0]);
 }
 
 #[test]

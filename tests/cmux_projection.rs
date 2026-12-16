@@ -3,6 +3,8 @@
 
 use std::fs;
 use std::process::{Command, Output};
+use std::thread;
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -22,6 +24,9 @@ const UNKNOWN: [&str; 10] = [
     "list-terminals",
     "ids",
 ];
+
+/// A second look at an empty Herdr counts after this time.
+const LATER: Duration = Duration::from_millis(1100);
 
 struct Projection {
     temp: tempfile::TempDir,
@@ -265,6 +270,11 @@ fn snapshot(tabs: &[(&str, Value)]) -> Value {
         "workspaces": [{"workspace_id": "w1", "number": 1, "label": "work", "focused": true, "tab_count": tabs.len()}],
         "tabs": tab_rows, "panes": panes, "layouts": layouts
     })
+}
+
+/// A Herdr that has no workspace.
+fn empty() -> Value {
+    json!({"version": "0.9.5", "protocol": 22, "workspaces": [], "tabs": [], "panes": [], "layouts": []})
 }
 
 /// The same snapshot with the Herdr focus on this pane.
@@ -707,20 +717,82 @@ fn the_viewer_of_a_closed_pane_goes_away() {
 }
 
 #[test]
-fn a_tab_that_runs_another_program_stays_open() {
+fn a_tab_that_runs_no_viewer_stays_open() {
+    // cmux closes the idle shell without asking.
+    for command in [json!("vim notes.txt"), Value::Null] {
+        let tree = json!(["down", 0.5, "p1", "p2"]);
+        let run = Projection::start(snapshot(&[("w1:t1", tree)]));
+        run.mirror_cleanly(&["--prune"]);
+        let surface = run.surface_of("p2");
+        run.change_cmux(|cmux| cmux["surfaces"][&surface]["command"] = command);
+        run.herdr.set_snapshot(snapshot(&[("w1:t1", json!("p1"))]));
+        let output = run.mirror(&["--prune"]);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(text.contains("no longer runs the viewer"), "{text}");
+        // It was reported once. The tab belongs to the person now.
+        run.mirror_cleanly(&["--prune"]);
+        assert!(run.cmux()["surfaces"][&surface].is_object());
+        assert_eq!(run.calls_of("close-surface"), [""; 0]);
+    }
+}
+
+#[test]
+fn a_viewer_that_cmux_could_not_look_up_is_closed_later() {
     let tree = json!(["down", 0.5, "p1", "p2"]);
     let run = Projection::start(snapshot(&[("w1:t1", tree)]));
     run.mirror_cleanly(&["--prune"]);
-    let surface = run.surface_of("p2");
-    run.change_cmux(|cmux| cmux["surfaces"][&surface]["command"] = json!("vim notes.txt"));
     run.herdr.set_snapshot(snapshot(&[("w1:t1", json!("p1"))]));
+    run.change_cmux(|cmux| cmux["fail"] = json!(["list-panels"]));
     let output = run.mirror(&["--prune"]);
     assert_eq!(output.status.code(), Some(2), "{output:?}");
-    let text = String::from_utf8_lossy(&output.stdout).into_owned();
-    assert!(text.contains("runs another program"), "{text}");
-    // It was reported once. The tab belongs to the person now.
+    assert_eq!(run.shape(), "V0.50(p1,p2)");
+    run.change_cmux(|cmux| cmux["fail"] = json!([]));
     run.mirror_cleanly(&["--prune"]);
-    assert!(run.cmux()["surfaces"][&surface].is_object());
+    assert_eq!(run.shape(), "p1");
+}
+
+#[test]
+fn a_read_without_panes_closes_no_viewer() {
+    let full = snapshot(&[("w1:t1", json!(["down", 0.5, "p1", "p2"]))]);
+    let run = Projection::start(full.clone());
+    run.mirror_cleanly(&["--prune"]);
+    let mut without_list = full.clone();
+    without_list.as_object_mut().unwrap().remove("panes");
+    let mut without_panes = full.clone();
+    without_panes["panes"] = json!([]);
+    // A broken answer stays broken. An empty Herdr counts from its second read.
+    for answer in [
+        &without_list,
+        &without_list,
+        &without_panes,
+        &without_panes,
+        &empty(),
+        &full,
+        &empty(),
+    ] {
+        run.herdr.set_snapshot(answer.clone());
+        let output = run.mirror(&["--prune"]);
+        let code = if *answer == full { 0 } else { 1 };
+        assert_eq!(output.status.code(), Some(code), "{answer} {output:?}");
+        assert_eq!(run.shape(), "V0.50(p1,p2)", "{answer}");
+        thread::sleep(LATER);
+    }
+    assert_eq!(run.calls_of("close-surface"), [""; 0]);
+}
+
+#[test]
+fn the_viewers_of_an_empty_herdr_close_on_the_second_read() {
+    let tree = json!(["down", 0.5, "p1", "p2"]);
+    let run = Projection::start(snapshot(&[("w1:t1", tree)]));
+    run.mirror_cleanly(&["--prune"]);
+    run.herdr.set_snapshot(empty());
+    let output = run.mirror(&["--prune"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    thread::sleep(LATER);
+    let report = run.mirror_cleanly(&["--prune"]);
+    assert_eq!(report["plan"]["pruned"], json!(["p1", "p2"]), "{report}");
+    assert_eq!(run.shape(), "");
 }
 
 #[test]

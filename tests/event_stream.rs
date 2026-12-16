@@ -326,6 +326,35 @@ fn a_failed_refresh_is_made_up_for_at_once() {
 }
 
 #[test]
+fn watch_keeps_its_viewers_until_herdr_is_really_empty() {
+    let full = [("w1:p1", None), ("w1:p2", None)];
+    let run = WatchRun::start(&full, |_| {});
+    let both = ids(&["w1:p1", "w1:p2"]);
+    assert!(wait_until(EVENT_DELAY, || run.mirrored() == both
+        && run.herdr.subscriber_count() >= 1));
+    let reads = || run.herdr.requests("session.snapshot").len();
+    let closed = json!({"pane_id": "w1:p2", "workspace_id": "w1"});
+
+    // Its tab is still listed, so this is no answer about the panes.
+    run.herdr.set_snapshot(snapshot(&[]));
+    run.herdr.publish("pane.closed", closed);
+    let before = reads();
+    wait_until(Duration::from_secs(4), || run.mirrored() != both);
+    assert_eq!(run.mirrored(), both, "{}", run.watch_log());
+    assert!(reads() > before + 2, "watch did not read again");
+
+    let mut empty = snapshot(&[]);
+    empty["tabs"] = json!([]);
+    empty["workspaces"] = json!([]);
+    run.herdr.set_snapshot(empty);
+    assert!(
+        wait_until(Duration::from_secs(10), || run.mirrored().is_empty()),
+        "{}",
+        run.watch_log()
+    );
+}
+
+#[test]
 fn doctor_without_a_watch_record_creates_nothing() {
     let temp = tempfile::tempdir().unwrap();
     let state = temp.path().join("state");
