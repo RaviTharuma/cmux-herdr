@@ -4,7 +4,7 @@ Locked choices for this repository, newest first.
 
 ```toon
 decisions[16]{date,choice,why}:
-  2026-12-16,A command that changes Herdr needs a named server; a read may use the default one,A wrong read shows the wrong list; a wrong write lands in live work
+  2026-12-16,A command that changes Herdr needs a named server; a read may still use the default one (this narrows the older row on the default server),A wrong read shows the wrong list; a wrong write lands in live work
   2026-12-16,A viewer gets its socket through env and not through --socket,The cmux-herdr on PATH can be older than the one that opens the viewer
   2026-12-16,A write with an unknown outcome is never sent again by any path,Typing a command twice is worse than saying that it is uncertain
   2026-12-16,The viewer does not resize the Herdr pane,"herdr terminal session control resizes the pane under an open Herdr window, confirms no input and is missing in older Herdr"
