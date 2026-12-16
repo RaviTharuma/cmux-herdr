@@ -141,24 +141,29 @@ pub fn rail_agents_from_snapshot(snapshot: &Snapshot) -> Vec<RailAgent> {
 }
 
 /// Dock quick actions: CLI verbs only (no foreign Dock UI chrome).
-pub fn dock_actions(agents: &[RailAgent]) -> Vec<Value> {
+pub fn dock_actions(agents: &[RailAgent], socket_path: &str) -> Vec<Value> {
+    // A Dock button runs outside Herdr, so each action names the server.
+    let plugin = format!(
+        "cmux-herdr --socket {}",
+        crate::bridge::shell_quote(socket_path)
+    );
     let mut actions = vec![
         json!({
             "id": "focus-agent",
             "label": "Focus agent",
-            "cli": "cmux-herdr focus-agent <pane_id>",
+            "cli": format!("{plugin} focus-agent <pane_id>"),
             "mode": "dock",
         }),
         json!({
             "id": "attach-pane",
             "label": "Attach pane viewer",
-            "cli": "cmux-herdr attach-pane --pane <pane_id>",
+            "cli": format!("{plugin} attach-pane <pane_id>"),
             "mode": "dock",
         }),
         json!({
             "id": "sessions",
             "label": "List sessions",
-            "cli": "cmux-herdr sessions --json",
+            "cli": format!("{plugin} sessions --json"),
             "mode": "sessions",
         }),
     ];
@@ -166,7 +171,7 @@ pub fn dock_actions(agents: &[RailAgent]) -> Vec<Value> {
         actions.push(json!({
             "id": "focus-focused",
             "label": format!("Focus {}", focused.display_name),
-            "cli": format!("cmux-herdr focus-agent {}", focused.pane_id),
+            "cli": format!("{plugin} focus-agent {}", focused.pane_id),
             "pane_id": focused.pane_id,
             "mode": "dock",
         }));
@@ -227,7 +232,7 @@ pub fn build_rail_payload(
 ) -> Value {
     let agents = rail_agents_from_snapshot(snapshot);
     let feed_events = feed_events_from_transition(previous, &agents);
-    let dock = dock_actions(&agents);
+    let dock = dock_actions(&agents, socket_path);
     let sessions = crate::live::sessions_list_payload(snapshot, socket_path);
     let agent_json: Vec<Value> = agents.iter().map(RailAgent::to_json).collect();
     let mut counts = Map::new();

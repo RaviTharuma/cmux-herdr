@@ -27,19 +27,33 @@ use crate::socket::{socket_path_from_env, ErrorStage, SocketClient, SocketError}
 
 /// User-facing Herdr API failure (allowlist, transport, or CLI) (`ApiError`).
 #[derive(Debug)]
-pub struct ApiError(pub String);
+pub struct ApiError {
+    pub message: String,
+    /// Herdr may have carried the request out, so nothing may send it again.
+    pub is_uncertain: bool,
+}
 
 impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
+        write!(f, "{}", self.message)
     }
 }
 
 impl std::error::Error for ApiError {}
 
 impl ApiError {
-    fn new(msg: impl Into<String>) -> Self {
-        ApiError(msg.into())
+    pub fn new(msg: impl Into<String>) -> Self {
+        ApiError {
+            message: msg.into(),
+            is_uncertain: false,
+        }
+    }
+
+    pub fn uncertain(msg: impl Into<String>) -> Self {
+        ApiError {
+            message: msg.into(),
+            is_uncertain: true,
+        }
     }
 }
 
@@ -159,6 +173,15 @@ const REPLAY_SAFE_READS: &[&str] = &[
     "agent.read",
 ];
 
+/// Reads that wait or stream. They change nothing, but are not sent twice.
+const WAITING_READS: &[&str] = &[
+    "agent.explain",
+    "agent.wait",
+    "pane.wait_for_output",
+    "events.subscribe",
+    "events.wait",
+];
+
 /// Return `method` if it is a published, non-forbidden RPC
 /// (`assert_method_allowed`). Errors when empty, forbidden, or not allowlisted.
 pub fn assert_method_allowed(method: &str) -> Result<String> {
@@ -181,6 +204,17 @@ pub fn assert_method_allowed(method: &str) -> Result<String> {
 
 fn is_replay_safe(method: &str) -> bool {
     REPLAY_SAFE_READS.contains(&method)
+}
+
+/// Refuse a change while nobody said which Herdr server is meant. Reads may
+/// fall back to Herdr's default server, changes may not.
+pub fn require_endpoint() -> Result<()> {
+    if std::env::var_os("HERDR_SOCKET_PATH").is_some_and(|path| !path.is_empty()) {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        "which Herdr server? Nothing was changed. Run this inside a Herdr pane, or name the socket with --socket PATH or HERDR_SOCKET_PATH (`herdr status server --json` prints it)",
+    ))
 }
 
 /// Pull pane/agent text out of a socket result or CLI blob (`extract_read_text`).
@@ -943,6 +977,10 @@ impl<'r> HerdrApi<'r> {
             json!({})
         };
         let replay_safe = is_replay_safe(&name);
+        let is_read = replay_safe || WAITING_READS.contains(&name.as_str());
+        if !is_read && self.client.is_none() && self.socket_path.is_none() {
+            require_endpoint()?;
+        }
 
         let first = self.request_socket(&name, &payload);
         let socket_error = match first {
@@ -969,8 +1007,8 @@ impl<'r> HerdrApi<'r> {
         let mut socket_error_msg = socket_error.message;
 
         if bytes_maybe_sent && !replay_safe {
-            return Err(ApiError::new(format!(
-                "{name} outcome indeterminate: request may have been delivered; not retrying a non-idempotent method ({socket_error_msg})"
+            return Err(ApiError::uncertain(format!(
+                "{name}: delivery uncertain, not sent again ({socket_error_msg})"
             )));
         }
 
@@ -1024,12 +1062,18 @@ impl<'r> HerdrApi<'r> {
                 error: None,
             }),
             Err(e) => {
-                let detail = if e.0.is_empty() {
+                let detail = if e.message.is_empty() {
                     socket_error_msg
                 } else {
-                    e.0
+                    e.message
                 };
-                Err(ApiError::new(format!("{name} failed: {detail}")))
+                Err(if e.is_uncertain && !is_read {
+                    ApiError::uncertain(format!(
+                        "{name}: delivery uncertain, not sent again ({detail})"
+                    ))
+                } else {
+                    ApiError::new(format!("{name} failed: {detail}"))
+                })
             }
         }
     }

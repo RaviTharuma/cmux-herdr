@@ -12,9 +12,9 @@
 use std::process::Command;
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
-use crate::api::HerdrApi;
+use crate::api::{ApiError, CliRunner, HerdrApi};
 use crate::model::{
     pane_from_raw, snapshot_from_session_payload, tab_from_raw, workspace_from_raw, Pane, Snapshot,
     Tab, Workspace,
@@ -42,6 +42,61 @@ type Result<T> = std::result::Result<T, BridgeError>;
 
 /// Default subprocess timeout Python passes to `run_cmd` (`timeout=15.0`).
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Limit for one command of the user.
+pub const API_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Runs the `herdr` command line when the socket gives no connection.
+pub struct ProcessCliRunner;
+
+impl CliRunner for ProcessCliRunner {
+    fn run(&self, argv: &[String]) -> std::result::Result<Value, ApiError> {
+        let herdr = which("herdr").ok_or_else(|| ApiError::new("herdr not found on PATH"))?;
+        let mut owned = Vec::with_capacity(argv.len() + 1);
+        owned.push(herdr);
+        owned.extend(argv.iter().cloned());
+        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let wait = argv
+            .iter()
+            .skip_while(|arg| *arg != "--timeout")
+            .nth(1)
+            .and_then(|millis| millis.parse().ok())
+            .unwrap_or(0);
+        let proc =
+            run_cmd(&refs, API_TIMEOUT + Duration::from_millis(wait), None).map_err(|error| {
+                match error.kind() {
+                    std::io::ErrorKind::TimedOut => ApiError::uncertain(error.to_string()),
+                    _ => ApiError::new(format!("failed to run herdr: {error}")),
+                }
+            })?;
+        if proc.returncode != 0 {
+            let detail = if !proc.stderr.trim().is_empty() {
+                proc.stderr.trim()
+            } else if !proc.stdout.trim().is_empty() {
+                proc.stdout.trim()
+            } else {
+                return Err(ApiError::uncertain(proc.returncode.to_string()));
+            };
+            // Herdr refuses with a JSON error and exits with 2 for wrong
+            // arguments. After anything else the request may have arrived.
+            let is_refusal = proc.returncode == 2
+                || parse_json_payload(detail).is_ok_and(|reply| reply.get("error").is_some());
+            return Err(ApiError {
+                message: detail.to_string(),
+                is_uncertain: !is_refusal,
+            });
+        }
+        let text = proc.stdout.trim();
+        if text.is_empty() {
+            return Ok(json!({"ok": true}));
+        }
+        if text.starts_with('{') || text.starts_with('[') {
+            if let Ok(value) = serde_json::from_str(text) {
+                return Ok(value);
+            }
+        }
+        Ok(Value::String(text.to_string()))
+    }
+}
 
 /// `shutil.which(cmd)` — resolve an executable on `PATH`.
 pub fn which(cmd: &str) -> Option<String> {
@@ -138,6 +193,11 @@ pub fn run_cmd(
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
         stderr: String::from_utf8_lossy(&stderr).into_owned(),
     })
+}
+
+/// One argument as a POSIX shell reads it back.
+pub fn shell_quote(arg: &str) -> String {
+    format!("'{}'", arg.replace('\'', "'\\''"))
 }
 
 /// Parse a JSON payload from CLI stdout (`_parse_json_payload`).

@@ -13,12 +13,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use serde_json::{json, Map, Value};
 
-use crate::api::{self, ApiError, ApiOutcome, CliRunner, HerdrApi};
-use crate::bridge::{self, BridgeError};
+use crate::api::{self, ApiError, ApiOutcome, HerdrApi};
+use crate::bridge::{self, BridgeError, API_TIMEOUT};
 use crate::state::{self, SystemEnv};
 
 static VERSION: LazyLock<String> = LazyLock::new(crate::version::read_version);
-const API_TIMEOUT: Duration = Duration::from_secs(8);
 
 static WATCH_STOP: AtomicBool = AtomicBool::new(false);
 
@@ -56,47 +55,6 @@ fn install_watch_signals() {
 
 #[cfg(not(unix))]
 fn install_watch_signals() {}
-
-struct ProcessCliRunner;
-
-impl CliRunner for ProcessCliRunner {
-    fn run(&self, argv: &[String]) -> Result<Value, ApiError> {
-        let herdr =
-            bridge::which("herdr").ok_or_else(|| ApiError("herdr not found on PATH".into()))?;
-        let mut owned = Vec::with_capacity(argv.len() + 1);
-        owned.push(herdr);
-        owned.extend(argv.iter().cloned());
-        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
-        let wait = argv
-            .iter()
-            .skip_while(|arg| *arg != "--timeout")
-            .nth(1)
-            .and_then(|millis| millis.parse().ok())
-            .unwrap_or(0);
-        let proc = bridge::run_cmd(&refs, API_TIMEOUT + Duration::from_millis(wait), None)
-            .map_err(|error| ApiError(format!("failed to run herdr: {error}")))?;
-        if proc.returncode != 0 {
-            let detail = if !proc.stderr.trim().is_empty() {
-                proc.stderr.trim()
-            } else if !proc.stdout.trim().is_empty() {
-                proc.stdout.trim()
-            } else {
-                return Err(ApiError(proc.returncode.to_string()));
-            };
-            return Err(ApiError(detail.to_string()));
-        }
-        let text = proc.stdout.trim();
-        if text.is_empty() {
-            return Ok(json!({"ok": true}));
-        }
-        if text.starts_with('{') || text.starts_with('[') {
-            if let Ok(value) = serde_json::from_str(text) {
-                return Ok(value);
-            }
-        }
-        Ok(Value::String(text.to_string()))
-    }
-}
 
 fn json_flag() -> Arg {
     Arg::new("json").long("json").action(ArgAction::SetTrue)
@@ -158,8 +116,7 @@ fn mirror_args(command: Command) -> Command {
 }
 fn lifecycle_args(command: Command) -> Command {
     command
-        .arg(opt("socket"))
-        .arg(opt("session"))
+        .arg(opt("session").help("One Herdr workspace, by id or by name"))
         .arg(json_flag())
 }
 
@@ -218,7 +175,10 @@ pub fn build_parser() -> Command {
         )
         .arg(bool_opt("read-only"))
         .arg(bool_opt("no-raw-tty"))
-        .arg(bool_opt("no-resize"))
+        .arg(
+            bool_opt("no-resize")
+                .help("Accepted for older callers; the viewer never resizes the Herdr pane"),
+        )
         .arg(bool_opt("no-ansi"));
     let focus_tab = Command::new("focus-tab")
         .about("Focus herdr tab by id or label")
@@ -273,8 +233,7 @@ pub fn build_parser() -> Command {
                 .action(ArgAction::SetTrue)
                 .help("Print the last persisted rail snapshot for this fingerprint"),
         )
-        .arg(opt("workspace"))
-        .arg(opt("socket"));
+        .arg(opt("workspace"));
     let associations = Command::new("associations")
         .about("Show hybrid pane/session association cache (parent map + status keys)")
         .arg(json_flag());
@@ -296,7 +255,6 @@ pub fn build_parser() -> Command {
     let observe = Command::new("observe")
         .about("remote.herdr.* observability (pane_surfaces / pane_grids / state / sessions)")
         .arg(opt("method").default_value("remote.herdr.pane_surfaces"))
-        .arg(opt("socket"))
         .arg(opt("session").default_value("main"))
         .arg(json_flag());
     let sessions = lifecycle_args(
@@ -572,6 +530,12 @@ pub fn build_parser() -> Command {
     Command::new("cmux-herdr")
         .about("cmux plugin for Herdr — project Herdr into cmux chrome the way cmux ssh-tmux projects remote tmux (status pills, tab/pane mirror, sessions/attach/detach/restore).")
         .version(VERSION.as_str()).subcommand_required(true).arg_required_else_help(true)
+        .arg(
+            opt("socket")
+                .value_name("PATH")
+                .global(true)
+                .help("Herdr server to talk to, as the absolute path of its socket (default: HERDR_SOCKET_PATH)"),
+        )
         .subcommands([status, doctor, lease, tree, sync, watch, mirror, attach_pane,
             focus_tab, focus_pane, focus_workspace, focus_agent, read_pane, read_agent,
             split, agents, associations, lock_title, unlock_title, clear, json_dump,
@@ -625,8 +589,7 @@ fn ensure_herdr() -> Result<(), i32> {
     }
 }
 fn call_api(method: &str, params: Value) -> Result<ApiOutcome, ApiError> {
-    let runner = ProcessCliRunner;
-    let mut api = HerdrApi::new(None, API_TIMEOUT).with_cli_runner(&runner);
+    let mut api = HerdrApi::new(None, API_TIMEOUT).with_cli_runner(&bridge::ProcessCliRunner);
     api.call(method, params, false)
 }
 fn print_api(outcome: ApiOutcome, json_output: bool, line: Option<String>) -> i32 {
@@ -836,6 +799,28 @@ fn dispatch(name: &str, m: &ArgMatches) -> i32 {
     }
 }
 
+/// Point this process and every `herdr` command it starts at `--socket`.
+fn use_named_socket(m: &ArgMatches) -> Result<(), String> {
+    let Some(given) = s(m, "socket") else {
+        return Ok(());
+    };
+    let socket = crate::lifecycle::validate_socket_path(Some(given))
+        .ok_or_else(|| format!("--socket needs an absolute path, not {given:?}"))?;
+    if std::env::var("HERDR_SOCKET_PATH").ok().as_ref() != Some(&socket) {
+        // These belong to the server of the pane that this command runs in.
+        for name in [
+            "HERDR_PANE_ID",
+            "HERDR_TAB_ID",
+            "HERDR_WORKSPACE_ID",
+            "HERDR_SERVER_PID",
+        ] {
+            std::env::remove_var(name);
+        }
+        std::env::set_var("HERDR_SOCKET_PATH", socket);
+    }
+    Ok(())
+}
+
 /// Parse and dispatch process arguments, returning the exact process exit code.
 pub fn run() -> i32 {
     run_from(std::env::args_os())
@@ -849,6 +834,9 @@ where
     match build_parser().try_get_matches_from(args) {
         Ok(matches) => {
             let (name, sub) = matches.subcommand().expect("required subcommand");
+            if let Err(error) = use_named_socket(&matches) {
+                return die(error);
+            }
             dispatch(name, sub)
         }
         Err(error) => {
@@ -1465,21 +1453,20 @@ fn cmd_agents(m: &ArgMatches) -> i32 {
     0
 }
 
-fn rail_socket_path(explicit: Option<&str>) -> String {
-    explicit
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            std::env::var("HERDR_SOCKET_PATH")
-                .ok()
-                .filter(|s| !s.is_empty())
+fn current_socket_path() -> String {
+    std::env::var("HERDR_SOCKET_PATH")
+        .ok()
+        .filter(|socket| !socket.is_empty())
+        .unwrap_or_else(|| {
+            crate::live::default_socket_path()
+                .to_string_lossy()
+                .into_owned()
         })
-        .unwrap_or_else(|| default_herdr_socket_path().to_string_lossy().into_owned())
 }
 
 fn persist_rail_snapshot(snap: &crate::model::Snapshot, workspace: Option<&str>) -> Value {
     let fingerprint = state::collect_host_fingerprint(&SystemEnv);
-    let socket = rail_socket_path(None);
+    let socket = current_socket_path();
     let payload =
         crate::rail::project_and_persist(&SystemEnv, snap, &fingerprint, &socket, workspace);
     crate::rail::soft_publish_feed_events(workspace, &payload);
@@ -1517,7 +1504,7 @@ fn cmd_rail(m: &ArgMatches) -> i32 {
         Err(e) => return die(e),
     };
     let workspace = resolve_workspace(s(m, "workspace"));
-    let socket = rail_socket_path(s(m, "socket"));
+    let socket = current_socket_path();
     let payload = if flag("no-write") {
         crate::rail::build_rail_payload(
             &snap,
@@ -2056,13 +2043,6 @@ fn doctor_fingerprint_json(fingerprint: &state::Fingerprint) -> Value {
     })
 }
 
-fn default_herdr_socket_path() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default()
-        .join(".config/herdr/herdr.sock")
-}
-
 fn doctor_socket_info(path: &Path) -> Value {
     use std::os::unix::fs::MetadataExt;
 
@@ -2343,7 +2323,7 @@ fn diagnose_install() -> Value {
     let env_socket = std::env::var("HERDR_SOCKET_PATH")
         .ok()
         .filter(|socket| !socket.is_empty());
-    let default_socket = default_herdr_socket_path();
+    let default_socket = crate::live::default_socket_path();
     let socket_path = env_socket
         .as_deref()
         .map(PathBuf::from)
@@ -2788,9 +2768,14 @@ fn cmd_send_key(m: &ArgMatches) -> i32 {
         return die(format!("unknown key name: {name}"));
     };
     if let Some(key) = input.key.as_deref() {
-        if call_api("pane.send_keys", json!({"pane_id":pane,"keys":[key]})).is_ok() {
-            println!("sent {key} to {pane} via send_keys");
-            return 0;
+        match call_api("pane.send_keys", json!({"pane_id":pane,"keys":[key]})) {
+            Ok(_) => {
+                println!("sent {key} to {pane} via send_keys");
+                return 0;
+            }
+            // Only a key that Herdr refused goes out as a terminal sequence.
+            Err(error) if error.is_uncertain => return die(error),
+            Err(_) => {}
         }
     }
     if let Some(csi) = input.csi {
@@ -2830,6 +2815,11 @@ fn cmd_mirror(m: &ArgMatches) -> i32 {
     if crate::mirror::is_attach_process() {
         return die("refusing to nest mirror inside attach-pane");
     }
+    if !b(m, "dry-run") {
+        if let Err(error) = api::require_endpoint() {
+            return die(error);
+        }
+    }
     if let Err(code) = ensure_herdr() {
         return code;
     }
@@ -2866,6 +2856,8 @@ fn cmd_mirror(m: &ArgMatches) -> i32 {
     }
 }
 
+const NEEDS_ABSOLUTE_SOCKET: &str = "need an absolute Herdr socket (--socket or HERDR_SOCKET_PATH)";
+
 type WatchPump = crate::pump::LivePump<crate::pump::ApiTransport<'static>>;
 
 fn watch_fingerprint_key() -> String {
@@ -2880,21 +2872,12 @@ fn watch_note(note: &mut String, text: String) {
     eprintln!("{note}");
 }
 
-fn watch_attach_from_snapshot(
-    m: &ArgMatches,
-) -> Result<(Option<crate::live::LiveApplyHost>, Value), String> {
+fn watch_attach_from_snapshot() -> Result<(Option<crate::live::LiveApplyHost>, Value), String> {
+    let socket = crate::live::resolve_socket_path().ok_or(NEEDS_ABSOLUTE_SOCKET)?;
     let snap = fetch_snapshot().map_err(|error| error.to_string())?;
     let desired = crate::mirror::desired_mirrors(&snap, "all", None, None, true)
         .map_err(|error| error.to_string())?;
     let windows = crate::mirror::build_herdr_windows(&snap, &desired);
-    let explicit_socket = m
-        .try_get_one::<String>("socket")
-        .ok()
-        .flatten()
-        .map(String::as_str);
-    let socket = crate::live::resolve_socket_path(explicit_socket).ok_or_else(|| {
-        "need an absolute Herdr socket (--socket or HERDR_SOCKET_PATH)".to_string()
-    })?;
     let sessions = crate::live::sessions_from_snapshot(&snap);
     Ok(crate::live::attach_live(
         &windows, &sessions, &socket, true, true,
@@ -2946,7 +2929,7 @@ fn watch_reconcile_host(
         }
         return Ok(());
     }
-    let (host, attached) = match watch_attach_from_snapshot(m) {
+    let (host, attached) = match watch_attach_from_snapshot() {
         Ok(attached) => attached,
         Err(error) => {
             watch_note(note, format!("cmux-herdr watch: attach skipped: {error}"));
@@ -3080,13 +3063,9 @@ fn watch_apply_events(
 /// One record per Herdr socket: `watch` and `doctor` can run in different
 /// terminals, so the host fingerprint of the two may differ.
 fn event_stream_record_path() -> PathBuf {
-    let socket = std::env::var("HERDR_SOCKET_PATH")
-        .ok()
-        .filter(|socket| !socket.is_empty())
-        .unwrap_or_else(|| default_herdr_socket_path().to_string_lossy().into_owned());
     state::state_dir(&SystemEnv).join(format!(
         "watch-events-{}.json",
-        crate::live::endpoint_hash(&socket)
+        crate::live::endpoint_hash(&current_socket_path())
     ))
 }
 
@@ -3107,6 +3086,11 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
         } else {
             cmd_mirror(m)
         };
+    }
+    if !b(m, "pills-only") && !b(m, "dry-run") {
+        if let Err(error) = api::require_endpoint() {
+            return die(error);
+        }
     }
     if let Err(code) = ensure_herdr() {
         return code;
@@ -3232,6 +3216,11 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
 }
 
 fn cmd_attach_pane(m: &ArgMatches) -> i32 {
+    if !b(m, "read-only") {
+        if let Err(error) = api::require_endpoint() {
+            return die(error);
+        }
+    }
     if let Err(code) = ensure_herdr() {
         return code;
     }
@@ -3241,7 +3230,6 @@ fn cmd_attach_pane(m: &ArgMatches) -> i32 {
         *m.get_one::<i64>("lines").unwrap(),
         !b(m, "read-only"),
         !b(m, "no-raw-tty"),
-        !b(m, "no-resize"),
         !b(m, "no-ansi"),
     ) {
         Ok(code) => code,
@@ -3249,9 +3237,7 @@ fn cmd_attach_pane(m: &ArgMatches) -> i32 {
     }
 }
 
-fn live_inputs(
-    m: &ArgMatches,
-) -> Result<
+fn live_inputs() -> Result<
     (
         crate::model::Snapshot,
         Vec<crate::engine::HerdrWindow>,
@@ -3259,11 +3245,10 @@ fn live_inputs(
     ),
     i32,
 > {
+    let socket = crate::live::resolve_socket_path().ok_or_else(|| die(NEEDS_ABSOLUTE_SOCKET))?;
     let snap = fetch_snapshot().map_err(die)?;
     let desired = crate::mirror::desired_mirrors(&snap, "all", None, None, true).map_err(die)?;
     let windows = crate::mirror::build_herdr_windows(&snap, &desired);
-    let socket = crate::live::resolve_socket_path(s(m, "socket"))
-        .ok_or_else(|| die("need an absolute Herdr socket (--socket or HERDR_SOCKET_PATH)"))?;
     Ok((snap, windows, socket))
 }
 
@@ -3271,23 +3256,21 @@ fn cmd_live(name: &str, m: &ArgMatches) -> i32 {
     if let Err(code) = ensure_herdr() {
         return code;
     }
-    let (snap, windows, socket) = match live_inputs(m) {
+    let (mut snap, windows, socket) = match live_inputs() {
         Ok(v) => v,
         Err(code) => return code,
     };
+    // `observe` calls the whole server "main".
+    let mut session = "main".to_string();
+    if let Some(wanted) = s(m, "session").filter(|wanted| name != "observe" || *wanted != "main") {
+        session = match crate::live::keep_session(&mut snap, wanted) {
+            Ok(id) => id,
+            Err(error) => return die(error),
+        };
+    }
     let payload = match name {
         "attach" => {
-            let mut sessions = crate::live::sessions_from_snapshot(&snap);
-            if let Some(wanted) = s(m, "session") {
-                let matched: Vec<_> = sessions
-                    .iter()
-                    .filter(|item| item.session_id == wanted || item.name == wanted)
-                    .cloned()
-                    .collect();
-                if !matched.is_empty() {
-                    sessions = matched
-                }
-            }
+            let sessions = crate::live::sessions_from_snapshot(&snap);
             let (_, payload) =
                 crate::live::attach_live(&windows, &sessions, &socket, !b(m, "no-activate"), true);
             payload
@@ -3309,12 +3292,7 @@ fn cmd_live(name: &str, m: &ArgMatches) -> i32 {
             if method == "remote.herdr.sessions" {
                 crate::live::list_sessions_live(&snap, &socket)
             } else {
-                let (_, payload) = crate::live::observe_live(
-                    &windows,
-                    &socket,
-                    &method,
-                    s(m, "session").unwrap_or("main"),
-                );
+                let (_, payload) = crate::live::observe_live(&windows, &socket, &method, &session);
                 payload
             }
         }

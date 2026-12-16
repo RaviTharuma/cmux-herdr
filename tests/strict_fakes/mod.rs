@@ -8,7 +8,7 @@
 //! [`install_fake_cmux`] writes a stateful cmux 0.65.2 (`tests/fake_cmux.py`).
 #![allow(dead_code)]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -40,6 +40,12 @@ struct HerdrState {
     reply_delay: Duration,
     /// Herdr 0.8.x answers an unreadable request with an empty id.
     empty_error_ids: bool,
+    /// What `pane.read` returns.
+    pane_text: String,
+    /// Methods that Herdr carries out without an answer.
+    lost_replies: HashSet<String>,
+    /// Methods that Herdr refuses, with code and message.
+    refusals: HashMap<String, (String, String)>,
 }
 
 /// A Unix socket that behaves like the Herdr 0.9.5 API.
@@ -62,6 +68,9 @@ impl FakeHerdr {
             forgotten_pane: None,
             reply_delay: Duration::ZERO,
             empty_error_ids: false,
+            pane_text: "watch frame".into(),
+            lost_replies: HashSet::new(),
+            refusals: HashMap::new(),
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
@@ -107,6 +116,30 @@ impl FakeHerdr {
 
     pub fn use_empty_error_ids(&self) {
         self.state().empty_error_ids = true;
+    }
+
+    pub fn set_pane_text(&self, text: &str) {
+        self.state().pane_text = text.to_string();
+    }
+
+    /// Carry `method` out, but close the connection instead of the answer.
+    pub fn lose_replies(&self, method: &str) {
+        self.state().lost_replies.insert(method.to_string());
+    }
+
+    pub fn refuse(&self, method: &str, code: &str, message: &str) {
+        let error = (code.to_string(), message.to_string());
+        self.state().refusals.insert(method.to_string(), error);
+    }
+
+    /// Every request, in order, as its method name.
+    pub fn methods(&self) -> Vec<String> {
+        let state = self.state();
+        let names = state
+            .requests
+            .iter()
+            .map(|request| text(&request["method"]));
+        names.collect()
     }
 
     /// Params of every request for `method`, rejected ones included.
@@ -212,8 +245,14 @@ fn answer_one_request(mut stream: UnixStream, state: &Mutex<HerdrState>) {
             "invalid_request".to_string(),
             format!("invalid request: {message}"),
         )),
-        Ok(()) => reply_to(&method, params, &state),
+        Ok(()) => match state.refusals.get(&method) {
+            Some(error) => Err(error.clone()),
+            None => reply_to(&method, params, &state),
+        },
     };
+    if state.lost_replies.contains(&method) {
+        return;
+    }
     let frame = match reply {
         Ok(result) => json!({"id": request["id"], "result": result}),
         Err((code, message)) => {
@@ -289,7 +328,7 @@ fn reply_to(method: &str, params: &Value, state: &HerdrState) -> Reply {
             find_pane(state, pane_id).ok_or_else(|| missing(pane_id))?;
             Ok(json!({"type": "pane_read", "read": {
                 "pane_id": pane_id, "source": params["source"], "format": params["format"],
-                "text": "watch frame", "revision": 0, "truncated": false
+                "text": state.pane_text, "revision": 0, "truncated": false
             }}))
         }
         "agent.focus" | "agent.prompt" | "agent.wait" | "agent.rename" | "agent.get" => {

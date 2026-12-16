@@ -8,16 +8,19 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
-use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+use std::io::{self, Write};
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use rustix::termios::{
+    tcflush, tcgetattr, tcsetattr, InputModes, LocalModes, OptionalActions, QueueSelector,
+    SpecialCodeIndex, Termios,
+};
 use serde_json::{json, Map, Value};
 
 use crate::api::extract_read_text;
 use crate::bridge::{self, CmdOutput};
-use crate::control::encode_named_key;
 use crate::divider::find_divider;
 use crate::engine::{self, HerdrWindow, WindowMirrorState};
 use crate::handoff;
@@ -1720,33 +1723,17 @@ pub fn read_size_authority() -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-pub fn may_claim_client_size(pane_id: &str) -> bool {
-    let fingerprint = state::collect_host_fingerprint(&SystemEnv);
-    let decision = handoff::resolve_writer(&state::parent_key(&fingerprint), None, None);
-    if decision.yields() {
-        return false;
-    }
-    let environment = env::var(SIZE_AUTHORITY_ENV).unwrap_or_default();
-    if !environment.trim().is_empty() {
-        return environment.trim() == pane_id;
-    }
-    if let Some(authority) = read_size_authority() {
-        if authority == "native" || authority.starts_with("native:") {
-            return false;
-        }
-        return authority == pane_id;
-    }
-    true
-}
-
 fn attach_command(pane_id: &str) -> String {
     attach_argv(pane_id)
         .iter()
-        .map(|arg| format!("'{}'", arg.replace('\'', "'\\''")))
+        .map(|arg| bridge::shell_quote(arg))
         .collect::<Vec<_>>()
         .join(" ")
 }
 
+/// A cmux surface has no Herdr environment, so the viewer brings its server
+/// along. `env` instead of `--socket`, because the `cmux-herdr` on PATH can be
+/// older than this one.
 fn attach_argv(pane_id: &str) -> Vec<String> {
     let executable = bridge::which("cmux-herdr")
         .or_else(|| {
@@ -1755,7 +1742,14 @@ fn attach_argv(pane_id: &str) -> Vec<String> {
                 .map(|path| path.to_string_lossy().into_owned())
         })
         .unwrap_or_else(|| "cmux-herdr".to_string());
-    vec![executable, "attach-pane".to_string(), pane_id.to_string()]
+    let mut argv = Vec::new();
+    if let Some(socket) = env::var_os("HERDR_SOCKET_PATH").filter(|path| !path.is_empty()) {
+        let socket = std::path::absolute(&socket).unwrap_or(socket.into());
+        argv.push("/usr/bin/env".to_string());
+        argv.push(format!("HERDR_SOCKET_PATH={}", socket.display()));
+    }
+    argv.extend([executable, "attach-pane".to_string(), pane_id.to_string()]);
+    argv
 }
 
 fn action_json(action: &MirrorAction) -> Value {
@@ -2590,69 +2584,15 @@ pub fn mirror_to_cmux(
     )
 }
 
-pub fn send_pane_text(pane_id: &str, text: &str) -> Result<(), MirrorError> {
-    if text.is_empty() {
-        return Ok(());
-    }
-    let mut api = bridge::herdr_api();
-    if bridge::herdr_rpc(
+fn send_pane_text(pane_id: &str, text: &str) -> Result<(), MirrorError> {
+    let mut api = bridge::herdr_api().with_cli_runner(&bridge::ProcessCliRunner);
+    bridge::herdr_rpc(
         &mut api,
         "pane.send_text",
         json!({"pane_id": pane_id, "text": text}),
     )
-    .is_ok()
-    {
-        return Ok(());
-    }
-    if bridge::which("herdr").is_none() {
-        return Err(MirrorError("herdr not found on PATH".to_string()));
-    }
-    let output = bridge::run_cmd(
-        &["herdr", "pane", "send-text", pane_id, text],
-        Duration::from_secs(5),
-        None,
-    )
-    .map_err(|error| MirrorError(error.to_string()))?;
-    if output.returncode == 0 {
-        return Ok(());
-    }
-    let detail = if !output.stderr.trim().is_empty() {
-        output.stderr.trim().to_string()
-    } else if !output.stdout.trim().is_empty() {
-        output.stdout.trim().to_string()
-    } else {
-        output.returncode.to_string()
-    };
-    Err(MirrorError(if detail.is_empty() {
-        format!("herdr pane send-text failed for {pane_id}")
-    } else {
-        detail
-    }))
-}
-
-pub fn send_pane_named_key(pane_id: &str, name: &str) -> Result<Value, MirrorError> {
-    let item = encode_named_key(pane_id, name)
-        .ok_or_else(|| MirrorError(format!("unknown key name: {name}")))?;
-    if let Some(key) = item.key.as_deref() {
-        let mut api = bridge::herdr_api();
-        if bridge::herdr_rpc(
-            &mut api,
-            "pane.send_keys",
-            json!({"pane_id": pane_id, "keys": [key]}),
-        )
-        .is_ok()
-        {
-            return Ok(json!({"pane_id": pane_id, "key": key, "via": "send_keys"}));
-        }
-    }
-    if let Some(csi) = item.csi {
-        let text: String = csi.into_iter().map(char::from).collect();
-        send_pane_text(pane_id, &text)?;
-        return Ok(json!({"pane_id": pane_id, "key": item.key, "via": "csi"}));
-    }
-    Err(MirrorError(format!(
-        "could not send key {name} to {pane_id}"
-    )))
+    .map(|_| ())
+    .map_err(|error| MirrorError(error.to_string()))
 }
 
 pub fn read_pane_text(pane_id: &str, lines: i64, ansi: bool) -> Result<String, MirrorError> {
@@ -2739,206 +2679,166 @@ pub fn read_pane_text(pane_id: &str, lines: i64, ansi: bool) -> Result<String, M
     Ok(output.stdout)
 }
 
-/// Herdr 0.8 exposes edge resize, not a one-shot PTY claim-size RPC.
-pub fn resize_herdr_pane(_pane_id: &str, _cols: i64, _rows: i64) {}
-
-pub fn resize_pane_from_tty(pane_id: &str) -> Result<Option<Value>, MirrorError> {
-    if !may_claim_client_size(pane_id) {
-        return Ok(None);
-    }
-    let output = bridge::run_cmd(&["stty", "size"], Duration::from_secs(2), None)
-        .map_err(|error| MirrorError(error.to_string()))?;
-    if output.returncode != 0 {
-        return Ok(None);
-    }
-    let dimensions: Vec<i64> = output
-        .stdout
-        .split_whitespace()
-        .filter_map(|value| value.parse().ok())
-        .collect();
-    if dimensions.len() != 2 {
-        return Ok(None);
-    }
-    let rows = dimensions[0];
-    let cols = dimensions[1];
-    resize_herdr_pane(pane_id, cols, rows);
-    Ok(Some(
-        json!({"pane_id": pane_id, "cols": cols, "rows": rows}),
-    ))
-}
-
-#[cfg(unix)]
-fn set_stdin_nonblocking(enabled: bool, previous: &mut Option<i32>) {
-    unsafe extern "C" {
-        fn fcntl(fd: i32, command: i32, ...) -> i32;
-    }
-    const F_GETFL: i32 = 3;
-    const F_SETFL: i32 = 4;
-    const O_NONBLOCK: i32 = 0o4000;
-    let fd = io::stdin().as_raw_fd();
-    unsafe {
-        if enabled {
-            let flags = fcntl(fd, F_GETFL);
-            if flags >= 0 {
-                *previous = Some(flags);
-                let _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-            }
-        } else if let Some(flags) = previous.take() {
-            let _ = fcntl(fd, F_SETFL, flags);
-        }
-    }
-}
-
-#[cfg(not(unix))]
-fn set_stdin_nonblocking(_enabled: bool, _previous: &mut Option<i32>) {}
-
-fn drain_stdin_to_pane(pane_id: &str) {
-    use std::io::IsTerminal;
-    if !io::stdin().is_terminal() {
-        return;
-    }
-    let mut buffer = [0_u8; 64];
-    match io::stdin().read(&mut buffer) {
-        Ok(0) => {}
-        Ok(count) => {
-            let text = String::from_utf8_lossy(&buffer[..count]);
-            let _ = send_pane_text(pane_id, &text);
-        }
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-        Err(_) => {}
-    }
-}
-
-struct TtyModeGuard {
-    saved: Option<String>,
-}
-
-impl TtyModeGuard {
-    fn enter(enabled: bool) -> Self {
-        use std::io::IsTerminal;
-        if !enabled || !io::stdin().is_terminal() {
-            return Self { saved: None };
-        }
-        let saved = bridge::run_cmd(&["stty", "-g"], Duration::from_secs(2), None)
-            .ok()
-            .filter(|output| output.returncode == 0)
-            .map(|output| output.stdout.trim().to_string())
-            .filter(|value| !value.is_empty());
-        if saved.is_some() {
-            let _ = bridge::run_cmd(&["stty", "cbreak", "-echo"], Duration::from_secs(2), None);
-        }
-        Self { saved }
-    }
-}
-
-impl Drop for TtyModeGuard {
-    fn drop(&mut self) {
-        if let Some(saved) = self.saved.as_deref() {
-            let _ = bridge::run_cmd(&["stty", saved], Duration::from_secs(2), None);
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn attach_pane_loop_with<W, F, S>(
-    pane_id: &str,
-    interval: f64,
-    _lines: i64,
-    send_input: bool,
-    raw_tty: bool,
-    follow_resize: bool,
-    _ansi: bool,
-    max_iterations: Option<usize>,
-    mut read_once: F,
-    mut sleeper: S,
-    stdout: &mut W,
-) -> Result<i32, MirrorError>
-where
-    W: Write,
-    F: FnMut() -> Result<String, MirrorError>,
-    S: FnMut(Duration),
-{
-    use std::io::IsTerminal;
-    env::set_var(ATTACH_ENV, pane_id);
-    let stdin_is_tty = io::stdin().is_terminal();
-    let _tty = TtyModeGuard::enter(raw_tty && send_input);
-    let mut old_flags = None;
-    if send_input && stdin_is_tty {
-        set_stdin_nonblocking(true, &mut old_flags);
-    }
-    if follow_resize {
-        let _ = resize_pane_from_tty(pane_id);
-    }
-    let header = format!("cmux-herdr attach-pane {pane_id}  (Ctrl-C to detach this viewer; Herdr pane stays alive)\n");
-    let mut last: Option<String> = None;
-    let mut iteration = 0;
-    let result = loop {
-        iteration += 1;
-        let text = match read_once() {
-            Ok(text) => text,
-            Err(error) => {
-                writeln!(stdout, "\ncmux-herdr: pane {pane_id} gone ({error})")
-                    .map_err(|error| MirrorError(error.to_string()))?;
-                stdout
-                    .flush()
-                    .map_err(|error| MirrorError(error.to_string()))?;
-                break Ok(1);
-            }
-        };
-        let (chunk, full_redraw) = engine::output_delta(last.as_deref(), &text);
-        if last.is_none() || full_redraw {
-            write!(stdout, "\x1b[H\x1b[2J{header}{text}")
-                .map_err(|error| MirrorError(error.to_string()))?;
-            if !text.ends_with('\n') {
-                writeln!(stdout).map_err(|error| MirrorError(error.to_string()))?;
-            }
-            stdout
-                .flush()
-                .map_err(|error| MirrorError(error.to_string()))?;
-        } else if !chunk.is_empty() {
-            write!(stdout, "{chunk}").map_err(|error| MirrorError(error.to_string()))?;
-            stdout
-                .flush()
-                .map_err(|error| MirrorError(error.to_string()))?;
-        }
-        last = Some(text);
-        if send_input {
-            drain_stdin_to_pane(pane_id);
-        }
-        if max_iterations.is_some_and(|limit| iteration >= limit) {
-            break Ok(0);
-        }
-        sleeper(Duration::from_secs_f64(interval.max(0.05)));
+/// Wait up to `pause` for keys and add them to `typed`. False: the terminal is
+/// gone.
+fn read_typed_bytes(typed: &mut Vec<u8>, pause: Duration) -> io::Result<bool> {
+    use rustix::event::{poll, PollFd, PollFlags};
+    let stdin = io::stdin();
+    let pause = pause.try_into().ok();
+    let mut buffer = [0_u8; 16 * 1024];
+    let read = match poll(&mut [PollFd::new(&stdin, PollFlags::IN)], pause.as_ref()) {
+        Ok(0) => return Ok(true),
+        Ok(_) => rustix::io::read(&stdin, &mut buffer),
+        Err(error) => Err(error),
     };
-    if send_input && stdin_is_tty {
-        set_stdin_nonblocking(false, &mut old_flags);
+    match read {
+        Ok(size) => {
+            typed.extend_from_slice(&buffer[..size]);
+            Ok(size > 0)
+        }
+        Err(rustix::io::Errno::INTR) => Ok(true),
+        Err(error) => Err(error.into()),
     }
-    result
 }
 
+/// Take the text out of `typed`. A character that arrived only in part stays
+/// for the next read.
+fn take_complete_text(typed: &mut Vec<u8>) -> String {
+    let held = typed.utf8_chunks().last().map_or(0, |chunk| {
+        let is_partial =
+            std::str::from_utf8(chunk.invalid()).is_err_and(|error| error.error_len().is_none());
+        if is_partial {
+            chunk.invalid().len()
+        } else {
+            0
+        }
+    });
+    let rest = typed.split_off(typed.len() - held);
+    let text = String::from_utf8_lossy(typed).into_owned();
+    *typed = rest;
+    text
+}
+
+/// The terminal mode to go back to, for the signal handler.
+static LINE_MODE: OnceLock<Termios> = OnceLock::new();
+
+/// Ctrl-C ends the viewer at once, also while it waits for Herdr.
+extern "C" fn leave_terminal(signal: i32) {
+    unsafe extern "C" {
+        fn _exit(code: i32) -> !;
+    }
+    // SAFETY: descriptor 0 stays open, and both calls are async-signal-safe.
+    unsafe {
+        if let Some(mode) = LINE_MODE.get() {
+            let stdin = std::os::fd::BorrowedFd::borrow_raw(0);
+            let _ = tcsetattr(stdin, OptionalActions::Now, mode);
+        }
+        _exit(128 + signal)
+    }
+}
+
+/// Hands every key to the viewer at once, until it is dropped.
+struct KeyMode;
+
+impl KeyMode {
+    fn enter() -> io::Result<Self> {
+        unsafe extern "C" {
+            fn signal(signal: i32, handler: extern "C" fn(i32)) -> usize;
+        }
+        let mut mode = tcgetattr(io::stdin())?;
+        let _ = LINE_MODE.set(mode.clone());
+        // Ctrl-C stays a signal. Enter stays a carriage return, as a program
+        // in the pane expects it.
+        mode.local_modes
+            .remove(LocalModes::ICANON | LocalModes::ECHO | LocalModes::IEXTEN);
+        mode.input_modes
+            .remove(InputModes::ICRNL | InputModes::IXON);
+        mode.special_codes[SpecialCodeIndex::VMIN] = 1;
+        mode.special_codes[SpecialCodeIndex::VTIME] = 0;
+        // SAFETY: the handler only makes async-signal-safe calls.
+        unsafe {
+            signal(2, leave_terminal);
+            signal(15, leave_terminal);
+        }
+        tcsetattr(io::stdin(), OptionalActions::Now, &mode)?;
+        Ok(Self)
+    }
+}
+
+impl Drop for KeyMode {
+    fn drop(&mut self) {
+        if let Some(mode) = LINE_MODE.get() {
+            let _ = tcsetattr(io::stdin(), OptionalActions::Now, mode);
+        }
+    }
+}
+
+/// Show one pane and send it what the user types, until the pane or the
+/// terminal is gone.
 pub fn attach_pane_loop(
     pane_id: &str,
     interval: f64,
     lines: i64,
     send_input: bool,
     raw_tty: bool,
-    follow_resize: bool,
     ansi: bool,
 ) -> Result<i32, MirrorError> {
-    let mut output = io::stdout();
-    attach_pane_loop_with(
-        pane_id,
-        interval,
-        lines,
-        send_input,
-        raw_tty,
-        follow_resize,
-        ansi,
-        None,
-        || read_pane_text(pane_id, lines, ansi),
-        std::thread::sleep,
-        &mut output,
-    )
+    use std::io::IsTerminal;
+    env::set_var(ATTACH_ENV, pane_id);
+    let failed = |error: io::Error| MirrorError(error.to_string());
+    let reads_keys = send_input && io::stdin().is_terminal();
+    let _mode = (raw_tty && reads_keys)
+        .then(KeyMode::enter)
+        .transpose()
+        .map_err(failed)?;
+    let pause = Duration::from_secs_f64(interval.max(0.05));
+    let header = format!("cmux-herdr attach-pane {pane_id}  (Ctrl-C to detach this viewer; Herdr pane stays alive)\n");
+    let mut stdout = io::stdout();
+    let mut last: Option<String> = None;
+    let mut typed = Vec::new();
+    let mut notice = String::new();
+    loop {
+        let text = match read_pane_text(pane_id, lines, ansi) {
+            Ok(text) => text,
+            Err(error) => {
+                writeln!(stdout, "\ncmux-herdr: pane {pane_id} gone ({error})").map_err(failed)?;
+                return Ok(1);
+            }
+        };
+        let (chunk, full_redraw) = engine::output_delta(last.as_deref(), &text);
+        if last.is_none() || full_redraw {
+            let end = if text.ends_with('\n') { "" } else { "\n" };
+            write!(stdout, "\x1b[H\x1b[2J{header}{notice}{text}{end}").map_err(failed)?;
+        } else {
+            write!(stdout, "{chunk}").map_err(failed)?;
+        }
+        stdout.flush().map_err(failed)?;
+        last = Some(text);
+        if !reads_keys {
+            std::thread::sleep(pause);
+            continue;
+        }
+        if !read_typed_bytes(&mut typed, pause).map_err(failed)? {
+            return Ok(0);
+        }
+        let text = take_complete_text(&mut typed);
+        if text.is_empty() {
+            continue;
+        }
+        let outcome = match send_pane_text(pane_id, &text) {
+            Ok(()) => String::new(),
+            Err(error) => {
+                // What was typed while Herdr did not answer was typed blind.
+                typed.clear();
+                let _ = tcflush(io::stdin(), QueueSelector::IFlush);
+                format!("! {error}\n")
+            }
+        };
+        if outcome != notice {
+            notice = outcome;
+            last = None;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3274,7 +3174,10 @@ mod tests {
         let pane = "pane with 'quote'; $(printf injected) *";
         let command = attach_command(pane);
         let output = std::process::Command::new("sh")
-            .args(["-c", &format!("set -- {command}; printf '%s' \"$3\"")])
+            .args([
+                "-c",
+                &format!("for last in {command}; do :; done; printf '%s' \"$last\""),
+            ])
             .output()
             .unwrap();
         assert!(output.status.success());
