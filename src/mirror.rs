@@ -1881,7 +1881,13 @@ pub fn apply_mirror_plan_with<R: CmuxRunner>(
             ) {
                 let restarted = restart_viewer_with(runner, surface, action, workspace);
                 match restarted {
-                    Ok(()) => mirrors[&action.pane_id]["herdr_socket"] = json!(viewer_socket()),
+                    Ok(()) => {
+                        mirrors[&action.pane_id]["herdr_socket"] = json!(viewer_socket());
+                        // As for a new viewer: cmux moved the focus in a hidden workspace.
+                        if !*is_shown.get_or_insert_with(|| is_workspace_shown(runner, workspace)) {
+                            note_focus(&mut mirrors, None);
+                        }
+                    }
                     Err(error) => errors.push(format!("restart {}: {error}", action.pane_id)),
                 }
             }

@@ -759,6 +759,30 @@ fn a_viewer_without_its_server_gets_it_in_place() {
 }
 
 #[test]
+fn a_viewer_restarted_in_the_background_takes_no_focus() {
+    let tree = json!(["down", 0.5, "p1", "p2"]);
+    let run = Projection::start(focus(snapshot(&[("w1:t1", tree)]), "p1"));
+    let flags = ["--order", "--focus"];
+    run.mirror_cleanly(&flags);
+    run.click("p2");
+    run.mirror_cleanly(&flags);
+    run.click("p1");
+    run.mirror_cleanly(&flags);
+    let sent = run.herdr.requests("pane.focus").len();
+    run.change_entries(|entry| {
+        entry.as_object_mut().unwrap().remove("herdr_socket");
+    });
+    run.change_cmux(|cmux| cmux["shown"] = json!(false));
+    run.mirror_cleanly(&flags);
+    assert_eq!(run.cmux()["shown"], false, "the person was pulled away");
+
+    run.change_cmux(|cmux| cmux["shown"] = json!(true));
+    run.mirror_cleanly(&flags);
+    assert_eq!(run.focused_viewer(), "p1");
+    assert_eq!(run.herdr.requests("pane.focus").len(), sent);
+}
+
+#[test]
 fn a_divider_of_the_other_direction_stays() {
     let state = |ratio: f64| snapshot(&[("w1:t1", json!(["down", ratio, "p1", "p2"]))]);
     let run = Projection::start(state(0.3));

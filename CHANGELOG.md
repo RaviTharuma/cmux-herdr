@@ -15,8 +15,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - Stacked and nested Herdr splits keep their shape in cmux. They used to appear
   side by side.
 - Split ratios, tab order and focus use commands that cmux 0.65.2 has
-  (`resize-pane`, `reorder-surface`, `focus-panel`). No released cmux had the
-  commands used before. A ratio that cmux could not set yet is tried again, and a
+  (`resize-pane`, `reorder-surface`, `focus-panel`). The ratio and
+  tab order commands used before exist in no released cmux. A ratio that cmux could not set yet is tried again, and a
   divider that now runs in the other direction stays where it is.
 - A second `mirror` or `watch` recognises the cmux tabs that are already there.
 - Tabs follow the order in which Herdr shows them, also after a tab moved.
