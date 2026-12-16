@@ -78,7 +78,7 @@ Status: **live** = runs in cmux today for tmux. Herdr column is honest.
 | Feed-forward `updateClientSize` from window geometry | Live machine | Claims from container + cell metrics only |
 | Zoom: base tree keeps panels, visible tree renders | Live machine | Hidden pane stays `live` |
 | Prune gone panes / close gone tabs | Live machine | `close_panel` / session `close_tab` |
-| Tab order = inner window order; drag-reorder pushes back | Plugin `move-tab` / live session host | Native TabManager still to apply |
+| Tab order = inner window order; drag-reorder pushes back | Plugin `cmux reorder-surface` / live session host | Native TabManager still to apply |
 | Close default local tab once mirrors exist | Live machine | `close_default_tabs` |
 | Session rename → workspace title (no echo loop) | Live machine | inbound `apply_session_title` |
 | Active-pane cwd → tab folder (background `cd` ignored) | Live machine | `route_cwd` + focus promote; native calls `updateRemotePanelDirectory` |
@@ -115,7 +115,7 @@ This is the plugin ceiling. Further depth is AppKit, not more Rust.
 - No Ghostty PTY theft; `attach-pane` is a second client, like `tmux attach` from another terminal. Reads and sends use the same Unix-socket RPC as native SessionHost, then CLI fallback.
 - No true `%output` byte stream; poll `pane.read` + incremental delta when the snapshot extends. Subscribe gaps force a snapshot resync. Timeout ticks paint only (no chrome remirror).
 - No Bonsplit divider-drag → `resize-pane` (the plugin has no Bonsplit owner). Native [RaviTharuma/cmux#17](https://github.com/RaviTharuma/cmux/pull/17) owns that host path.
-- cmux CLI verbs differ across builds; the bridge uses `resize-pane`, `reorder-surface` and `focus-panel`, falls back to older verbs only when cmux does not know these, and records errors.
+- cmux CLI verbs differ across builds; the bridge uses `resize-pane`, `reorder-surface` and `focus-panel`, which every release since 0.60.0 has, and records errors. Without a `layout` in `cmux tree` (before 0.64.23, or while a Dock is open) it derives the dividers from the pane frames.
 - The live apply machine runs `make_panel` / output / drag / focus / size / attach in-process. Surfaces are in-memory Ghostty analogues — the plugin cannot open a real `TerminalPanel`.
 
 ### Native PR7 (must copy tmux, not invent a third model)

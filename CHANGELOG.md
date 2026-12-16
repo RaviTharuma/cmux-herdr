@@ -15,17 +15,20 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - Stacked and nested Herdr splits keep their shape in cmux. They used to appear
   side by side.
 - Split ratios, tab order and focus use commands that cmux 0.65.2 has
-  (`resize-pane`, `reorder-surface`, `focus-panel`). An older cmux still gets the
-  old ones. A ratio that cmux could not set yet is tried again.
+  (`resize-pane`, `reorder-surface`, `focus-panel`). No released cmux had the
+  commands used before. A ratio that cmux could not set yet is tried again, and a
+  divider that now runs in the other direction stays where it is.
 - A second `mirror` or `watch` recognises the cmux tabs that are already there.
 - Tabs follow the order in which Herdr shows them, also after a tab moved.
-- A focus change in cmux reaches Herdr again. Starting a viewer, sorting tabs or
-  a mirror in the background no longer moves the focus.
+- A focus change in cmux reaches Herdr again. Starting a viewer, opening a tab in
+  the background, sorting tabs or a mirror in the background no longer moves the
+  focus. A Herdr focus that cmux cannot show yet is not undone.
 - The cmux tab of a closed Herdr pane goes away. cmux 0.65.2 asks for
-  confirmation while the viewer still runs. An entry from before a restart of cmux
+  confirmation while the viewer still runs. A tab in which you started something
+  else stays open and is reported once. An entry from before a restart of cmux
   no longer closes a new viewer that got the same short id.
 - A new Herdr tab opens next to the other mirrored tabs, not in whichever cmux
-  pane has the focus.
+  pane has the focus, also after Herdr closed the first pane of a tab.
 - `move-tab`, `workspace-move`, `rename-agent`, `agent-prompt`, `agent-wait`,
   `wait-output`, `agent-view`, `release-agent`, `worktree`, `layout-apply`,
   `send-key`, `read-pane --ansi` and `set-ratio --path` send the parameters that
@@ -33,14 +36,17 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - `focus-pane` also works on a pane without an agent.
 - Viewers that `mirror` and `watch` open talk to the Herdr server they were opened
   for. They used to talk to the default server, so with a named Herdr session a
-  viewer could show and type into the wrong pane. A viewer that an older version
-  opened keeps its old command until you close it and mirror again.
+  viewer could show and type into the wrong pane. The next `mirror` starts the
+  viewers of an older version again in place, when they belong to such a session.
 - Text and keys that Herdr did not confirm are not sent a second time. The viewer
   shows `delivery uncertain`.
 - The viewer sends every key at once instead of a line at a time, and Enter
   arrives as Enter. Pasted emoji stay intact.
 - On macOS the viewer shows new output without waiting for a key press.
-- The terminal gets its normal mode back after Ctrl-C or an error.
+- The terminal gets its normal mode back after Ctrl-C or an error, and keys typed
+  for a pane that is gone do not reach your shell.
+- `worktree remove` finds a worktree through a symbolic link or with a slash at the
+  end, and `workspace-move --block --index` counts like `--index` alone.
 - An unknown or ambiguous `--session` is an error in `attach`, `restore`,
   `detach`, `sessions` and `observe`. A wrong `--socket` no longer falls back to
   another server.
@@ -58,6 +64,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 - With `--all`, the tabs of several Herdr workspaces are now grouped by workspace
   instead of mixed by tab number.
+- `mirror --focus` and `watch` move the cmux focus only while you are in a viewer.
+  In a terminal of your own you are not interrupted.
+- `layout-apply --tab` needs `--force`. Herdr closes every pane of that tab, with
+  the programs in them, and opens new ones.
 - `set-ratio` keeps the ratio between 0.1 and 0.9, as Herdr and cmux do.
 - Outside a Herdr pane, a command that changes Herdr needs `--socket` or
   `HERDR_SOCKET_PATH`. It used to pick the default server. Commands that only read

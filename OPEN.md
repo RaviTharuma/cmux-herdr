@@ -154,7 +154,7 @@ Cross-links: PR and issue reference each other; both point back here as the fall
 - [x] **Bonsplit impose planner** (`src/impose.rs`, Swift twin
       `RemoteHerdrImpose`): tmux +1 divider-cell fractions, targeted leaf
       expand/remove, `plan(w) <= w`, divider-drag hold/resolve. Plugin applies
-      fractions via `cmux resize-pane` (`set-ratio` only on an older cmux).
+      fractions via `cmux resize-pane`.
 - [x] **Herdr-beyond-tmux CLI**: `agent-explain`, `agent-view`, `process-info`,
       `release-agent`, `clear-agent-authority`, `window-title`, `layout-apply`,
       `manifests`, `worktree`, `workspace-move` — see

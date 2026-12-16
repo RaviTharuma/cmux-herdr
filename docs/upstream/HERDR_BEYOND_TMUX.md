@@ -25,7 +25,7 @@ tmux-parity contract was already at its userspace ceiling.
 | `release-agent <pane>` | `pane.release_agent` | Drop agent binding |
 | `clear-agent-authority <pane>` | `pane.clear_agent_authority` | Clear authority metadata |
 | `window-title [title] [--clear]` | `client.window_title.*` | Outer Herdr window title |
-| `layout-apply --tree JSON [--tab]` | `layout.apply` | Push a layout tree |
+| `layout-apply --tree JSON [--tab ID --force]` | `layout.apply` | Open a tab with this layout. With `--tab` it replaces that tab: Herdr closes its panes and their programs |
 | `manifests [--reload]` | `server.agent_manifests` / `reload_agent_manifests` | Agent kind catalog |
 | `worktree list\|create\|open\|remove` | `worktree.*` | Provider worktrees |
 | `workspace-move <id> [--index] [--block]` | `workspace.move` / `move_block` | Workspace strip / blocks |

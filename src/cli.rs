@@ -2493,7 +2493,7 @@ fn diagnose_install() -> Value {
             format!("size-authority=native; value={authority}")
         }
         Some(authority) => format!("size-authority pane={authority}"),
-        None => "size-authority unset (first attach may claim)".to_string(),
+        None => "size-authority unset".to_string(),
     };
     checks.push(json!({
         "name": "size_authority",
