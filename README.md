@@ -328,6 +328,11 @@ cmux-herdr mirror --dry-run       # plan only
 cmux-herdr mirror --prune         # close cmux surfaces whose Herdr panes are gone
 ```
 
+Pruning closes only a tab that still runs the viewer of that pane. When Herdr
+reports no panes at all, nothing closes until a later run finds Herdr still empty;
+`mirror --prune` exits with 1 the first time. The cmux side was checked with a
+modified, isolated copy of cmux 0.65.2, not with the untouched app.
+
 This cannot steal Herdr PTYs into Ghostty. It creates **extra cmux viewers** of
 the live Herdr session — the same idea as attaching a second tmux client.
 

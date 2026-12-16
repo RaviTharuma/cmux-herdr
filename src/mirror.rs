@@ -35,6 +35,8 @@ use crate::state::{self, SystemEnv};
 pub const ATTACH_ENV: &str = "CMUX_HERDR_ATTACH_PANE";
 pub const SIZE_AUTHORITY_ENV: &str = "CMUX_HERDR_SIZE_AUTHORITY";
 pub const MIRROR_KEY_PREFIX: &str = "herdr-mirror:";
+/// When Herdr was first read without panes, in the association file.
+const EMPTY_SINCE: &str = "empty_since";
 pub const DEFAULT_ATTACH_INTERVAL: f64 = 0.25;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1353,19 +1355,22 @@ pub fn rename_surface(
 }
 
 /// Close a surface. With `viewer_of` only when it is still the viewer of that
-/// Herdr pane: false when another program runs there, which stays open.
+/// Herdr pane: false when something else runs there, which stays open.
 fn close_surface_with<R: CmuxRunner>(
     runner: &mut R,
     surface: &str,
     viewer_of: Option<&str>,
     workspace: Option<&str>,
 ) -> Result<bool, MirrorError> {
+    // cmux closes an idle shell without asking, so look before the first call.
+    if let Some(pane_id) = viewer_of {
+        if !runs_viewer(runner, surface, pane_id, workspace)? {
+            return Ok(false);
+        }
+    }
     let mut args = vec!["close-surface".into(), "--surface".into(), surface.into()];
     match cmux_json_with(runner, &args, workspace) {
         Err(error) if error.0.contains("confirmation_required") => {
-            if viewer_of.is_some_and(|pane_id| !runs_viewer(runner, surface, pane_id, workspace)) {
-                return Ok(false);
-            }
             args.push("--force".into());
             cmux_json_with(runner, &args, workspace).map(|_| true)
         }
@@ -1379,19 +1384,17 @@ fn runs_viewer<R: CmuxRunner>(
     surface: &str,
     pane_id: &str,
     workspace: Option<&str>,
-) -> bool {
+) -> Result<bool, MirrorError> {
     let args = ["list-panels".into(), "--id-format".into(), "both".into()];
-    let Ok(listing) = cmux_json_with(runner, &args, workspace) else {
-        return false;
-    };
+    let listing = cmux_json_with(runner, &args, workspace)?;
     let mut surfaces = listing["surfaces"].as_array().into_iter().flatten();
-    surfaces
+    Ok(surfaces
         .find(|row| has_cmux_id(row, surface))
         .and_then(|row| row["tmux_start_command"].as_str())
         .is_some_and(|command| {
             let command = command.replace('\'', "");
             command.ends_with(&format!(" attach-pane {pane_id}"))
-        })
+        }))
 }
 
 /// Bring the divider in front of `surface` to `ratio`. False when cmux cannot
@@ -1627,6 +1630,9 @@ pub fn save_mirrors(mirrors: &Value, workspace: Option<&str>) -> Result<(), Mirr
         .cloned()
         .map(Value::Object)
         .unwrap_or_else(|| json!({}));
+    if let Some(fields) = association.as_object_mut() {
+        fields.remove(EMPTY_SINCE);
+    }
     if let Some(workspace) = workspace.filter(|value| !value.is_empty()) {
         association["cmux_workspace"] = json!(workspace);
     }
@@ -1802,7 +1808,7 @@ fn restart_viewer_with<R: CmuxRunner>(
     action: &MirrorAction,
     workspace: Option<&str>,
 ) -> Result<(), MirrorError> {
-    if !runs_viewer(runner, surface, &action.pane_id, workspace) {
+    if !runs_viewer(runner, surface, &action.pane_id, workspace)? {
         return Err(MirrorError(
             "this viewer does not know its Herdr server; close its cmux tab to get a new one"
                 .into(),
@@ -1931,7 +1937,7 @@ pub fn apply_mirror_plan_with<R: CmuxRunner>(
                     mirrors.remove(&action.pane_id);
                     if !is_closed {
                         return Err(MirrorError(
-                            "its cmux tab runs another program now and stays open".into(),
+                            "its cmux tab no longer runs the viewer and stays open".into(),
                         ));
                     }
                     pruned.push(action.pane_id.clone());
@@ -2420,6 +2426,44 @@ pub fn plugin_command_compatibility() -> Result<(), MirrorError> {
     Ok(())
 }
 
+/// Every Herdr tab has a pane, so an answer without panes is a failed read unless
+/// it lists no tabs and no workspaces either. Even then Herdr may not have its
+/// session back yet: viewers close only when a later run reads the same again,
+/// with no pane seen in between.
+fn confirm_empty_herdr() -> Result<(), MirrorError> {
+    let fingerprint = state::collect_host_fingerprint(&SystemEnv);
+    let mut association = state::load_association_map(&SystemEnv, &fingerprint);
+    if association["mirrors"] == json!({}) {
+        return Ok(());
+    }
+    let answer = bridge::herdr_api()
+        .call("session.snapshot", json!({}), true)
+        .map_err(|error| MirrorError(error.to_string()))?
+        .result;
+    let lists = answer.get("snapshot").unwrap_or(&answer);
+    if ["panes", "tabs", "workspaces"]
+        .iter()
+        .any(|key| lists[key] != json!([]))
+    {
+        return Err(MirrorError(
+            "Herdr gave no usable list of its panes; no viewer was closed".into(),
+        ));
+    }
+    let now = now_seconds();
+    let age = now - association[EMPTY_SINCE].as_f64().unwrap_or(0.0);
+    if (1.0..=600.0).contains(&age) {
+        return Ok(());
+    }
+    if !(0.0..1.0).contains(&age) {
+        association[EMPTY_SINCE] = json!(now);
+        state::save_association_map(&SystemEnv, &association, &fingerprint)
+            .map_err(|error| MirrorError(error.to_string()))?;
+    }
+    Err(MirrorError(
+        "Herdr has no panes; the viewers close when the next run finds the same".into(),
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn mirror_to_cmux_with_snapshot(
     snapshot: &Snapshot,
@@ -2481,6 +2525,9 @@ pub fn mirror_to_cmux_with_snapshot(
             sync_ratios,
         )
     };
+    if prune && !dry_run && snapshot.panes.is_empty() {
+        confirm_empty_herdr()?;
+    }
     let desired = desired_mirrors(snapshot, scope, tab, herdr_workspace, use_layout)?;
     let resolved_workspace = if dry_run {
         workspace.map(str::to_string)

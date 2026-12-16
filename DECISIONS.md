@@ -3,9 +3,12 @@
 Locked choices for this repository, newest first.
 
 ```toon
-decisions[18]{date,choice,why}:
+decisions[21]{date,choice,why}:
+  2026-12-16,"Viewers close after a read without panes only when Herdr also lists no tabs and no workspaces, and a later run finds the same","Every Herdr tab has a pane, so tabs without panes are a failed read; one wrong read would close every viewer"
+  2026-12-16,No fallback for pane.focus and key arrays and format ansi,The API schemas of Herdr 0.8.0 and 0.8.2 have all three and every method the plugin may call
+  2026-12-16,No extra probe for resize-pane and reorder-surface and focus-panel and list-panels,All checked cmux releases from 0.62.0 to 0.65.2 have them and older ones already fail the existing probe
   2026-12-16,The cmux focus follows Herdr only while the person is in a viewer,Moving it away from a terminal in use sends keys to the wrong program
-  2026-12-16,Force-close a cmux tab only when cmux started it as the viewer of that pane,Another program in the tab belongs to the person
+  2026-12-16,Close a cmux tab only when cmux started it as the viewer of that pane; look before the first call,Another program or shell in the tab belongs to the person and cmux closes an idle shell without asking
   2026-12-16,A command that changes Herdr needs a named server; a read may still use the default one (this narrows the older row on the default server),A wrong read shows the wrong list; a wrong write lands in live work
   2026-12-16,A viewer gets its socket through env and not through --socket,The cmux-herdr on PATH can be older than the one that opens the viewer
   2026-12-16,A write with an unknown outcome is never sent again by any path,Typing a command twice is worse than saying that it is uncertain

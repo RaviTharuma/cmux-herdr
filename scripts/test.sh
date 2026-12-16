@@ -18,6 +18,6 @@ echo "== cargo clippy =="
 cargo clippy --all-targets --all-features -- -D warnings
 
 echo "== cargo test =="
-cargo test --locked --no-fail-fast
+cargo test --locked
 
 echo "OK: all cmux-herdr Rust checks passed"

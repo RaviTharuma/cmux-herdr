@@ -7,6 +7,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+The cmux side of these changes was checked with a simulated cmux and with a
+modified, isolated copy of cmux 0.65.2, not with the untouched app.
+
 ### Fixed
 
 - `watch` receives Herdr events again. Herdr 0.8 and 0.9 refused the old
@@ -24,15 +27,22 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   the background, sorting tabs or a mirror in the background no longer moves the
   focus. A Herdr focus that cmux cannot show yet is not undone.
 - The cmux tab of a closed Herdr pane goes away. cmux 0.65.2 asks for
-  confirmation while the viewer still runs. A tab in which you started something
-  else stays open and is reported once. An entry from before a restart of cmux
-  no longer closes a new viewer that got the same short id.
+  confirmation while the viewer still runs. The plugin now looks first, and a tab
+  that no longer runs its viewer stays open and is reported once. That includes
+  the plain shells that cmux shows in place of the viewers after a restart. An
+  entry from before a restart of cmux no longer closes a new viewer that got the
+  same short id.
+- `mirror --prune` and `watch` close no viewer when Herdr answers without a usable
+  pane list. When Herdr says that it is empty, the viewers close only when a later
+  run finds the same. `mirror` exits with 1 until then.
 - A new Herdr tab opens next to the other mirrored tabs, not in whichever cmux
   pane has the focus, also after Herdr closed the first pane of a tab.
 - `move-tab`, `workspace-move`, `rename-agent`, `agent-prompt`, `agent-wait`,
   `wait-output`, `agent-view`, `release-agent`, `worktree`, `layout-apply`,
   `send-key`, `read-pane --ansi` and `set-ratio --path` send the parameters that
   Herdr 0.9.5 expects.
+- `set-ratio --path` refuses a number other than 0 or 1. It used to take the
+  second child.
 - `focus-pane` also works on a pane without an agent.
 - Viewers that `mirror` and `watch` open talk to the Herdr server they were opened
   for. They used to talk to the default server, so with a named Herdr session a

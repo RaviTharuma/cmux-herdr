@@ -43,5 +43,8 @@ work[6]{order,item,branch,state}:
   `XDG_STATE_HOME` to a short temporary path (socket paths are limited to about 104 bytes).
 - cmux has no event for a mouse divider drag. No automated test performs a real
   mouse drag; say so wherever the feature is described.
-- Raw research notes are in the main checkout under `.git/cmux-herdr-notes/`.
-  They contain private details; never commit them.
+- `empty_since` in the association file is the time of the first read of an empty
+  Herdr. Any projection that is saved removes it. A branch that skips pruning for
+  an empty Herdr must keep this rule instead, or the viewers never close.
+- After a restart of cmux the viewers are plain shells: cmux does not run their
+  command again. Pruning leaves such a tab open.

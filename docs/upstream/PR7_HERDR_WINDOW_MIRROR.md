@@ -51,7 +51,7 @@ RemoteHerdrWindowMirror
         ├─ bonsplitController                  (imposeDividerPlan)
         ├─ routeOutput(paneId, data)           (tmux %output)
         ├─ sendKeys → pane.send_*              (tmux send-keys)
-        ├─ focus → agent.focus (id) / pane.focus_direction
+        ├─ focus → pane.focus (id) / pane.focus_direction
         ├─ split  → pane.split
         ├─ resize → pane.resize  (drag-end; direction + amount)
         └─ close  → pane.close   (gone from snapshot)
@@ -90,8 +90,8 @@ Required for mirror v1 (capability-gated; disable chrome if missing):
 - `events.subscribe` (tab/pane/layout/focus)
 - `pane.read` or output push
 - `pane.send_text` / `pane.send_keys`
-- `agent.focus` (pane id / agent name) and `pane.focus_direction` (compass)
-  — there is no `pane.focus` method; the live event is `pane.focused`
+- `pane.focus` (pane id), `agent.focus` (agent panes only) and
+  `pane.focus_direction` (compass); the live event is `pane.focused`
 - `pane.split`
 - `pane.resize`
 - `pane.close` (user-initiated only; host close still detaches)

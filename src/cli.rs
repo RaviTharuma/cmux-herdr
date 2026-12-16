@@ -881,9 +881,10 @@ fn cmd_set_ratio(m: &ArgMatches) -> i32 {
     let path: Vec<bool> = match s(m, "path").map(serde_json::from_str::<Value>) {
         None => Vec::new(),
         Some(Ok(Value::Array(hops))) => {
-            let sides = hops
-                .iter()
-                .map(|hop| hop.as_bool().or(hop.as_u64().map(|n| n != 0)));
+            let sides = hops.iter().map(|hop| {
+                hop.as_bool()
+                    .or(hop.as_u64().filter(|n| *n < 2).map(|n| n == 1))
+            });
             match sides.collect() {
                 Some(path) => path,
                 None => return die("--path hops must be 0 or 1"),
