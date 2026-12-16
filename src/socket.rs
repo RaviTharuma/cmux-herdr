@@ -58,6 +58,7 @@ const PANE_STATUS_SUBSCRIPTION: &str = "pane.agent_status_changed";
 pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub const OVERSIZED_LINE: &str = "oversized line";
+pub const NO_ANSWER: &str = "timeout waiting for response";
 
 /// Where a [`SocketError`] occurred relative to the request write, so callers
 /// can decide replay safety (oracle decision_2: never replay a mutation once
@@ -286,7 +287,7 @@ impl SocketClient {
     fn read_response(&mut self, timeout: Duration) -> Result<Value> {
         let line = self
             .read_line(timeout, true)?
-            .ok_or_else(|| SocketError::new("timeout waiting for response"))?;
+            .ok_or_else(|| SocketError::new(NO_ANSWER))?;
         let obj: Value = serde_json::from_str(&line)
             .map_err(|e| SocketError::new(format!("malformed JSON: {e}")))?;
         if !obj.is_object() {
@@ -365,7 +366,7 @@ impl SocketClient {
                 Ok(None)
             };
         }
-        let read_timeout = timeout.max(Duration::from_millis(50));
+        let deadline = Instant::now() + timeout.max(Duration::from_millis(50));
         loop {
             if let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
                 let rest = self.buf.split_off(pos + 1);
@@ -374,7 +375,10 @@ impl SocketClient {
                 return Ok(Some(String::from_utf8_lossy(&line).into_owned()));
             }
             let sock = self.sock.as_mut().expect("checked above");
-            sock.set_read_timeout(Some(read_timeout)).ok();
+            // At least a millisecond: zero would mean no limit.
+            let rest = deadline.saturating_duration_since(Instant::now());
+            sock.set_read_timeout(Some(rest.max(Duration::from_millis(1))))
+                .ok();
             let mut chunk = [0u8; 64 * 1024];
             match sock.read(&mut chunk) {
                 Ok(0) => {
@@ -392,6 +396,12 @@ impl SocketClient {
                         return Err(SocketError::new(OVERSIZED_LINE));
                     }
                 }
+                // Ctrl-C while somebody waits for an answer: the limit still holds.
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                    if !required {
+                        return Ok(None);
+                    }
+                }
                 Err(e)
                     if matches!(
                         e.kind(),
@@ -399,7 +409,7 @@ impl SocketClient {
                     ) =>
                 {
                     return if required {
-                        Err(SocketError::new("timeout waiting for response"))
+                        Err(SocketError::new(NO_ANSWER))
                     } else {
                         Ok(None)
                     };

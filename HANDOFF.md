@@ -5,7 +5,7 @@ Last updated: 2026-12-16. Read docs/superpowers/specs/2026-12-16-native-sync-des
 ```toon
 work[6]{order,item,branch,state}:
   1,Compatibility with Herdr 0.9.5 and cmux 0.65.2,fix/herdr-095-compat,in progress
-  2,Reconnect and restore,feat/reconnect,not started
+  2,Reconnect and restore,feat/reconnect,"Herdr side and viewers done; cmux restart, sleep, two writers, restore and doctor since-when open"
   3,Divider resizing,feat/divider-resize,not started
   4,Two-way layout sync,feat/layout-sync,not started
   5,Multi-machine navigation,feat/multi-machine,not started
@@ -14,6 +14,16 @@ work[6]{order,item,branch,state}:
 
 ## Gotchas
 
+- Reconnect, Herdr side: the failure cases are tests in `tests/viewer_terminal.rs` and
+  `tests/event_stream.rs`, and `e2e/live.sh` repeats a stop, a kill -9 and a freeze with
+  a real Herdr 0.9.5. The same three were run once with viewers in the isolated copy of
+  cmux 0.65.2.
+- A Herdr that shuts down still answers for a moment, with an error. Only
+  `pane_not_found` counts as an answer about a pane.
+- `herdr pane list` against a frozen server waits for more than a minute. Do not fall
+  back to the command line after a socket timeout (`ApiError::is_timeout`).
+- A socket read timeout can end a few milliseconds early, and Ctrl-C interrupts the
+  read. Recognise a timeout by its error, not by the time that passed.
 - Compatibility part 2 (one named server, no second send, viewer terminal,
   `e2e/live.sh`) is committed on the same branch. The live check passed on Linux and
   macOS with Herdr 0.9.5 and the fake cmux. Viewers, focus, pruning and ratios also

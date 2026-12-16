@@ -98,6 +98,7 @@ not additional features shipped by the plugin.
 |---|---|---|
 | **External pane viewers** | Shipped plugin path | cmux terminal surfaces run `attach-pane`; Herdr retains the TTYs. |
 | **Live watch and mirror** | Shipped plugin path | Userspace tab/split, layout, focus, order and prune projection; not builtin ssh-tmux output streaming or native TTY takeover. |
+| **Return after a Herdr stop, crash or hang** | Plugin path, unreleased | Viewers and `watch` wait and go on; keys typed meanwhile are dropped. Programs in the panes do not survive a Herdr restart. |
 | **Status pills** | Shipped plugin path | Agent status chips and session progress on the containing cmux workspace. |
 | **CLI and agent skill** | Shipped plugin path | Topology, control, external viewers and the allowlisted Herdr socket API; never `server.stop`. |
 | **Writer coordination** | Shipped protocol | Instance-owned leases and recognition of native ownership records; a record does not prove a native controller exists. |
@@ -314,6 +315,21 @@ Each viewer carries the socket of its Herdr server in its command. When Herdr
 does not confirm a key or a paste, the viewer shows `delivery uncertain` and does
 not send it again. The viewer does not resize the Herdr pane: long lines wrap when
 the cmux surface is narrower.
+
+### When Herdr goes away
+
+`watch` and the viewers wait for Herdr and go on by themselves. They look again after
+a short pause that grows to 5 seconds. cmux tabs stay open meanwhile.
+
+- A viewer says `offline` and throws away what you type. None of it runs later. After
+  the return it listens again as soon as you stop typing for a moment.
+- Herdr brings its tabs and panes back after a restart, but a pane then has a new
+  program in it. The viewer says so, at the latest at the first key, which it does not
+  send. After a crash, panes made in the last few seconds can be missing.
+- When Herdr lists no pane at all, nothing is closed, because a Herdr that lost its
+  session looks the same. The viewer of the last pane you close therefore stays; end
+  it with Ctrl-C.
+- A restart of cmux is another matter: cmux brings the tabs back without the viewers.
 
 Reconcile is idempotent: each pane is keyed `herdr-mirror:<pane_id>`. A second
 `watch` keeps existing surfaces and only creates, renames, or prunes diffs.

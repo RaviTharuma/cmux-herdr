@@ -441,6 +441,11 @@ fn watch_comes_back_after_every_outage_and_closes_nothing_meanwhile() {
     assert_eq!(run.count_closed(), 0);
     let told = run.watch_log().matches("Herdr does not answer").count();
     assert_eq!(told, 3, "one line for one outage: {}", run.watch_log());
+    assert!(
+        !run.watch_log().contains("pane list failed"),
+        "{}",
+        run.watch_log()
+    );
 
     // What Herdr really closed while it was away goes away.
     run.herdr.stop();

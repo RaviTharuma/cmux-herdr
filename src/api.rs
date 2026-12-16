@@ -19,11 +19,11 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::socket::{socket_path_from_env, ErrorStage, SocketClient, SocketError};
+use crate::socket::{socket_path_from_env, ErrorStage, SocketClient, SocketError, NO_ANSWER};
 
 /// User-facing Herdr API failure (allowlist, transport, or CLI) (`ApiError`).
 #[derive(Debug)]
@@ -986,7 +986,6 @@ impl<'r> HerdrApi<'r> {
             require_endpoint()?;
         }
 
-        let started = Instant::now();
         let first = self.request_socket(&name, &payload);
         let socket_error = match first {
             Ok(result) => {
@@ -1009,6 +1008,7 @@ impl<'r> HerdrApi<'r> {
         // If request bytes may have reached the wire and the method is not
         // replay-safe, the outcome is indeterminate. Do not resend, do not CLI.
         let bytes_maybe_sent = socket_error.stage == ErrorStage::AfterSend;
+        let mut is_timeout = socket_error.message == NO_ANSWER;
         let mut socket_error_msg = socket_error.message;
 
         if bytes_maybe_sent && !replay_safe {
@@ -1020,7 +1020,6 @@ impl<'r> HerdrApi<'r> {
         // Only a replay-safe read gets here with `bytes_maybe_sent`. Ask once
         // more, but not a Herdr that is silent. An injected client is never
         // reconnected.
-        let is_timeout = bytes_maybe_sent && started.elapsed() >= self.timeout;
         if bytes_maybe_sent && !is_timeout && self.client.is_none() {
             match self.request_socket(&name, &payload) {
                 Ok(result) => {
@@ -1033,7 +1032,10 @@ impl<'r> HerdrApi<'r> {
                     })
                 }
                 Err(e) if e.stage == ErrorStage::Remote => return Err(ApiError::new(e.message)),
-                Err(e) => socket_error_msg = e.message,
+                Err(e) => {
+                    is_timeout = e.message == NO_ANSWER;
+                    socket_error_msg = e.message;
+                }
             }
         }
 

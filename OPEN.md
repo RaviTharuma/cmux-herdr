@@ -62,6 +62,11 @@ Cross-links: PR and issue reference each other; both point back here as the fall
    and remirrors cmux viewers on topology or interval. Native PR7 feeds
    `%output`-style bytes into Ghostty; the plugin still polls `pane.read`.
 
+   When Herdr does not answer, `watch` and the viewers wait and go on later. They
+   cannot tell the last closed pane from a Herdr that lost its session, so that one
+   viewer stays. Programs in the panes do not survive a Herdr restart. After a restart
+   of cmux the tabs are there without their viewers; nothing starts them again yet.
+
 3. **Live apply runs in the plugin; Ghostty panels are still native.**
    `src/live.rs` is the ssh-tmux apply machine (makePanel, output, drag,
    focus, size, attach/restore). Surfaces are in-memory until native

@@ -24,7 +24,7 @@ Cargo checks: `cargo fmt --check`, `cargo clippy -- -D warnings`, and
 ## Live check
 
 `e2e/live.sh [path/to/cmux-herdr]` runs the plugin against a real Herdr. It needs
-`herdr` and `python3`, takes about three minutes and skips with a message when one
+`herdr` and `python3`, takes about four minutes and skips with a message when one
 is missing.
 
 - It starts two Herdr servers of its own under `/tmp` and removes them at the end.
@@ -32,8 +32,9 @@ is missing.
 - cmux is the strict fake from the test suite. A pass says nothing about the cmux
   app.
 - It checks the event subscription, one reaction each to a rename, a split and a
-  close, a Herdr restart, a marker that reaches only the selected pane, a lost
-  answer that is not sent again, an unknown session, an emoji paste, an agent
+  close, a Herdr restart, a marker that reaches only the selected pane, a viewer that
+  outlives a stopped, a killed and a frozen Herdr without running what was typed
+  meanwhile, a viewer that ends with its pane, a lost answer that is not sent again, an unknown session, an emoji paste, an agent
   rename and the terminal mode.
 - It prints a PASS/FAIL table and writes it to `target/live-e2e.txt`
   (`CMUX_HERDR_LIVE_REPORT` names another file). The table has no path or host name.

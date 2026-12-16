@@ -3003,6 +3003,10 @@ fn watch_sync_pills(m: &ArgMatches) -> Result<(), String> {
 }
 
 fn watch_project(m: &ArgMatches) -> Result<(), String> {
+    // A Herdr that hangs has already held this turn up once.
+    if WATCH_STOP.load(Ordering::Relaxed) {
+        return Ok(());
+    }
     if !b(m, "mirror") && !tmux_parity(m) {
         return watch_sync_pills(m);
     }
@@ -3227,6 +3231,10 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
                     (Vec::new(), false)
                 };
                 let lost = stream.leave_replaced_server() || lost;
+                if lost && find_named_herdr().is_err() {
+                    // The next turn says so and waits.
+                    return Ok(());
+                }
                 let is_due = live_host.is_some()
                     && pump.is_some()
                     && last_resync.is_none_or(|last| last.elapsed() >= periodic_resync);

@@ -53,7 +53,8 @@ cmux-herdr status
 - Pretty inner topology: `cmux-herdr tree`
 - Mirror agents into outer sidebar: `cmux-herdr sync` or `cmux-herdr watch`
 - Project Herdr tabs/panes into real cmux tabs/splits: `cmux-herdr watch` (product path) or `cmux-herdr mirror` (one-shot / current tab)
-- Follow one pane in this terminal: `cmux-herdr attach-pane <pane_id>`
+- Follow one pane in this terminal: `cmux-herdr attach-pane <pane_id>`. It waits when
+  Herdr is away and drops what is typed meanwhile; it ends only when the pane is gone
 - Keep deep mirror live: `cmux-herdr watch` (defaults to pane projection; `--pills-only` skips it)
 - Compact agent list: `cmux-herdr agents`
 - Focus helpers: `focus-workspace`, `focus-tab`, `focus-pane`, `focus-agent`

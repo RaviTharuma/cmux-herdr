@@ -62,6 +62,18 @@ modified, isolated copy of cmux 0.65.2, not with the untouched app.
   another server.
 - The Dock actions of `rail` run as they are written.
 
+### Changed
+
+- A viewer no longer ends when Herdr stops, crashes or hangs, so cmux keeps the tab.
+  It says once that it is offline, throws away everything typed until Herdr is back,
+  and goes on with the same pane. It says so when a new program runs there. It ends
+  only when Herdr lists other panes but not this one, or when you leave.
+- `watch` waits for Herdr in the same way, with one line for each outage, and can be
+  started before Herdr. It notices a Herdr that hangs and one that was replaced at
+  the same socket path.
+- A snapshot that failed, has no panes or lacks their tabs closes no tab and clears no
+  pill.
+
 ### Added
 
 - `doctor` shows whether `watch` receives Herdr events or polls, the last refusal

@@ -3,7 +3,11 @@
 Locked choices for this repository, newest first.
 
 ```toon
-decisions[21]{date,choice,why}:
+decisions[25]{date,choice,why}:
+  2026-12-16,A viewer ends only when Herdr lists other panes but not its own,cmux closes the tab of a viewer that ends; a lost link proves nothing about the pane
+  2026-12-16,Keys typed while Herdr is away are dropped and never kept for later,A command that was typed blind can hit a new program
+  2026-12-16,A viewer looks up terminal_id before every send,"Herdr restarts in about 0.1 s, between two polls, and reuses pane ids after a crash; the price is a second round trip per send"
+  2026-12-16,watch asks with ping before each turn instead of handling every failed call,One place decides that Herdr is away and nothing is projected from half an answer
   2026-12-16,"Viewers close after a read without panes only when Herdr also lists no tabs and no workspaces, and a later run finds the same","Every Herdr tab has a pane, so tabs without panes are a failed read; one wrong read would close every viewer"
   2026-12-16,No fallback for pane.focus and key arrays and format ansi,The API schemas of Herdr 0.8.0 and 0.8.2 have all three and every method the plugin may call
   2026-12-16,No extra probe for resize-pane and reorder-surface and focus-panel and list-panels,All checked cmux releases from 0.62.0 to 0.65.2 have them and older ones already fail the existing probe

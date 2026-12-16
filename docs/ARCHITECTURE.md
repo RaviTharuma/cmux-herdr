@@ -87,6 +87,26 @@ sends such a request again. The `herdr` command line is a fallback only while th
 socket gives no connection, and a key goes out as a terminal sequence only after
 Herdr refused its name.
 
+### When Herdr does not answer
+
+`watch` sends one `ping` with a limit of 5 seconds before each turn. Without an answer
+it skips the turn, keeps its writer lease alive and tries again after 0.5 to 5 seconds.
+The return always means a new subscription, then a snapshot, then a reconcile. It also
+leaves a stream whose socket file was replaced (device, inode and time).
+
+A viewer (`attach_pane_loop` in `src/mirror.rs`) uses only the socket it was given. Each
+answer about a pane is one of three:
+
+- **Here**, with the `terminal_id`. It is checked again before every send, because Herdr
+  restarts faster than the viewer polls and can give a pane id to another program.
+- **Gone**: `pane_not_found`, and `pane.list` names other panes but not this one.
+- **No proof**: everything else, also an empty list. The viewer waits. A thread asks
+  Herdr, so the viewer can read and drop keys all the time.
+
+`bridge::fetch_snapshot` refuses a snapshot without its panes or their tabs. An empty
+pane list is valid there, but `mirror`, the pills and the association cache remove
+nothing because of it.
+
 ## Runtime data (stays on your machine)
 
 Default directory: `$XDG_STATE_HOME/cmux-herdr/`
