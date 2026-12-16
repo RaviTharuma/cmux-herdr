@@ -2009,12 +2009,8 @@ pub fn sync_focus_from_cmux(
         return Ok(());
     }
     let mut api = bridge::herdr_api();
-    bridge::herdr_rpc(
-        &mut api,
-        "agent.focus",
-        json!({"target": pane_id, "pane_id": pane_id}),
-    )
-    .map_err(|error| MirrorError(error.to_string()))?;
+    bridge::herdr_rpc(&mut api, "pane.focus", json!({"pane_id": pane_id}))
+        .map_err(|error| MirrorError(error.to_string()))?;
     for (other_id, entry) in entries.iter_mut() {
         if let Some(entry) = entry.as_object_mut() {
             entry.insert("focused".into(), json!(other_id == &pane_id));
@@ -2433,7 +2429,7 @@ pub fn send_pane_named_key(pane_id: &str, name: &str) -> Result<Value, MirrorErr
         if bridge::herdr_rpc(
             &mut api,
             "pane.send_keys",
-            json!({"pane_id": pane_id, "keys": key, "key": key}),
+            json!({"pane_id": pane_id, "keys": [key]}),
         )
         .is_ok()
         {
@@ -2451,27 +2447,12 @@ pub fn send_pane_named_key(pane_id: &str, name: &str) -> Result<Value, MirrorErr
 }
 
 pub fn read_pane_text(pane_id: &str, lines: i64, ansi: bool) -> Result<String, MirrorError> {
-    let mut params = json!({"pane_id": pane_id, "source": "recent", "lines": lines});
-    if ansi {
-        params["ansi"] = json!(true);
-    }
+    let params = json!({"pane_id": pane_id, "source": "recent", "lines": lines,
+        "format": if ansi { "ansi" } else { "text" }});
     let mut api = bridge::herdr_api();
-    if let Ok(payload) = bridge::herdr_rpc(&mut api, "pane.read", params.clone()) {
-        let text = extract_read_text(&payload);
-        if !text.is_empty() {
-            return Ok(text);
-        }
-    }
-    if ansi {
-        params.as_object_mut().unwrap().remove("ansi");
-        params["source"] = json!("recent-unwrapped");
-        let mut api = bridge::herdr_api();
-        if let Ok(payload) = bridge::herdr_rpc(&mut api, "pane.read", params) {
-            let text = extract_read_text(&payload);
-            if !text.is_empty() {
-                return Ok(text);
-            }
-        }
+    // An empty text is a blank pane, not a failed read.
+    if let Ok(payload) = bridge::herdr_rpc(&mut api, "pane.read", params) {
+        return Ok(extract_read_text(&payload));
     }
     let lines_text = lines.to_string();
     let mut attempts = Vec::new();

@@ -67,7 +67,13 @@ impl CliRunner for ProcessCliRunner {
         owned.push(herdr);
         owned.extend(argv.iter().cloned());
         let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
-        let proc = bridge::run_cmd(&refs, API_TIMEOUT, None)
+        let wait = argv
+            .iter()
+            .skip_while(|arg| *arg != "--timeout")
+            .nth(1)
+            .and_then(|millis| millis.parse().ok())
+            .unwrap_or(0);
+        let proc = bridge::run_cmd(&refs, API_TIMEOUT + Duration::from_millis(wait), None)
             .map_err(|error| ApiError(format!("failed to run herdr: {error}")))?;
         if proc.returncode != 0 {
             let detail = if !proc.stderr.trim().is_empty() {
@@ -218,7 +224,7 @@ pub fn build_parser() -> Command {
         .about("Focus herdr tab by id or label")
         .arg(str_arg("target").required(true));
     let focus_pane = Command::new("focus-pane")
-        .about("Focus herdr pane by id (via herdr agent focus; no zoom fallback)")
+        .about("Focus herdr pane by id (pane.focus; works for agents and plain shells)")
         .arg(str_arg("pane_id").required(true));
     let focus_workspace = Command::new("focus-workspace")
         .about("Focus herdr workspace by id")
@@ -500,6 +506,8 @@ pub fn build_parser() -> Command {
     let release_agent = Command::new("release-agent")
         .about("Release agent on a pane (pane.release_agent; Herdr-only)")
         .arg(str_arg("pane_id").required(true))
+        .arg(opt("source").help("Release only the claim of this source (default: every claim)"))
+        .arg(opt("agent").help("Agent label of that claim (default: the pane's agent)"))
         .arg(json_flag());
     let clear_agent_authority = Command::new("clear-agent-authority")
         .about("Clear pane agent authority (pane.clear_agent_authority)")
@@ -711,11 +719,16 @@ fn generic_dispatch(name: &str, m: &ArgMatches) -> Option<i32> {
         }
         "move-tab" => {
             let id = s(m, "tab_id").unwrap();
-            insert_str(&mut p, "tab_id", Some(id));
-            if let Some(i) = m.get_one::<i64>("index") {
-                p.insert("index".into(), json!(i));
+            let Some(index) = m.get_one::<i64>("index") else {
+                return Some(die("move-tab: pass --index N"));
+            };
+            if s(m, "workspace").is_some_and(|ws| !id.starts_with(&format!("{ws}:"))) {
+                return Some(die(
+                    "move-tab: Herdr moves a tab only inside its workspace; drop --workspace",
+                ));
             }
-            insert_str(&mut p, "workspace_id", s(m, "workspace"));
+            insert_str(&mut p, "tab_id", Some(id));
+            p.insert("insert_index".into(), json!(index));
             ("tab.move", Some(format!("moved tab {id}")))
         }
         "rename-pane" => {
@@ -726,9 +739,8 @@ fn generic_dispatch(name: &str, m: &ArgMatches) -> Option<i32> {
         }
         "rename-agent" => {
             let target = s(m, "target").unwrap();
-            insert_str(&mut p, "pane_id", Some(target));
             insert_str(&mut p, "target", Some(target));
-            insert_str(&mut p, "label", s(m, "label"));
+            insert_str(&mut p, "name", s(m, "label"));
             ("agent.rename", Some(format!("renamed agent {target}")))
         }
         "notify" => {
@@ -739,18 +751,12 @@ fn generic_dispatch(name: &str, m: &ArgMatches) -> Option<i32> {
         "agent-explain" => {
             let target = s(m, "target").unwrap();
             insert_str(&mut p, "target", Some(target));
-            insert_str(&mut p, "pane_id", Some(target));
             ("agent.explain", Some(format!("explain {target}")))
         }
         "process-info" => {
             let id = s(m, "pane_id").unwrap();
             insert_str(&mut p, "pane_id", Some(id));
             ("pane.process_info", Some(format!("process {id}")))
-        }
-        "release-agent" => {
-            let id = s(m, "pane_id").unwrap();
-            insert_str(&mut p, "pane_id", Some(id));
-            ("pane.release_agent", Some(format!("released agent {id}")))
         }
         "clear-agent-authority" => {
             let id = s(m, "pane_id").unwrap();
@@ -773,6 +779,7 @@ fn dispatch(name: &str, m: &ArgMatches) -> i32 {
         "api" => cmd_api(m),
         "set-ratio" => cmd_set_ratio(m),
         "move-pane" => cmd_move_pane(m),
+        "release-agent" => cmd_release_agent(m),
         "start-agent" => cmd_start_agent(m),
         "wait-output" => cmd_wait_output(m),
         "agent-prompt" => cmd_agent_prompt(m),
@@ -873,15 +880,23 @@ fn cmd_api(m: &ArgMatches) -> i32 {
     run_api(m, method, params, None)
 }
 fn cmd_set_ratio(m: &ArgMatches) -> i32 {
-    let path = match s(m, "path") {
-        None => json!([]),
-        Some(raw) => match serde_json::from_str::<Value>(raw) {
-            Ok(v @ Value::Array(_)) => v,
-            Ok(_) => return die("--path must be a JSON array of hop indexes"),
-            Err(e) => return die(format!("invalid --path JSON: {e}")),
-        },
+    // One hop per split on the way: 0 or false is the first child.
+    let path: Vec<bool> = match s(m, "path").map(serde_json::from_str::<Value>) {
+        None => Vec::new(),
+        Some(Ok(Value::Array(hops))) => {
+            let sides = hops
+                .iter()
+                .map(|hop| hop.as_bool().or(hop.as_u64().map(|n| n != 0)));
+            match sides.collect() {
+                Some(path) => path,
+                None => return die("--path hops must be 0 or 1"),
+            }
+        }
+        Some(Ok(_)) => return die("--path must be a JSON array of hop indexes"),
+        Some(Err(e)) => return die(format!("invalid --path JSON: {e}")),
     };
-    let mut p = json!({"ratio":*m.get_one::<f64>("ratio").unwrap(),"path":path});
+    let ratio = m.get_one::<f64>("ratio").unwrap().clamp(0.1, 0.9);
+    let mut p = json!({"ratio":ratio,"path":path});
     if let Some(tab) = s(m, "tab") {
         p["tab_id"] = json!(tab)
     }
@@ -916,11 +931,40 @@ fn cmd_move_pane(m: &ArgMatches) -> i32 {
         Some(format!("moved {id}")),
     )
 }
+fn cmd_release_agent(m: &ArgMatches) -> i32 {
+    let id = s(m, "pane_id").unwrap();
+    let line = Some(format!("released agent {id}"));
+    // Herdr ignores a release from a source that has no claim on the pane.
+    let Some(source) = s(m, "source") else {
+        return run_api(
+            m,
+            "pane.clear_agent_authority",
+            json!({"pane_id": id}),
+            line,
+        );
+    };
+    let agent = match s(m, "agent") {
+        Some(agent) => agent.to_string(),
+        None => match call_api("pane.get", json!({"pane_id": id})) {
+            Ok(outcome) => match outcome.result["pane"]["agent"].as_str() {
+                Some(agent) => agent.to_string(),
+                None => return die(format!("pane {id} has no agent")),
+            },
+            Err(error) => return die(error),
+        },
+    };
+    run_api(
+        m,
+        "pane.release_agent",
+        json!({"pane_id": id, "source": source, "agent": agent}),
+        line,
+    )
+}
 fn cmd_start_agent(m: &ArgMatches) -> i32 {
     let Some(kind) = s(m, "kind").or_else(|| s(m, "agent")) else {
         return die("start-agent: --kind is required (Herdr agent kind, e.g. codex)");
     };
-    let mut p = json!({"name":s(m,"name").unwrap(),"kind":kind,"pane_id":s(m,"pane").unwrap(),"target":s(m,"pane").unwrap()});
+    let mut p = json!({"name":s(m,"name").unwrap(),"kind":kind,"pane_id":s(m,"pane").unwrap()});
     if let Some(t) = timeout_ms(m) {
         p["timeout_ms"] = json!(t)
     }
@@ -936,18 +980,14 @@ fn cmd_start_agent(m: &ArgMatches) -> i32 {
     )
 }
 fn cmd_wait_output(m: &ArgMatches) -> i32 {
-    let literal = s(m, "match").or_else(|| s(m, "pattern"));
-    let regex = s(m, "regex");
-    if literal.is_none() && regex.is_none() {
+    let condition = if let Some(regex) = s(m, "regex") {
+        json!({"type": "regex", "value": regex})
+    } else if let Some(literal) = s(m, "match").or_else(|| s(m, "pattern")) {
+        json!({"type": "substring", "value": literal})
+    } else {
         return die("wait-output: pass --match TEXT or --regex PATTERN");
     };
-    let mut p = json!({"pane_id":s(m,"pane_id").unwrap()});
-    if let Some(r) = regex {
-        p["regex"] = json!(r)
-    } else {
-        p["pattern"] = json!(literal.unwrap());
-        p["match"] = json!(literal.unwrap())
-    }
+    let mut p = json!({"pane_id":s(m,"pane_id").unwrap(),"source":"recent","match":condition});
     if let Some(t) = timeout_ms(m) {
         p["timeout_ms"] = json!(t)
     }
@@ -960,37 +1000,26 @@ fn cmd_wait_output(m: &ArgMatches) -> i32 {
 }
 fn cmd_agent_prompt(m: &ArgMatches) -> i32 {
     let target = s(m, "target").unwrap();
-    let mut p = json!({"target":target,"pane_id":target,"prompt":strings(m,"prompt").join(" ")});
-    let t = timeout_ms(m);
+    let mut p = json!({"target":target,"text":strings(m,"prompt").join(" ")});
     if b(m, "wait") || s(m, "until").is_some() {
-        let mut w = Map::new();
-        if let Some(u) = s(m, "until") {
-            w.insert("until".into(), json!(u));
-            p["until"] = json!(u)
-        }
-        if let Some(ms) = t {
-            w.insert("timeout_ms".into(), json!(ms));
-        }
-        p["wait"] = if w.is_empty() {
-            Value::Bool(true)
-        } else {
-            Value::Object(w)
-        }
-    }
-    if let Some(ms) = t {
-        p["timeout_ms"] = json!(ms)
+        p["wait"] = json!({});
+        add_wait_options(m, &mut p["wait"]);
     }
     run_api(m, "agent.prompt", p, Some(format!("prompted {target}")))
 }
+/// `--until` takes one state or several separated by commas.
+fn add_wait_options(m: &ArgMatches, params: &mut Value) {
+    if let Some(until) = s(m, "until") {
+        params["until"] = until.split(',').map(str::trim).collect();
+    }
+    if let Some(timeout) = timeout_ms(m) {
+        params["timeout_ms"] = json!(timeout);
+    }
+}
 fn cmd_agent_wait(m: &ArgMatches) -> i32 {
     let target = s(m, "target").unwrap();
-    let mut p = json!({"target":target,"pane_id":target});
-    if let Some(u) = s(m, "until") {
-        p["until"] = json!(u)
-    }
-    if let Some(t) = timeout_ms(m) {
-        p["timeout_ms"] = json!(t)
-    }
+    let mut p = json!({"target":target});
+    add_wait_options(m, &mut p);
     run_api(
         m,
         "agent.wait",
@@ -1002,25 +1031,29 @@ fn cmd_agent_wait(m: &ArgMatches) -> i32 {
     )
 }
 fn cmd_agent_view(m: &ArgMatches) -> i32 {
-    let target = s(m, "target").unwrap();
-    let mut p = json!({"target":target,"pane_id":target});
+    // Herdr keeps one view per source, so the target names that source.
+    let source = s(m, "target").unwrap();
     if b(m, "clear") {
         return run_api(
             m,
             "agent.view.clear",
-            p,
-            Some(format!("cleared view {target}")),
+            json!({"source": source}),
+            Some(format!("cleared view {source}")),
         );
     }
     let Some(view) = s(m, "view") else {
         return die("agent-view: pass VIEW or --clear");
     };
-    p["view"] = json!(view);
+    let mut p = match serde_json::from_str(view) {
+        Ok(fields @ Value::Object(_)) => fields,
+        _ => json!({"label": view}),
+    };
+    p["source"] = json!(source);
     run_api(
         m,
         "agent.view.set",
         p,
-        Some(format!("view {target}={view}")),
+        Some(format!("view {source}={view}")),
     )
 }
 fn cmd_window_title(m: &ArgMatches) -> i32 {
@@ -1047,7 +1080,12 @@ fn cmd_layout_apply(m: &ArgMatches) -> i32 {
         Ok(v) => v,
         Err(e) => return die(format!("invalid --tree JSON: {e}")),
     };
-    let mut p = json!({"layout":tree,"tree":tree});
+    // Also take what `layout` and `layout --json` print.
+    let root = ["/result/layout/root", "/layout/root", "/root"]
+        .iter()
+        .find_map(|place| tree.pointer(place))
+        .unwrap_or(&tree);
+    let mut p = json!({"root": root});
     if let Some(tab) = s(m, "tab") {
         p["tab_id"] = json!(tab)
     }
@@ -1070,6 +1108,24 @@ fn cmd_manifests(m: &ArgMatches) -> i32 {
         )
     }
 }
+fn absolute_path(path: &str) -> String {
+    std::path::absolute(path)
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| path.into())
+}
+/// Herdr removes a worktree by the workspace that shows it.
+fn find_worktree_workspace(path: &str) -> Result<String, String> {
+    let outcome =
+        call_api("worktree.list", json!({"cwd": path})).map_err(|error| error.to_string())?;
+    outcome.result["worktrees"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|worktree| worktree["path"] == path)
+        .and_then(|worktree| worktree["open_workspace_id"].as_str())
+        .map(str::to_string)
+        .ok_or_else(|| format!("worktree {path} is not open in Herdr; run: worktree open {path}"))
+}
 fn cmd_worktree(m: &ArgMatches) -> i32 {
     let action = s(m, "action").unwrap();
     let (method, p, line) = match action {
@@ -1077,10 +1133,10 @@ fn cmd_worktree(m: &ArgMatches) -> i32 {
         "create" => {
             let mut p = json!({});
             if let Some(v) = s(m, "path") {
-                p["path"] = json!(v)
+                p["path"] = json!(absolute_path(v))
             }
             if let Some(v) = s(m, "name") {
-                p["name"] = json!(v)
+                p["branch"] = json!(v)
             }
             ("worktree.create", p, "created worktree".into())
         }
@@ -1088,22 +1144,26 @@ fn cmd_worktree(m: &ArgMatches) -> i32 {
             let Some(t) = s(m, "target") else {
                 return die(format!("worktree {action}: pass TARGET id/path"));
             };
-            (
-                if action == "open" {
-                    "worktree.open"
-                } else {
-                    "worktree.remove"
-                },
-                json!({"id":t,"path":t}),
-                format!(
-                    "{} worktree {t}",
-                    if action == "open" {
-                        "opened"
-                    } else {
-                        "removed"
-                    }
-                ),
-            )
+            let path = t.contains('/').then(|| absolute_path(t));
+            if action == "open" {
+                // The path also tells Herdr which repository is meant.
+                let p = path.map_or_else(
+                    || json!({"branch": t}),
+                    |path| json!({"path": path, "cwd": path}),
+                );
+                ("worktree.open", p, format!("opened worktree {t}"))
+            } else {
+                let workspace = match path.map(|path| find_worktree_workspace(&path)) {
+                    None => t.to_string(),
+                    Some(Ok(workspace)) => workspace,
+                    Some(Err(error)) => return die(error),
+                };
+                (
+                    "worktree.remove",
+                    json!({"workspace_id": workspace}),
+                    format!("removed worktree {t}"),
+                )
+            }
         }
         _ => unreachable!(),
     };
@@ -1111,23 +1171,45 @@ fn cmd_worktree(m: &ArgMatches) -> i32 {
 }
 fn cmd_workspace_move(m: &ArgMatches) -> i32 {
     let id = s(m, "workspace_id").unwrap();
-    let (method, mut p, line) = if let Some(block) = s(m, "block") {
-        (
-            "workspace.move_block",
-            json!({"workspace_id":id,"block":block}),
-            format!("moved block {id}"),
-        )
-    } else {
-        (
+    let index = m.get_one::<i64>("index");
+    let Some(block) = s(m, "block") else {
+        let Some(index) = index else {
+            return die("workspace-move: pass --index N");
+        };
+        return run_api(
+            m,
             "workspace.move",
-            json!({"workspace_id":id}),
-            format!("moved workspace {id}"),
-        )
+            json!({"workspace_id": id, "insert_index": index}),
+            Some(format!("moved workspace {id}")),
+        );
     };
-    if let Some(i) = m.get_one::<i64>("index") {
-        p["index"] = json!(i)
+    // `--block` names the workspaces that move along, separated by commas.
+    let moved: Vec<&str> = std::iter::once(id)
+        .chain(block.split(',').map(str::trim))
+        .collect();
+    let mut p = json!({"workspace_ids": moved});
+    if let Some(index) = index {
+        let outcome = match call_api("workspace.list", json!({})) {
+            Ok(outcome) => outcome,
+            Err(error) => return die(error),
+        };
+        let before = outcome.result["workspaces"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|workspace| workspace["workspace_id"].as_str())
+            .filter(|workspace| !moved.contains(workspace))
+            .nth(usize::try_from(*index).unwrap_or(0));
+        if let Some(before) = before {
+            p["before_workspace_id"] = json!(before);
+        }
     }
-    run_api(m, method, p, Some(line))
+    run_api(
+        m,
+        "workspace.move_block",
+        p,
+        Some(format!("moved block {id}")),
+    )
 }
 
 fn cmd_close_pane(m: &ArgMatches) -> i32 {
@@ -1223,19 +1305,11 @@ fn cmd_focus_target(m: &ArgMatches, kind: &str) -> i32 {
         }
         "pane" => {
             let value = s(m, "pane_id").unwrap();
-            (
-                value,
-                "agent.focus",
-                json!({"target":value,"pane_id":value}),
-            )
+            (value, "pane.focus", json!({"pane_id":value}))
         }
         _ => {
             let value = s(m, "target").unwrap();
-            (
-                value,
-                "agent.focus",
-                json!({"target":value,"pane_id":value}),
-            )
+            (value, "agent.focus", json!({"target":value}))
         }
     };
     match call_api(method, params) {
@@ -2706,12 +2780,7 @@ fn cmd_send_key(m: &ArgMatches) -> i32 {
         return die(format!("unknown key name: {name}"));
     };
     if let Some(key) = input.key.as_deref() {
-        if call_api(
-            "pane.send_keys",
-            json!({"pane_id":pane,"keys":key,"key":key}),
-        )
-        .is_ok()
-        {
+        if call_api("pane.send_keys", json!({"pane_id":pane,"keys":[key]})).is_ok() {
             println!("sent {key} to {pane} via send_keys");
             return 0;
         }

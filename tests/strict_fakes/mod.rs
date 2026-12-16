@@ -37,6 +37,7 @@ struct HerdrState {
     subscription_error: Option<(String, String)>,
     /// A pane that closed after `pane.list` and before `events.subscribe`.
     forgotten_pane: Option<String>,
+    reply_delay: Duration,
     /// Herdr 0.8.x answers an unreadable request with an empty id.
     empty_error_ids: bool,
 }
@@ -59,6 +60,7 @@ impl FakeHerdr {
             subscribers: Vec::new(),
             subscription_error: None,
             forgotten_pane: None,
+            reply_delay: Duration::ZERO,
             empty_error_ids: false,
         }));
         let stop = Arc::new(AtomicBool::new(false));
@@ -97,6 +99,10 @@ impl FakeHerdr {
 
     pub fn forget_pane_in_subscriptions(&self, pane_id: &str) {
         self.state().forgotten_pane = Some(pane_id.to_string());
+    }
+
+    pub fn delay_replies(&self, delay: Duration) {
+        self.state().reply_delay = delay;
     }
 
     pub fn use_empty_error_ids(&self) {
@@ -195,6 +201,8 @@ fn answer_one_request(mut stream: UnixStream, state: &Mutex<HerdrState>) {
         return;
     }
     let request: Value = serde_json::from_str(&line).unwrap();
+    let delay = state.lock().unwrap().reply_delay;
+    thread::sleep(delay);
     let method = request["method"].as_str().unwrap_or_default().to_string();
     let params = &request["params"];
     let mut state = state.lock().unwrap();
@@ -270,6 +278,9 @@ fn reply_to(method: &str, params: &Value, state: &HerdrState) -> Reply {
         "tab.list" => Ok(json!({"type": "tab_list", "tabs": state.snapshot["tabs"]})),
         "workspace.list" => {
             Ok(json!({"type": "workspace_list", "workspaces": state.snapshot["workspaces"]}))
+        }
+        "worktree.list" => {
+            Ok(json!({"type": "worktree_list", "worktrees": state.snapshot["worktrees"]}))
         }
         "pane.get" | "pane.focus" => find_pane(state, pane_id)
             .map(|pane| json!({"type": "pane_info", "pane": pane}))

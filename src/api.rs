@@ -92,6 +92,7 @@ const ALLOWED_METHODS: &[&str] = &[
     "pane.process_info",
     "pane.neighbor",
     "pane.edges",
+    "pane.focus",
     "pane.focus_direction",
     "pane.resize",
     "pane.list",
@@ -278,6 +279,32 @@ fn s_or(params: &Value, a: &str, b: &str) -> String {
     }
 }
 
+/// A string, or each string of an array. Herdr wants arrays for `keys` and
+/// `until`; `api --params` may still carry a single string.
+fn words(value: Option<&Value>) -> Vec<String> {
+    match value {
+        Some(Value::Array(items)) => items.iter().map(|item| str_of(Some(item))).collect(),
+        other => Some(str_of(other))
+            .filter(|word| !word.is_empty())
+            .into_iter()
+            .collect(),
+    }
+}
+
+/// The time a waiting method may need beyond a normal request. Without a
+/// `timeout_ms` Herdr waits until the condition is true.
+fn wait_time(method: &str, params: &Value) -> Duration {
+    const WITHOUT_LIMIT: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+    let options = match method {
+        "pane.wait_for_output" | "agent.wait" => params,
+        "agent.prompt" if params["wait"].is_object() => &params["wait"],
+        _ => return Duration::ZERO,
+    };
+    options["timeout_ms"]
+        .as_u64()
+        .map_or(WITHOUT_LIMIT, Duration::from_millis)
+}
+
 /// Render a numeric/JSON param as Python's `str(x)` would for argv (used for
 /// `--ratio`, `--amount`, `--index`, `--lines`). Integers drop the `.0`.
 fn num_str(v: &Value) -> String {
@@ -407,6 +434,10 @@ pub fn build_cli_argv(method: &str, params: &Value) -> Option<Vec<String>> {
     if method == "pane.get" && !pane.is_empty() {
         return v(&["pane", "get", &pane]);
     }
+    if method == "pane.focus" && !pane.is_empty() {
+        // `herdr pane focus` only takes a direction; this focuses agent panes.
+        return Some(vec!["agent".into(), "focus".into(), pane]);
+    }
     if method == "pane.focus_direction" && !direction.is_empty() {
         let mut argv = vec![
             "pane".into(),
@@ -427,7 +458,7 @@ pub fn build_cli_argv(method: &str, params: &Value) -> Option<Vec<String>> {
         if keys.is_empty() {
             return None;
         }
-        return Some(vec!["pane".into(), "send-keys".into(), pane, keys]);
+        return Some([vec!["pane".into(), "send-keys".into(), pane], keys].concat());
     }
     if method == "pane.read" && !pane.is_empty() {
         let mut argv = vec!["pane".into(), "read".into(), pane];
@@ -436,14 +467,15 @@ pub fn build_cli_argv(method: &str, params: &Value) -> Option<Vec<String>> {
             if src.is_empty() {
                 "recent".into()
             } else {
-                src
+                // The socket says `recent_unwrapped`, the CLI `recent-unwrapped`.
+                src.replace('_', "-")
             }
         };
         argv.extend(["--source".into(), source]);
         if let Some(lines) = non_null(params.get("lines")) {
             argv.extend(["--lines".into(), num_str(lines)]);
         }
-        if truthy(params.get("ansi")) {
+        if truthy(params.get("ansi")) || s(params, "format") == "ansi" {
             argv.push("--ansi".into());
         }
         return Some(argv);
@@ -555,17 +587,30 @@ pub fn build_cli_argv(method: &str, params: &Value) -> Option<Vec<String>> {
         argv.extend(cli_pane_target(&pane));
         return Some(argv);
     }
-    if method == "pane.release_agent" && !pane.is_empty() {
-        return Some(vec!["pane".into(), "release-agent".into(), pane]);
-    }
-    if method == "pane.clear_agent_authority" && !pane.is_empty() {
-        return Some(vec!["pane".into(), "clear-agent-authority".into(), pane]);
+    if method == "pane.release_agent" {
+        let (source, agent) = (s(params, "source"), s(params, "agent"));
+        if pane.is_empty() || source.is_empty() || agent.is_empty() {
+            return None;
+        }
+        return v(&[
+            "pane",
+            "release-agent",
+            "--source",
+            &source,
+            "--agent",
+            &agent,
+            &pane,
+        ]);
     }
     if method == "pane.rename" && !pane.is_empty() && !label.is_empty() {
         return Some(vec!["pane".into(), "rename".into(), pane, label]);
     }
     if method == "pane.wait_for_output" && !pane.is_empty() {
-        let mat = {
+        let condition = &params["match"];
+        let value = s(condition, "value");
+        let mat = if condition["type"] == "substring" {
+            value.clone()
+        } else {
             let m = s(params, "pattern");
             if !m.is_empty() {
                 m
@@ -578,7 +623,11 @@ pub fn build_cli_argv(method: &str, params: &Value) -> Option<Vec<String>> {
                 }
             }
         };
-        let regex = s(params, "regex");
+        let regex = if condition["type"] == "regex" {
+            value
+        } else {
+            s(params, "regex")
+        };
         if mat.is_empty() && regex.is_empty() {
             return None;
         }
@@ -614,28 +663,23 @@ pub fn build_cli_argv(method: &str, params: &Value) -> Option<Vec<String>> {
     if method == "agent.prompt" && !pane.is_empty() && !text.is_empty() {
         let mut argv = vec!["agent".into(), "prompt".into(), pane, text];
         let wait = params.get("wait");
-        let mut until = s(params, "until");
-        if let Some(w) = wait.and_then(Value::as_object) {
-            if until.is_empty() {
-                until = str_of(w.get("until"));
-            }
+        let mut until = words(params.get("until"));
+        if until.is_empty() {
+            until = words(wait.and_then(|wait| wait.get("until")));
         }
-        let wants_wait =
-            truthy(wait) || !until.is_empty() || matches!(wait, Some(Value::Bool(true)));
-        if wants_wait {
+        if truthy(wait) || wait.is_some_and(Value::is_object) || !until.is_empty() {
             argv.push("--wait".into());
         }
-        if !until.is_empty() {
-            argv.extend(["--until".into(), until]);
+        for status in until {
+            argv.extend(["--until".into(), status]);
         }
         argv.extend(cli_timeout(params));
         return Some(argv);
     }
     if method == "agent.wait" && !pane.is_empty() {
         let mut argv = vec!["agent".into(), "wait".into(), pane];
-        let until = s(params, "until");
-        if !until.is_empty() {
-            argv.extend(["--until".into(), until]);
+        for status in words(params.get("until")) {
+            argv.extend(["--until".into(), status]);
         }
         argv.extend(cli_timeout(params));
         return Some(argv);
@@ -663,48 +707,14 @@ pub fn build_cli_argv(method: &str, params: &Value) -> Option<Vec<String>> {
         if keys.is_empty() {
             return None;
         }
-        return Some(vec!["agent".into(), "send-keys".into(), pane, keys]);
+        return Some([vec!["agent".into(), "send-keys".into(), pane], keys].concat());
     }
-    if method == "agent.rename" && !pane.is_empty() && !label.is_empty() {
-        return Some(vec!["agent".into(), "rename".into(), pane, label]);
+    if method == "agent.rename" && !pane.is_empty() {
+        let name = s_or(params, "name", "label");
+        return (!name.is_empty()).then(|| vec!["agent".into(), "rename".into(), pane, name]);
     }
     if method == "agent.explain" && !pane.is_empty() {
         return Some(vec!["agent".into(), "explain".into(), pane]);
-    }
-    if method == "agent.view.set" && !pane.is_empty() {
-        let view = s(params, "view");
-        if view.is_empty() {
-            return None;
-        }
-        return Some(vec![
-            "agent".into(),
-            "view".into(),
-            "set".into(),
-            pane,
-            view,
-        ]);
-    }
-    if method == "agent.view.clear" && !pane.is_empty() {
-        return Some(vec!["agent".into(), "view".into(), "clear".into(), pane]);
-    }
-    if method == "client.window_title.set" {
-        let title = s(params, "title");
-        if title.is_empty() {
-            return None;
-        }
-        return Some(vec![
-            "client".into(),
-            "window-title".into(),
-            "set".into(),
-            title,
-        ]);
-    }
-    if method == "client.window_title.clear" {
-        return v(&["client", "window-title", "clear"]);
-    }
-    if method == "layout.apply" {
-        // Layout trees are JSON; prefer socket. No stable CLI tree passthrough.
-        return None;
     }
     if method == "server.agent_manifests" {
         return v(&["server", "agent-manifests"]);
@@ -715,49 +725,18 @@ pub fn build_cli_argv(method: &str, params: &Value) -> Option<Vec<String>> {
     if method == "worktree.list" {
         return v(&["worktree", "list"]);
     }
-    if method == "worktree.create" {
-        let mut argv = vec!["worktree".into(), "create".into()];
-        let path = s(params, "path");
-        let name = s(params, "name");
-        if !path.is_empty() {
-            argv.extend(["--path".into(), path]);
-        }
-        if !name.is_empty() {
-            argv.extend(["--name".into(), name]);
+    if method == "worktree.create" || method == "worktree.open" {
+        let mut argv = vec!["worktree".into(), method["worktree.".len()..].into()];
+        for key in ["cwd", "path", "branch"] {
+            let value = s(params, key);
+            if !value.is_empty() {
+                argv.extend([format!("--{key}"), value]);
+            }
         }
         return Some(argv);
     }
-    if method == "worktree.open" {
-        let target = s_or(params, "id", "path");
-        if target.is_empty() {
-            return None;
-        }
-        return Some(vec!["worktree".into(), "open".into(), target]);
-    }
-    if method == "worktree.remove" {
-        let target = s_or(params, "id", "path");
-        if target.is_empty() {
-            return None;
-        }
-        return Some(vec!["worktree".into(), "remove".into(), target]);
-    }
-    if method == "workspace.move" && !workspace.is_empty() {
-        let mut argv = vec!["workspace".into(), "move".into(), workspace];
-        if let Some(index) = non_null(params.get("index")) {
-            argv.extend(["--index".into(), num_str(index)]);
-        }
-        return Some(argv);
-    }
-    if method == "workspace.move_block" && !workspace.is_empty() {
-        let block = s(params, "block");
-        if block.is_empty() {
-            return None;
-        }
-        let mut argv = vec!["workspace".into(), "move-block".into(), workspace, block];
-        if let Some(index) = non_null(params.get("index")) {
-            argv.extend(["--index".into(), num_str(index)]);
-        }
-        return Some(argv);
+    if method == "worktree.remove" && !workspace.is_empty() {
+        return v(&["worktree", "remove", "--workspace", &workspace]);
     }
     if method == "notification.show" {
         let title = s(params, "title");
@@ -771,20 +750,18 @@ pub fn build_cli_argv(method: &str, params: &Value) -> Option<Vec<String>> {
         }
         return Some(argv);
     }
+    // Herdr has no CLI for the rest: tab.move, workspace.move, agent.view.*,
+    // pane.clear_agent_authority, client.window_title.*, layout.apply.
     None
 }
 
 /// `params.get("keys") or params.get("key") or text`, stripped.
-fn keys_param(params: &Value, text: &str) -> String {
-    let k = s(params, "keys");
-    if !k.is_empty() {
-        return k;
-    }
-    let k = s(params, "key");
-    if !k.is_empty() {
-        return k;
-    }
-    text.to_string()
+fn keys_param(params: &Value, text: &str) -> Vec<String> {
+    [params.get("keys"), params.get("key"), Some(&json!(text))]
+        .map(words)
+        .into_iter()
+        .find(|keys| !keys.is_empty())
+        .unwrap_or_default()
 }
 
 /// `pane.move` argv builder (`cmux_herdr_api.py:305-356`).
@@ -1082,7 +1059,7 @@ impl<'r> HerdrApi<'r> {
         let path = self
             .resolved_socket_path()
             .ok_or_else(|| SocketError::before_send("Herdr socket not available"))?;
-        let mut client = SocketClient::new(path, self.timeout);
+        let mut client = SocketClient::new(path, self.timeout + wait_time(method, params));
         client.connect()?;
         let out = client.request(method, params.clone());
         client.close();
