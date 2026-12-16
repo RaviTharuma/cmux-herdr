@@ -16,8 +16,12 @@ work[6]{order,item,branch,state}:
 
 - Reconnect, Herdr side: the failure cases are tests in `tests/viewer_terminal.rs` and
   `tests/event_stream.rs`, and `e2e/live.sh` repeats a stop, a kill -9 and a freeze with
-  a real Herdr 0.9.5. The same three were run once with viewers in the isolated copy of
-  cmux 0.65.2.
+  a real Herdr. It passed with 0.9.5 on Linux and macOS and with 0.8.2 on Linux. The
+  same three were run with viewers in the isolated copy of cmux 0.65.2. A dead or
+  silent forward and a replaced socket file were only tested with fakes, not over ssh.
+- For step 2: the event stream record that `doctor` reads has the mode `offline`.
+  The sample LaunchAgent still ends when the socket file is missing (`test -e`),
+  although `watch` could wait by itself now.
 - A Herdr that shuts down still answers for a moment, with an error. Only
   `pane_not_found` counts as an answer about a pane.
 - `herdr pane list` against a frozen server waits for more than a minute. Do not fall

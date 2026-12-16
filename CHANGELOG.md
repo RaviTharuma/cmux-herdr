@@ -71,6 +71,12 @@ modified, isolated copy of cmux 0.65.2, not with the untouched app.
 - `watch` waits for Herdr in the same way, with one line for each outage, and can be
   started before Herdr. It notices a Herdr that hangs and one that was replaced at
   the same socket path.
+- `watch` and `attach-pane` also wait when the socket you named does not exist, where
+  they used to exit at once. Check the path when one keeps saying that Herdr does not
+  answer. `doctor` shows the event stream as waiting for Herdr.
+- A request to Herdr has a limit of 8 seconds instead of 15, and a read that got no
+  answer in time is not sent again. A viewer no longer tries the `herdr` command when
+  its socket does not answer.
 - A snapshot that failed, has no panes or lacks their tabs closes no tab and clears no
   pill.
 
