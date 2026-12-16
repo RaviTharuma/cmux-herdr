@@ -45,7 +45,7 @@ cmux-herdr (Rust binary)
         ├── socket + API + state + handoff
         └── mirror / layout / live / lifecycle engines
                     ├── subprocess: `herdr` and `cmux` CLIs
-                    └── Unix socket: Herdr NDJSON RPC (protocol 17)
+                    └── Unix socket: Herdr NDJSON RPC (Herdr 0.8 and 0.9)
 
 ```
 Runtime modules live in `src/*.rs`; `bin/*` only resolves and execs the binary.
@@ -63,6 +63,29 @@ Runtime modules live in `src/*.rs`; `bin/*` only resolves and execs the binary.
 
 Version comes from the `VERSION` file at the repo root.
 `cmux-herdr --version` reads that file.
+
+### Which Herdr server a command uses
+
+`run_from` in `src/cli.rs` settles this before it reads anything:
+
+1. `--socket PATH`, else `HERDR_SOCKET_PATH`. Every socket request and every
+   `herdr` child process of the command then uses that path.
+2. With neither, reads go to Herdr's default session. A change is refused in one
+   place, `HerdrApi::call`. `mirror`, `watch` and `attach-pane` check it before
+   their first read.
+
+A viewer that the plugin opens in cmux runs as
+`/usr/bin/env HERDR_SOCKET_PATH=… cmux-herdr attach-pane <pane_id>`, because a
+cmux surface has no Herdr environment. `--session` chooses a workspace on that
+server; an unknown or ambiguous name is an error.
+
+### When a write fails
+
+`ApiError::is_uncertain` is true when Herdr may have carried the request out:
+the answer was lost, or the `herdr` command ended without a Herdr error. Nothing
+sends such a request again. The `herdr` command line is a fallback only while the
+socket gives no connection, and a key goes out as a terminal sequence only after
+Herdr refused its name.
 
 ## Runtime data (stays on your machine)
 
@@ -95,7 +118,8 @@ if a native cmux build wrote a lease there.
 | `--version` / `--help` / most of `doctor` | Yes | Yes (`doctor` skips LaunchAgent) |
 
 CI runs the hermetic Cargo suite on Ubuntu with fake `herdr`/`cmux` scripts. That
-is enough to catch Rust regressions. Dogfood the product on a Mac.
+is enough to catch Rust regressions. `e2e/live.sh` checks a real Herdr, see
+[README.md](README.md#live-check).
 
 ## Optional extras
 

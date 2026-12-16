@@ -31,18 +31,39 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   `send-key`, `read-pane --ansi` and `set-ratio --path` send the parameters that
   Herdr 0.9.5 expects.
 - `focus-pane` also works on a pane without an agent.
+- Viewers that `mirror` and `watch` open talk to the Herdr server they were opened
+  for. They used to talk to the default server, so with a named Herdr session a
+  viewer could show and type into the wrong pane. A viewer that an older version
+  opened keeps its old command until you close it and mirror again.
+- Text and keys that Herdr did not confirm are not sent a second time. The viewer
+  shows `delivery uncertain`.
+- The viewer sends every key at once instead of a line at a time, and Enter
+  arrives as Enter. Pasted emoji stay intact.
+- On macOS the viewer shows new output without waiting for a key press.
+- The terminal gets its normal mode back after Ctrl-C or an error.
+- An unknown or ambiguous `--session` is an error in `attach`, `restore`,
+  `detach`, `sessions` and `observe`. A wrong `--socket` no longer falls back to
+  another server.
+- The Dock actions of `rail` run as they are written.
 
 ### Added
 
 - `doctor` shows whether `watch` receives Herdr events or polls, the last refusal
   and the last refresh.
 - `release-agent --source` and `--agent`.
+- `--socket PATH` works with every command.
+- `e2e/live.sh` checks the plugin against a real Herdr server of its own.
 
 ### Changed
 
 - With `--all`, the tabs of several Herdr workspaces are now grouped by workspace
   instead of mixed by tab number.
 - `set-ratio` keeps the ratio between 0.1 and 0.9, as Herdr and cmux do.
+- Outside a Herdr pane, a command that changes Herdr needs `--socket` or
+  `HERDR_SOCKET_PATH`. It used to pick the default server. Commands that only read
+  still do.
+- `attach-pane --no-resize` is accepted and has no effect. The viewer never
+  resized the Herdr pane.
 
 ## [0.8.0] - 2026-10-07
 

@@ -95,7 +95,7 @@ Outer cmux still shows one (or few) surfaces hosting herdr; inner topology is wh
 ## Common pitfalls
 
 1. **Wrong workspace for set-status** — nested shells may have stale `CMUX_WORKSPACE_ID`. Prefer `cmux-herdr sync` (auto-resolves via host fingerprint) or pass `--workspace`.
-2. **Missing host fingerprint** — auto sync/watch need `CMUX_SURFACE_ID` + `HERDR_SOCKET_PATH` (optional `HERDR_SERVER_PID`). Without them the CLI errors instead of writing pills to a random outer host.
+2. **Missing host fingerprint** — auto sync/watch need `CMUX_SURFACE_ID` + `HERDR_SOCKET_PATH` (optional `HERDR_SERVER_PID`). Without them the CLI errors instead of writing pills to a random outer host. Outside a Herdr pane, every command that changes Herdr needs `--socket PATH` (or `HERDR_SOCKET_PATH`); it never picks the default server.
 3. **Using cmux to split agent fleets** — that creates outer surfaces; use herdr splits instead.
 4. **Assuming `herdr pane focus <id>`** — directional only; use `herdr agent focus <pane_id>` or `cmux-herdr focus-pane`.
 5. **Looking for tmux sockets** — use `$HERDR_SOCKET_PATH` / `$CMUX_SOCKET_PATH`.

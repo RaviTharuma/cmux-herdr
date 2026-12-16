@@ -14,6 +14,11 @@ work[6]{order,item,branch,state}:
 
 ## Gotchas
 
+- Compatibility part 2 (one named server, no second send, viewer terminal,
+  `e2e/live.sh`) is committed on the same branch. The live check passed on Linux and
+  macOS with Herdr 0.9.5 and the fake cmux. Viewers have not run in the cmux app.
+- A viewer that 0.8.0 opened keeps running with its old command, which names no
+  server. `mirror` keeps it, so it has to be closed once to get the new one.
 - Compatibility part 1 (events, requests, layout, cmux commands) is committed on
   its branch. Its cmux side was run against `tests/fake_cmux.py` and an isolated,
   modified copy of cmux 0.65.2, not against the untouched app.

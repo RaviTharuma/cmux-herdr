@@ -38,9 +38,10 @@ users need neither Python nor a Rust toolchain.
 ## Install
 
 Official install is the cmux plugin manager plus the `cmux-herdr` CLI.
-Native Herdr chrome is roadmap work associated with upstream proposals
+Native Herdr chrome is roadmap work. The upstream proposals
 [#8736](https://github.com/manaflow-ai/cmux/pull/8736) and
-[#10045](https://github.com/manaflow-ai/cmux/pull/10045), not present in the
+[#10045](https://github.com/manaflow-ai/cmux/pull/10045) were closed without a
+merge on 2026-09-24. Native Herdr chrome is not present in the
 audited cmux commit `829c6af45478ef5c2196801824c35f5cb4dc5d69`.
 Native Sidebar issue #75 remains **blocked**, not fixed by v0.8.0.
 This plugin does not copy a custom `herdr` sidebar into `~/.config/cmux/sidebars/`.
@@ -118,6 +119,17 @@ cmux-herdr watch
 
 `watch` is enough. You live in cmux chrome. `--pills-only` writes status
 chips without projecting tabs and panes.
+
+Outside a Herdr pane, name the server yourself:
+
+```bash
+cmux-herdr --socket /path/to/herdr.sock send w1:p1 "hello"
+```
+
+`--socket` works with every command and beats `HERDR_SOCKET_PATH`.
+`herdr status server --json` prints the path. Without either, commands that only
+read use Herdr's default session, and commands that change something stop with an
+error. They do not guess a server.
 
 
 ## Sidebar philosophy (cmux-native)
@@ -298,6 +310,11 @@ are not release guarantees.
 | Focused pane | matching cmux surface |
 | Pane contents | `cmux-herdr attach-pane` follower (`herdr pane read` + `pane send-text`) |
 
+Each viewer carries the socket of its Herdr server in its command. When Herdr
+does not confirm a key or a paste, the viewer shows `delivery uncertain` and does
+not send it again. The viewer does not resize the Herdr pane: long lines wrap when
+the cmux surface is narrower.
+
 Reconcile is idempotent: each pane is keyed `herdr-mirror:<pane_id>`. A second
 `watch` keeps existing surfaces and only creates, renames, or prunes diffs.
 
@@ -337,8 +354,9 @@ install, `cmux-herdr` CLI, `watch` as the live GUI path, and agent skill.
 You can use one or both; they share the idea, not the install.
 
 **Will native cmux nested topology replace this?**
-That roadmap is tracked by [cmux#8737](https://github.com/manaflow-ai/cmux/issues/8737)
-and related proposals. This plugin provides external viewers today. Its lease
+Not soon. The design issue
+[cmux#8737](https://github.com/manaflow-ai/cmux/issues/8737) is closed, and the
+two proposals were closed without a merge. This plugin provides external viewers today. Its lease
 protocol anticipates native cooperation but does not ship a native controller.
 
 **Does it need a cmux PR to work?**
@@ -357,10 +375,10 @@ Design notes live in [docs/upstream/](docs/upstream/README.md).
 | Track | Link |
 |---|---|
 | Community poll | [Discussion #10106](https://github.com/manaflow-ai/cmux/discussions/10106) |
-| Compat dispatcher | [PR #8736](https://github.com/manaflow-ai/cmux/pull/8736) |
-| Nested topology sidebar | [PR #10045](https://github.com/manaflow-ai/cmux/pull/10045) |
+| Compat dispatcher | [PR #8736](https://github.com/manaflow-ai/cmux/pull/8736), closed without a merge |
+| Nested topology sidebar | [PR #10045](https://github.com/manaflow-ai/cmux/pull/10045), closed without a merge |
 | Window-mirror engine | [RaviTharuma/cmux#8](https://github.com/RaviTharuma/cmux/pull/8) |
-| Full design issue | [Issue #8737](https://github.com/manaflow-ai/cmux/issues/8737) |
+| Full design issue | [Issue #8737](https://github.com/manaflow-ai/cmux/issues/8737), closed |
 
 ## Development
 

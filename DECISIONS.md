@@ -3,7 +3,12 @@
 Locked choices for this repository, newest first.
 
 ```toon
-decisions[11]{date,choice,why}:
+decisions[16]{date,choice,why}:
+  2026-12-16,A command that changes Herdr needs a named server; a read may use the default one,A wrong read shows the wrong list; a wrong write lands in live work
+  2026-12-16,A viewer gets its socket through env and not through --socket,The cmux-herdr on PATH can be older than the one that opens the viewer
+  2026-12-16,A write with an unknown outcome is never sent again by any path,Typing a command twice is worse than saying that it is uncertain
+  2026-12-16,The viewer does not resize the Herdr pane,"herdr terminal session control resizes the pane under an open Herdr window, confirms no input and is missing in older Herdr"
+  2026-12-16,The viewer waits with poll and leaves O_NONBLOCK alone,The flag has another value on macOS and also hits the output of the same terminal
   2026-12-16,Tab order is the order of Herdr's tab list,A moved tab keeps its number
   2026-12-16,Use an older cmux command only when cmux does not know the new one,A real failure must be reported and not hidden by the next attempt
   2026-12-16,Build only on calls stock cmux and Herdr already have,"The plugin should feel built in; no cmux fork and no imitation controls"

@@ -112,7 +112,7 @@ SSH ControlMaster, `tmux -CC` parser, `%layout-change` wire format, control-mode
 
 This is the plugin ceiling. Further depth is AppKit, not more Rust.
 
-- No Ghostty PTY theft; `attach-pane` is a second client, like `tmux attach` from another terminal. Reads/sends/resizes now use the same Unix-socket RPC as native SessionHost, then CLI fallback.
+- No Ghostty PTY theft; `attach-pane` is a second client, like `tmux attach` from another terminal. Reads and sends use the same Unix-socket RPC as native SessionHost, then CLI fallback.
 - No true `%output` byte stream; poll `pane.read` + incremental delta when the snapshot extends. Subscribe gaps force a snapshot resync. Timeout ticks paint only (no chrome remirror).
 - No Bonsplit divider-drag → `resize-pane` (the plugin has no Bonsplit owner). Native [RaviTharuma/cmux#17](https://github.com/RaviTharuma/cmux/pull/17) owns that host path.
 - cmux CLI verbs differ across builds; the bridge uses `resize-pane`, `reorder-surface` and `focus-panel`, falls back to older verbs only when cmux does not know these, and records errors.
@@ -148,7 +148,7 @@ cmux-herdr start-agent reviewer --kind codex --pane w2:p3
 cmux-herdr notify "sync complete"
 cmux-herdr send-key <pane_id> C-Up       # encodes to Herdr ctrl+up
 cmux-herdr observe --method pane_surfaces
-cmux-herdr attach-pane <pane_id>         # cbreak + SIGWINCH + ANSI read
+cmux-herdr attach-pane <pane_id>         # key mode + ANSI read
 ```
 
 Safe default remains `mirror` (current tab only, no prune) so casual use does not close extra tabs.
@@ -166,7 +166,7 @@ Agent/worktree/manifest/title verbs that ssh-tmux does not have: see
 
 ### Native size-authority wire (2026-08-19)
 
-Same attach path also claims `size-authority-<fingerprint>` with the `native` sentinel (cleared on detach). Plugin `attach-pane` SIGWINCH handlers call `may_claim_client_size`, which no-ops when native owns the writer lease **or** when the file is `native` / `native:*`. Inspect via `cmux-herdr lease` / `doctor` (`size_authority` check).
+Same attach path also claims `size-authority-<fingerprint>` with the `native` sentinel (cleared on detach). The plugin's `attach-pane` viewer never resizes a Herdr pane, so it does not read this file. Inspect via `cmux-herdr lease` / `doctor` (`size_authority` check).
 
 ### Native lease heartbeat (2026-08-19)
 

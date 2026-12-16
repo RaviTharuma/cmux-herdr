@@ -69,7 +69,7 @@ CI runs the same `./scripts/test.sh` on macOS and Linux.
 | This plugin (`cmux-herdr` CLI, install scripts, docs) | [Issues here](https://github.com/RaviTharuma/cmux-herdr/issues) |
 | Herdr itself | [herdrdev/herdr](https://github.com/herdrdev/herdr) |
 | cmux itself | [manaflow-ai/cmux](https://github.com/manaflow-ai/cmux) |
-| Native nested topology inside cmux | [cmux#8737](https://github.com/manaflow-ai/cmux/issues/8737) and related PRs |
+| Native nested topology inside cmux | [manaflow-ai/cmux](https://github.com/manaflow-ai/cmux); the earlier design issue #8737 is closed |
 
 ## Code layout (short)
 
