@@ -1,0 +1,448 @@
+"""The checks of e2e/live.sh. Run that script, not this file.
+
+Two Herdr servers start in a private directory. Both have a pane with the same
+id. cmux is the strict fake of the test suite, so no cmux app is touched.
+"""
+import fcntl
+import json
+import os
+import platform
+import pty
+import re
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import threading
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+HERDR = shutil.which("herdr")
+# The watch reads everything again after 30 s. What shows up before came by event.
+WATCH_INTERVAL, RESYNC, SOON = "3", 30, 12
+
+
+def default_socket():
+    config = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(config, "herdr", "herdr.sock")
+
+
+# Sockets of servers that people work in. Read before the environment changes.
+FOREIGN = [path for path in (default_socket(), os.environ.get("HERDR_SOCKET_PATH")) if path]
+
+
+def wait_for(condition, limit=SOON):
+    deadline = time.monotonic() + limit
+    while time.monotonic() < deadline:
+        found = condition()
+        if found:
+            return found
+        time.sleep(0.1)
+    return condition()
+
+
+def expect(condition, message):
+    if not condition:
+        raise AssertionError(message)
+
+
+class Server:
+    """A Herdr session of its own, without any window."""
+
+    def __init__(self, home, name):
+        self.name, self.process, self.env = name, None, home.env()
+        status = json.loads(self.cli("status", "server", "--json"))
+        self.socket = status["socket"]
+        inside = os.path.realpath(self.socket).startswith(os.path.realpath(home.path) + os.sep)
+        is_foreign = any(os.path.realpath(self.socket) == os.path.realpath(path) for path in FOREIGN)
+        if is_foreign or not inside or status["running"]:
+            raise SystemExit("REFUSED: Herdr would use a server that this check did not create. Nothing was started.")
+
+    def cli(self, *args):
+        command = [HERDR, "--session", self.name, *args]
+        return subprocess.run(command, env=self.env, capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL).stdout
+
+    def start(self):
+        quiet = subprocess.DEVNULL
+        self.process = subprocess.Popen([HERDR, "--session", self.name, "server"], env=self.env, stdin=quiet, stdout=quiet, stderr=quiet)
+        expect(wait_for(self.answers), "the Herdr server did not start")
+
+    def answers(self):
+        try:
+            return self.call("ping") is not None
+        except OSError:
+            return False
+
+    def stop(self):
+        self.cli("session", "stop", self.name, "--json")
+        if self.process:
+            try:
+                self.process.wait(15)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
+        self.process = None
+
+    def call(self, method, **params):
+        reply = json.loads(exchange(self.socket, json.dumps({"id": "e2e", "method": method, "params": params}).encode() + b"\n"))
+        if "error" in reply:
+            raise AssertionError("%s: %s" % (method, reply["error"]["message"]))
+        return reply["result"]
+
+    def text(self, pane):
+        return self.call("pane.read", pane_id=pane, source="recent", lines=200, format="text")["read"]["text"]
+
+
+def exchange(path, request):
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(20)
+        client.connect(path)
+        client.sendall(request)
+        reply = b""
+        while not reply.endswith(b"\n"):
+            part = client.recv(1 << 20)
+            if not part:
+                break
+            reply += part
+        return reply
+
+
+class LossyProxy:
+    """Passes requests on to Herdr, but loses the answer to pane.send_text."""
+
+    def __init__(self, path, target):
+        self.path, self.target, self.sent = path, target, []
+        self.listener = socket.socket(socket.AF_UNIX)
+        self.listener.bind(path)
+        os.chmod(path, 0o600)
+        self.listener.listen(16)
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while True:
+            client, _ = self.listener.accept()
+            with client:
+                request = client.makefile("rb").readline()
+                if not request:
+                    continue
+                reply = exchange(self.target, request)
+                message = json.loads(request)
+                if message["method"] == "pane.send_text":
+                    self.sent.append(message["params"]["text"])
+                else:
+                    client.sendall(reply)
+
+
+class Viewer:
+    """A command in a terminal of its own, as a cmux surface runs it."""
+
+    def __init__(self, command, env):
+        self.shown = b""
+        self.pid, self.keyboard = pty.fork()
+        if self.pid == 0:
+            os.execvpe("/bin/sh", ["/bin/sh", "-c", "exec " + command], dict(env, TERM="xterm-256color"))
+        fcntl.ioctl(self.keyboard, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+        threading.Thread(target=self.read, daemon=True).start()
+        expect(wait_for(lambda: b"attach-pane" in self.shown), "the viewer shows nothing: %r" % self.shown)
+
+    def read(self):
+        while True:
+            try:
+                part = os.read(self.keyboard, 65536)
+            except OSError:
+                return
+            if not part:
+                return
+            self.shown += part
+
+    def type(self, text):
+        os.write(self.keyboard, text.encode())
+
+    def close(self):
+        os.write(self.keyboard, b"\x03")
+        ended = wait_for(lambda: os.waitpid(self.pid, os.WNOHANG)[0], 5)
+        if not ended:
+            os.kill(self.pid, signal.SIGKILL)
+            os.waitpid(self.pid, 0)
+        return bool(ended)
+
+
+class Home:
+    """Everything the check writes lives here. Unix sockets need a short path."""
+
+    def __init__(self, plugin):
+        self.path = tempfile.mkdtemp(prefix="chx.", dir="/tmp")
+        for name in ("bin", "config/herdr", "state", "home"):
+            os.makedirs(self.file(name))
+        os.symlink(os.path.abspath(plugin), self.file("bin/cmux-herdr"))
+        shutil.copy(os.path.join(ROOT, "tests/fake_cmux.py"), self.file("bin/cmux"))
+        os.chmod(self.file("bin/cmux"), 0o755)
+        with open(self.file("config/herdr/config.toml"), "w") as config:
+            config.write(
+                'onboarding = false\n[terminal]\ndefault_shell = "/bin/sh"\nshell_mode = "non_login"\n'
+                "[update]\nversion_check = false\nmanifest_check = false\n"
+                "[server]\nheadless_cols = 200\nheadless_rows = 50\n"
+            )
+
+    def file(self, name):
+        return os.path.join(self.path, name)
+
+    def env(self, **more):
+        kept = {key: value for key, value in os.environ.items() if not key.startswith(("HERDR_", "CMUX_", "XDG_"))}
+        return dict(
+            kept,
+            HOME=self.file("home"),
+            PATH=self.file("bin") + os.pathsep + kept.get("PATH", ""),
+            XDG_CONFIG_HOME=self.file("config"),
+            XDG_STATE_HOME=self.file("state"),
+            CMUX_HERDR_NATIVE_STATE_DIR=self.file("native"),
+            CMUX_SURFACE_ID="surface-host",
+            FAKE_CMUX_LOG=self.file("cmux.log"),
+            FAKE_CMUX_STATE=self.file("cmux.json"),
+            **more,
+        )
+
+
+class Check:
+    def __init__(self, plugin):
+        self.home = Home(plugin)
+        self.rows, self.watch, self.viewers = [], None, []
+        names = ["cmuxherdr-test-live-%d-%s" % (os.getpid(), side) for side in "ab"]
+        self.herdr, self.other = self.servers = [Server(self.home, name) for name in names]
+
+    def run(self, title, check):
+        try:
+            detail = check() or ""
+            self.rows.append(("PASS", title, detail))
+        except Exception as error:  # every check gets its row
+            self.rows.append(("FAIL", title, "%s: %s" % (type(error).__name__, error)))
+        print("%s  %s" % self.rows[-1][:2], flush=True)
+
+    def plugin(self, *args, **more):
+        command = [self.home.file("bin/cmux-herdr"), *args]
+        return subprocess.run(command, env=self.home.env(**more), capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+
+    def cmux(self):
+        try:
+            with open(self.home.file("cmux.json")) as file:
+                return json.load(file)
+        except FileNotFoundError:
+            return {"surfaces": {}}
+
+    def cmux_calls(self):
+        try:
+            with open(self.home.file("cmux.log")) as file:
+                return file.read().splitlines()
+        except FileNotFoundError:
+            return []
+
+    def viewer_commands(self):
+        """Herdr pane id -> command of its cmux surface."""
+        commands = [surface["command"] for surface in self.cmux()["surfaces"].values()]
+        return {command.split("'")[-2]: command for command in commands if command}
+
+    def view(self, command):
+        # A cmux surface knows nothing about Herdr.
+        viewer = Viewer(command, self.home.env())
+        self.viewers.append(viewer)
+        return viewer
+
+    def stream(self):
+        output = self.plugin("doctor", "--json", HERDR_SOCKET_PATH=self.herdr.socket).stdout
+        checks = json.loads(output[output.index("{\n"):])["checks"]
+        return next(check for check in checks if check["name"] == "event_stream")
+
+    # --- checks, in this order ---
+    def refuses_unknown_session(self):
+        before = self.herdr.call("session.snapshot")
+        result = self.plugin("--socket", self.herdr.socket, "attach", "--session", "nowhere")
+        expect(result.returncode == 1 and "session not found" in result.stderr, "attach said: %s%s" % (result.stdout, result.stderr))
+        expect(self.herdr.call("session.snapshot") == before, "Herdr changed")
+        expect(not os.listdir(self.home.file("state")) and not self.cmux_calls(), "something was written")
+        return "attach --session nowhere: exit 1, no state, no cmux call"
+
+    def refuses_unnamed_server(self):
+        for args in (["send", "w1:p1", "x"], ["close-pane", "w1:p1", "--force"], ["mirror", "--all", "--workspace", "workspace:1"], ["attach-pane", "w1:p1"]):
+            result = self.plugin(*args)
+            expect(result.returncode == 1 and "--socket" in result.stderr, "%s said: %s%s" % (args, result.stdout, result.stderr))
+        expect(not self.viewer_commands(), "a viewer was created")
+        return "send, close-pane, mirror and attach-pane: exit 1"
+
+    def subscribes(self):
+        log = open(self.home.file("watch.log"), "w")
+        self.watch = subprocess.Popen(
+            [self.home.file("bin/cmux-herdr"), "watch", "--interval", WATCH_INTERVAL, "--workspace", "workspace:1"],
+            env=self.home.env(HERDR_SOCKET_PATH=self.herdr.socket), stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+        )
+        panes = {pane["pane_id"] for pane in self.herdr.call("pane.list")["panes"]}
+        expect(wait_for(lambda: set(self.viewer_commands()) == panes), "not every pane has a viewer: %s" % self.viewer_commands())
+        expect(wait_for(lambda: self.stream()["mode"] == "stream"), "doctor: %s" % self.stream())
+        return "doctor reports the event stream for %d panes" % self.stream()["status_panes"]
+
+    def seen_once(self, change, happened, is_call, expected=1):
+        before = len(self.cmux_calls())
+        start = time.monotonic()
+        change()
+        expect(wait_for(happened), "nothing happened in cmux within %d s" % SOON)
+        delay = time.monotonic() - start
+        # Past the next full read, so that a second report would show up.
+        time.sleep(RESYNC + 3)
+        calls = [call for call in self.cmux_calls()[before:] if is_call(call)]
+        expect(len(calls) == len(set(calls)) == expected, "cmux calls: %s" % calls)
+        return "shown after %.1f s, %d cmux call(s), none repeated in %d s" % (delay, expected, RESYNC + 3)
+
+    def sees_rename_once(self):
+        shown = lambda: any("renamed-live" in surface["title"] for surface in self.cmux()["surfaces"].values())
+        rename = lambda: self.herdr.call("tab.rename", tab_id=self.tab, label="renamed-live")
+        # Both panes of the tab carry its name.
+        return self.seen_once(rename, shown, lambda call: call.startswith("rename-tab") and "renamed-live" in call, expected=2)
+
+    def sees_split_once(self):
+        def split():
+            self.extra = self.herdr.call("pane.split", target_pane_id=self.pane, direction="down")["pane"]["pane_id"]
+
+        return self.seen_once(split, lambda: self.extra in self.viewer_commands(), lambda call: call.startswith("new-split") and "--help" not in call)
+
+    def sees_close_once(self):
+        close = lambda: self.herdr.call("pane.close", pane_id=self.extra)
+        # cmux asks back for a running viewer, so only the call with --force closes it.
+        return self.seen_once(close, lambda: self.extra not in self.viewer_commands(), lambda call: call.startswith("close-surface") and "--force" in call)
+
+    def notices_restart(self):
+        self.herdr.stop()
+        expect(wait_for(lambda: self.stream()["mode"] != "stream"), "doctor still reports a stream after Herdr stopped")
+        self.herdr.start()
+        expect(wait_for(lambda: self.stream()["mode"] == "stream", 40), "no new stream: %s" % self.stream())
+        panes = {pane["pane_id"] for pane in self.herdr.call("pane.list")["panes"]}
+        expect({self.pane, self.second} <= panes, "Herdr came back with %s" % panes)
+        expect(wait_for(lambda: set(self.viewer_commands()) == panes, 40), "viewers: %s, panes: %s" % (set(self.viewer_commands()), panes))
+        return "doctor: no stream while Herdr is down, a new one after the start"
+
+    def delivers_one_marker(self):
+        self.viewer = self.view(self.viewer_commands()[self.pane])
+        self.viewer.type("echo MARK-$((40+2))\r")
+        expect(wait_for(lambda: "MARK-42" in self.herdr.text(self.pane)), "the marker is not in the pane: %r" % self.viewer.shown[-300:])
+        time.sleep(1)
+        count = [self.herdr.text(self.pane).count("MARK-42"), self.herdr.text(self.second).count("MARK-"), self.other.text(self.pane).count("MARK-")]
+        expect(count == [1, 0, 0], "selected pane, second pane, same pane id on the second server: %s" % count)
+        return "1 in the pane, 0 in its neighbour, 0 in pane %s of the second server" % self.pane
+
+    def shows_idle_output(self):
+        self.herdr.call("pane.send_text", pane_id=self.pane, text="echo IDLE-$((50+5))\r")
+        expect(wait_for(lambda: b"IDLE-55" in self.viewer.shown, 5), "the output waits for a key")
+        return "output arrived without a key press"
+
+    def pastes_emoji(self):
+        path, text = self.home.file("paste"), "a" * 63 + "\U0001F600 é 世界 \U0001F469‍\U0001F4BB"
+        self.viewer.type("cat > %s\r" % path)
+        expect(wait_for(lambda: os.path.exists(path)), "the pane does not run cat")
+        self.viewer.type(text + "\r")
+        self.viewer.type("\x04")
+        read = lambda: open(path, encoding="utf-8", errors="replace").read()
+        expect(wait_for(lambda: read() == text + "\n", 5), "the pane got %r" % read())
+        return "%d bytes are equal, with an emoji across byte 64" % len(text.encode())
+
+    def sends_a_lost_one_once(self):
+        path = self.home.file("lost")
+        proxy = LossyProxy(self.home.file("proxy.sock"), self.herdr.socket)
+        viewer = self.view("cmux-herdr --socket %s attach-pane %s" % (proxy.path, self.pane))
+        viewer.type("echo once >> %s\r" % path)
+        expect(wait_for(lambda: b"delivery uncertain" in viewer.shown), "the viewer shows %r" % viewer.shown[-300:])
+        time.sleep(2)
+        expect(len(proxy.sent) == 1, "requests: %s" % proxy.sent)
+        with open(path) as file:
+            ran = file.read()
+        expect(ran == "once\n", "the command ran like this: %r" % ran)
+        return "1 request, ran once, the viewer says: delivery uncertain"
+
+    def renames_agent(self):
+        self.herdr.call("pane.report_agent", pane_id=self.second, source="e2e", agent="codex", state="idle")
+        result = self.plugin("rename-agent", self.second, "reviewer", HERDR_SOCKET_PATH=self.herdr.socket)
+        name = self.herdr.call("agent.get", target=self.second)["agent"].get("name")
+        expect(result.returncode == 0 and name == "reviewer", "Herdr has %r: %s" % (name, result.stderr))
+        return "agent.get returns the new name"
+
+    def gives_terminal_back(self):
+        mode = lambda: termios.tcgetattr(self.viewer.keyboard)[3] & (termios.ICANON | termios.ECHO)
+        expect(mode() == 0, "the viewer did not take the keys")
+        expect(self.viewer.close(), "Ctrl-C did not end the viewer")
+        self.viewers.remove(self.viewer)
+        # macOS forgets the mode with the last program of the terminal.
+        if platform.system() != "Darwin":
+            expect(mode() == termios.ICANON | termios.ECHO, "the terminal stayed in the mode of the viewer")
+        return "Ctrl-C ended the viewer"
+
+    def all(self):
+        for server in self.servers:
+            server.start()
+            created = server.call("workspace.create", cwd="/tmp", label="live")
+        self.pane, self.tab = created["root_pane"]["pane_id"], created["tab"]["tab_id"]
+        self.second = self.herdr.call("pane.split", target_pane_id=self.pane, direction="right")["pane"]["pane_id"]
+        self.run("unknown session is refused", self.refuses_unknown_session)
+        self.run("write without a named server is refused", self.refuses_unnamed_server)
+        self.run("event subscription is acknowledged", self.subscribes)
+        self.run("tab rename is seen once", self.sees_rename_once)
+        self.run("pane split is seen once", self.sees_split_once)
+        self.run("pane close is seen once", self.sees_close_once)
+        self.run("Herdr restart is noticed", self.notices_restart)
+        self.run("one marker reaches the selected pane only", self.delivers_one_marker)
+        self.run("output flows while nobody types", self.shows_idle_output)
+        self.run("pasted emoji stays intact", self.pastes_emoji)
+        self.run("lost acknowledgement is not sent again", self.sends_a_lost_one_once)
+        self.run("agent rename reads back", self.renames_agent)
+        self.run("terminal mode comes back", self.gives_terminal_back)
+
+    def clean_up(self):
+        for viewer in self.viewers:
+            viewer.close()
+        if self.watch:
+            self.watch.terminate()
+            self.watch.wait(20)
+        for server in self.servers:
+            if server.process:
+                server.stop()
+            server.cli("session", "delete", server.name)
+        left = [server.name for server in self.servers if os.path.exists(server.socket) or server.name in server.cli("session", "list", "--json")]
+        expect(not left, "still there: %s" % left)
+        return "both servers, the watch and all viewers are gone"
+
+    def report(self, path):
+        version = lambda command: subprocess.run([command, "--version"], env=self.home.env(), capture_output=True, text=True, timeout=20).stdout.strip()
+        width = max(len(title) for _, title, _ in self.rows)
+        lines = ["%s, %s, %s %s" % (version(self.home.file("bin/cmux-herdr")), version(HERDR), platform.system(), platform.machine()), ""]
+        lines += ["%s  %s  %s" % (result, title.ljust(width), " ".join(detail.split())) for result, title, detail in self.rows]
+        failed = sum(result != "PASS" for result, _, _ in self.rows)
+        lines += ["", "%d passed, %d failed" % (len(self.rows) - failed, failed)]
+        # The report may go into a pull request: no path of this machine.
+        text = "\n".join(lines).replace(self.home.path, "<temp>") + "\n"
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        with open(path, "w") as file:
+            file.write(text)
+        print("\n" + text + "\nWritten to " + path)
+        return failed
+
+
+def main(plugin, report):
+    def interrupt(*_):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, interrupt)
+    check = Check(plugin)
+    try:
+        try:
+            check.all()
+        except Exception as error:
+            check.rows.append(("FAIL", "set-up", "%s: %s" % (type(error).__name__, error)))
+        finally:
+            check.run("everything is cleaned up", check.clean_up)
+        return 1 if check.report(report) else 0
+    finally:
+        shutil.rmtree(check.home.path, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main(*sys.argv[1:]))
