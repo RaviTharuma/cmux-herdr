@@ -125,6 +125,31 @@ impl Projection {
         viewer(&cmux["surfaces"][focused]).unwrap_or_default()
     }
 
+    /// Change the plugin's record of its viewers.
+    fn change_entries(&self, change: impl Fn(&mut Value)) {
+        let state = self.temp.path().join("state/cmux-herdr");
+        for file in fs::read_dir(state)
+            .unwrap()
+            .map(|file| file.unwrap().path())
+        {
+            let Ok(mut record) = serde_json::from_slice::<Value>(&fs::read(&file).unwrap()) else {
+                continue;
+            };
+            let entries = record.get_mut("mirrors").and_then(Value::as_object_mut);
+            entries
+                .into_iter()
+                .flatten()
+                .for_each(|(_, entry)| change(entry));
+            fs::write(file, record.to_string()).unwrap();
+        }
+    }
+
+    fn calls_of(&self, command: &str) -> Vec<String> {
+        let mut calls = self.cmux_calls();
+        calls.retain(|call| call.split(' ').next() == Some(command));
+        calls
+    }
+
     fn cmux(&self) -> Value {
         serde_json::from_slice(&fs::read(self.temp.path().join("cmux.json")).unwrap()).unwrap()
     }
@@ -304,7 +329,7 @@ fn two_herdr_tabs_with_splits_keep_their_own_dividers() {
         ])
     };
     let run = Projection::start(tabs(0.3, 0.6));
-    run.mirror_cleanly(&["--ratios"]);
+    run.mirror_cleanly(&["--ratios", "--order"]);
     assert_eq!(run.shape(), "V0.30(H0.60(p1+p3,p4),p2)");
 
     run.herdr.set_snapshot(tabs(0.8, 0.6));
@@ -385,7 +410,10 @@ fn focus_moves_both_ways() {
         let tree = json!(["down", 0.5, "p1", "p2"]);
         focus(snapshot(&[("w1:t1", tree)]), pane_id)
     };
-    let run = Projection::start(focused("p2"));
+    let run = Projection::start(focused("p1"));
+    run.mirror_cleanly(&["--focus"]);
+    run.click("p1");
+    run.herdr.set_snapshot(focused("p2"));
     run.mirror_cleanly(&["--focus"]);
     assert_eq!(run.focused_viewer(), "p2");
     assert!(run.herdr.requests("pane.focus").is_empty());
@@ -397,6 +425,55 @@ fn focus_moves_both_ways() {
 }
 
 #[test]
+fn the_focus_stays_in_a_terminal_of_the_person() {
+    let focused = |pane_id: &str| {
+        let tree = json!(["down", 0.5, "p1", "p2"]);
+        focus(snapshot(&[("w1:t1", tree)]), pane_id)
+    };
+    let run = Projection::start(focused("p1"));
+    for pane_id in ["p1", "p2", "p1"] {
+        run.herdr.set_snapshot(focused(pane_id));
+        let report = run.mirror_cleanly(&["--focus"]);
+        assert_eq!(run.cmux()["focused"], "surface:1", "{report}");
+    }
+    // The click is news, although cmux never showed the changes before it.
+    run.click("p2");
+    run.mirror_cleanly(&["--focus"]);
+    assert_eq!(run.herdr.requests("pane.focus"), [json!({"pane_id": "p2"})]);
+}
+
+#[test]
+fn the_focus_follows_when_its_pane_closes() {
+    let tree = json!(["down", 0.5, "p1", "p2"]);
+    let run = Projection::start(snapshot(&[("w1:t1", tree)]));
+    run.mirror_cleanly(&["--focus", "--prune"]);
+    run.click("p2");
+    run.mirror_cleanly(&["--focus", "--prune"]);
+    run.herdr.set_snapshot(snapshot(&[("w1:t1", json!("p1"))]));
+    run.mirror_cleanly(&["--focus", "--prune"]);
+    assert_eq!(run.focused_viewer(), "p1");
+}
+
+#[test]
+fn a_focus_without_a_viewer_does_not_send_the_old_one_back() {
+    let run = Projection::start(snapshot(&[("w1:t1", json!("p1"))]));
+    run.mirror_cleanly(&["--focus"]);
+    run.click("p1");
+    let tree = json!(["down", 0.5, "p1", "p2"]);
+    run.herdr
+        .set_snapshot(focus(snapshot(&[("w1:t1", tree)]), "p2"));
+    run.change_cmux(|cmux| cmux["fail"] = json!(["new-split"]));
+    for _ in 0..2 {
+        let output = run.mirror(&["--focus"]);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+    }
+    run.change_cmux(|cmux| cmux["fail"] = json!([]));
+    run.mirror_cleanly(&["--focus"]);
+    assert_eq!(run.focused_viewer(), "p2");
+    assert!(run.herdr.requests("pane.focus").is_empty());
+}
+
+#[test]
 fn a_failed_command_is_reported_and_tried_again() {
     let focused = |pane_id: &str, ratio: f64| {
         let tree = json!(["down", ratio, "p1", "p2"]);
@@ -405,6 +482,7 @@ fn a_failed_command_is_reported_and_tried_again() {
     let flags = ["--ratios", "--focus"];
     let run = Projection::start(focused("p1", 0.3));
     run.mirror_cleanly(&flags);
+    run.click("p1");
 
     run.herdr.set_snapshot(focused("p2", 0.6));
     run.change_cmux(|cmux| cmux["fail"] = json!(["resize-pane", "focus-panel"]));
@@ -437,6 +515,7 @@ fn sorting_tabs_does_not_move_the_focus() {
     let flags = ["--order", "--focus"];
     let run = Projection::start(tabs(["1", "2", "3"]));
     run.mirror_cleanly(&flags);
+    run.click("p2");
     run.herdr.set_snapshot(tabs(["3", "1", "2"]));
     run.mirror_cleanly(&flags);
     assert_eq!(run.shape(), "V0.50(p4+p1+p3,p2)");
@@ -456,12 +535,17 @@ fn a_workspace_in_the_background_stays_there() {
     let flags = ["--order", "--focus"];
     let run = Projection::start(state(["1", "2"], "p1"));
     run.mirror_cleanly(&flags);
+    run.click("p1");
     run.change_cmux(|cmux| cmux["shown"] = json!(false));
     run.herdr.set_snapshot(state(["2", "1"], "p2"));
-    run.mirror_cleanly(&flags);
-    assert_eq!(run.cmux()["shown"], false, "the person was pulled away");
+    for failing in [json!([]), json!(["identify"])] {
+        run.change_cmux(|cmux| cmux["fail"] = failing);
+        run.mirror_cleanly(&flags);
+        assert_eq!(run.cmux()["shown"], false, "the person was pulled away");
+    }
 
     run.change_cmux(|cmux| cmux["shown"] = json!(true));
+    run.change_cmux(|cmux| cmux["fail"] = json!([]));
     run.mirror_cleanly(&flags);
     assert_eq!(run.shape(), "V0.50(p3+p1,p2)");
     assert_eq!(run.focused_viewer(), "p2");
@@ -469,15 +553,50 @@ fn a_workspace_in_the_background_stays_there() {
 }
 
 #[test]
-fn a_new_herdr_tab_joins_the_other_tabs() {
+fn a_tab_made_in_the_background_takes_no_focus() {
     let first = ("w1:t1", json!(["down", 0.5, "p1", "p2"]));
-    let run = Projection::start(snapshot(std::slice::from_ref(&first)));
-    run.mirror_cleanly(&[]);
-    run.click("p2");
-    run.herdr
-        .set_snapshot(snapshot(&[first, ("w1:t2", json!("p3"))]));
-    run.mirror_cleanly(&[]);
-    assert_eq!(run.shape(), "V0.50(p1+p3,p2)");
+    let flags = ["--order", "--focus"];
+    for is_shown in [true, false] {
+        let run = Projection::start(focus(snapshot(std::slice::from_ref(&first)), "p2"));
+        run.mirror_cleanly(&flags);
+        run.click("p1");
+        run.mirror_cleanly(&flags);
+        run.click("p2");
+        run.mirror_cleanly(&flags);
+        let sent = run.herdr.requests("pane.focus").len();
+        run.change_cmux(|cmux| cmux["shown"] = json!(is_shown));
+        let tabs = [first.clone(), ("w1:t2", json!("p3"))];
+        run.herdr.set_snapshot(focus(snapshot(&tabs), "p2"));
+        run.mirror_cleanly(&flags);
+        assert_eq!(run.cmux()["shown"], is_shown, "the person was pulled away");
+        run.change_cmux(|cmux| cmux["shown"] = json!(true));
+        // A focus that fails must not send the one that cmux has instead.
+        run.change_cmux(|cmux| cmux["fail"] = json!(["focus-panel"]));
+        run.mirror(&flags);
+        run.change_cmux(|cmux| cmux["fail"] = json!([]));
+        run.mirror_cleanly(&flags);
+        assert_eq!(run.shape(), "V0.50(p1+p3,p2)");
+        assert_eq!(run.focused_viewer(), "p2");
+        assert_eq!(run.herdr.requests("pane.focus").len(), sent);
+        if is_shown {
+            let cmux = run.cmux();
+            assert_eq!(cmux["panes"]["pane:1"]["selected"], run.surface_of("p1"));
+        }
+    }
+}
+
+#[test]
+fn a_new_tab_finds_the_others_after_the_first_pane_closed() {
+    let tree = json!(["down", 0.5, "p1", "p2"]);
+    let run = Projection::start(snapshot(&[("w1:t1", tree)]));
+    run.mirror_cleanly(&["--prune"]);
+    run.herdr.set_snapshot(snapshot(&[("w1:t1", json!("p2"))]));
+    run.mirror_cleanly(&["--prune"]);
+    // The focus is in the pane of the terminal that the person started from.
+    let tabs = [("w1:t1", json!("p2")), ("w1:t2", json!("p3"))];
+    run.herdr.set_snapshot(snapshot(&tabs));
+    run.mirror_cleanly(&["--prune"]);
+    assert_eq!(run.shape(), "V0.50(,p2+p3)");
 }
 
 #[test]
@@ -498,7 +617,10 @@ fn a_workspace_given_by_index_gets_focus_and_order() {
         let report = run.mirror_into("0", &["--order", "--focus"]);
         assert!(report.status.success(), "{report:?}");
         assert_eq!(run.shape(), shape);
-        assert_eq!(run.focused_viewer(), pane_id);
+        if pane_id == "p2" {
+            assert_eq!(run.focused_viewer(), pane_id);
+        }
+        run.click(pane_id);
     }
 }
 
@@ -578,6 +700,75 @@ fn the_viewer_of_a_closed_pane_goes_away() {
     let report = run.mirror_cleanly(&["--ratios", "--prune"]);
     assert_eq!(report["plan"]["pruned"], json!(["p2"]), "{report}");
     assert_eq!(run.shape(), "V0.60(p1,p3)");
+    // cmux asks first. Only then is it clear that a process ends.
+    let calls = run.calls_of("close-surface");
+    assert!(!calls[0].contains("--force"), "{calls:?}");
+    assert!(calls.last().unwrap().contains("--force"), "{calls:?}");
+}
+
+#[test]
+fn a_tab_that_runs_another_program_stays_open() {
+    let tree = json!(["down", 0.5, "p1", "p2"]);
+    let run = Projection::start(snapshot(&[("w1:t1", tree)]));
+    run.mirror_cleanly(&["--prune"]);
+    let surface = run.surface_of("p2");
+    run.change_cmux(|cmux| cmux["surfaces"][&surface]["command"] = json!("vim notes.txt"));
+    run.herdr.set_snapshot(snapshot(&[("w1:t1", json!("p1"))]));
+    let output = run.mirror(&["--prune"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(text.contains("runs another program"), "{text}");
+    // It was reported once. The tab belongs to the person now.
+    run.mirror_cleanly(&["--prune"]);
+    assert!(run.cmux()["surfaces"][&surface].is_object());
+}
+
+#[test]
+fn a_viewer_without_its_server_gets_it_in_place() {
+    let tree = json!(["down", 0.5, "p1", "p2"]);
+    let run = Projection::start(snapshot(&[("w1:t1", tree)]));
+    run.mirror_cleanly(&[]);
+    run.click("p1");
+    let expected = run.cmux();
+    // Version 0.8.0 started its viewers like this and stored no server.
+    let forget_server = |is_viewer: bool| {
+        run.change_entries(|entry| {
+            entry.as_object_mut().unwrap().remove("herdr_socket");
+        });
+        run.change_cmux(|cmux| {
+            let surfaces = cmux["surfaces"].as_object_mut().unwrap().values_mut();
+            for surface in surfaces.filter(|surface| surface["command"].is_string()) {
+                let pane_id = viewer(surface).unwrap_or_default();
+                let old = format!("'/bin/cmux-herdr' 'attach-pane' '{pane_id}'");
+                surface["command"] = json!(if is_viewer { old } else { "vim".into() });
+            }
+        });
+    };
+    forget_server(true);
+    run.mirror_cleanly(&[]);
+    assert_eq!(run.cmux(), expected);
+
+    forget_server(false);
+    let output = run.mirror(&[]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(text.contains("close its cmux tab"), "{text}");
+    for surface in ["surface:2", "surface:3"] {
+        assert_eq!(run.cmux()["surfaces"][surface]["command"], "vim");
+    }
+}
+
+#[test]
+fn a_divider_of_the_other_direction_stays() {
+    let state = |ratio: f64| snapshot(&[("w1:t1", json!(["down", ratio, "p1", "p2"]))]);
+    let run = Projection::start(state(0.3));
+    run.mirror_cleanly(&["--ratios"]);
+    // A person dragged the viewer from below to the right.
+    run.change_cmux(|cmux| cmux["tree"]["direction"] = json!("horizontal"));
+    run.herdr.set_snapshot(state(0.6));
+    let report = run.mirror_cleanly(&["--ratios"]);
+    assert_eq!(report["plan"]["ratios"], json!([]), "{report}");
+    assert_eq!(run.shape(), "H0.30(p1,p2)");
 }
 
 #[test]
@@ -607,28 +798,26 @@ fn a_closed_viewer_comes_back_in_its_place() {
     assert_eq!(run.shape(), "V0.30(H0.40(p1+p4,p2),p3)");
 }
 
+/// cmux has no layout in its tree while a Dock is open, and none before 0.64.23.
 #[test]
-fn an_older_cmux_still_gets_its_own_commands() {
-    let first = ("w1:t1", json!(["down", 0.3, "p1", "p2"]));
-    let second = ("w1:t2", json!("p3"));
-    let flags = ["--ratios", "--order", "--focus"];
-    let run = Projection::start(snapshot(&[first.clone(), second.clone()]));
-    run.change_cmux(|cmux| cmux["old"] = json!(true));
-    for (tabs, shape) in [
-        ([first.clone(), second.clone()], "V0.30(p1+p3,p2)"),
-        ([second, first], "V0.30(p3+p1,p2)"),
-    ] {
-        run.herdr.set_snapshot(focus(snapshot(&tabs), "p1"));
-        let report = run.mirror(&flags);
-        assert!(report.status.success(), "{report:?}");
-        assert_eq!(run.shape(), shape);
-        assert_eq!(run.focused_viewer(), "p1");
-    }
-    let calls = run.cmux_calls();
-    for command in ["set-ratio --pane ", "move-tab --surface ", "focus-surface "] {
-        assert!(
-            calls.iter().any(|call| call.starts_with(command)),
-            "{calls:?}"
-        );
+fn a_cmux_without_a_layout_gets_everything() {
+    let first = (
+        "w1:t1",
+        json!(["down", 0.3, ["right", 0.4, "p1", "p2"], "p3"]),
+    );
+    let second = ("w1:t2", json!("p4"));
+    let flags = ["--ratios", "--order", "--focus", "--prune"];
+    for kind in ["dock", "old"] {
+        let run = Projection::start(snapshot(&[first.clone(), second.clone()]));
+        run.change_cmux(|cmux| cmux[kind] = json!(true));
+        run.mirror_cleanly(&flags);
+        assert_eq!(run.shape(), "V0.30(H0.40(p1+p4,p2),p3)", "{kind}");
+        run.click("p1");
+        let smaller = ("w1:t1", json!(["down", 0.6, "p1", "p3"]));
+        let tabs = snapshot(&[second.clone(), smaller]);
+        run.herdr.set_snapshot(focus(tabs, "p3"));
+        run.mirror_cleanly(&flags);
+        assert_eq!(run.shape(), "V0.60(p4+p1,p3)", "{kind}");
+        assert_eq!(run.focused_viewer(), "p3", "{kind}");
     }
 }

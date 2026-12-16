@@ -481,9 +481,10 @@ pub fn build_parser() -> Command {
         .arg(bool_opt("clear"))
         .arg(json_flag());
     let layout_apply = Command::new("layout-apply")
-        .about("Apply a layout tree JSON (layout.apply)")
+        .about("Open a new tab with a layout tree JSON (layout.apply)")
         .arg(opt("tree").required(true))
-        .arg(opt("tab"))
+        .arg(opt("tab").help("Replace this tab: its panes and their programs are closed"))
+        .arg(bool_opt("force").help("Needed with --tab"))
         .arg(json_flag());
     let manifests = Command::new("manifests")
         .about("List/reload Herdr agent manifests (server.agent_manifests)")
@@ -1083,6 +1084,11 @@ fn cmd_layout_apply(m: &ArgMatches) -> i32 {
         .unwrap_or(&tree);
     let mut p = json!({"root": root});
     if let Some(tab) = s(m, "tab") {
+        if !b(m, "force") {
+            return die(format!(
+                "layout-apply: this closes every pane of tab {tab} and starts new ones; pass --force to do that"
+            ));
+        }
         p["tab_id"] = json!(tab)
     }
     run_api(m, "layout.apply", p, Some("applied layout".into()))
@@ -1109,6 +1115,11 @@ fn absolute_path(path: &str) -> String {
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_else(|_| path.into())
 }
+/// Also through a symbolic link, as for /tmp on macOS.
+fn is_same_path(one: &str, other: &str) -> bool {
+    let resolve = |path: &str| std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
+    resolve(one) == resolve(other)
+}
 /// Herdr removes a worktree by the workspace that shows it.
 fn find_worktree_workspace(path: &str) -> Result<String, String> {
     let outcome =
@@ -1117,7 +1128,11 @@ fn find_worktree_workspace(path: &str) -> Result<String, String> {
         .as_array()
         .into_iter()
         .flatten()
-        .find(|worktree| worktree["path"] == path)
+        .find(|worktree| {
+            worktree["path"]
+                .as_str()
+                .is_some_and(|other| is_same_path(other, path))
+        })
         .and_then(|worktree| worktree["open_workspace_id"].as_str())
         .map(str::to_string)
         .ok_or_else(|| format!("worktree {path} is not open in Herdr; run: worktree open {path}"))
@@ -1194,8 +1209,8 @@ fn cmd_workspace_move(m: &ArgMatches) -> i32 {
             .into_iter()
             .flatten()
             .filter_map(|workspace| workspace["workspace_id"].as_str())
-            .filter(|workspace| !moved.contains(workspace))
-            .nth(usize::try_from(*index).unwrap_or(0));
+            .skip(usize::try_from(*index).unwrap_or(0))
+            .find(|workspace| !moved.contains(workspace));
         if let Some(before) = before {
             p["before_workspace_id"] = json!(before);
         }
@@ -2475,7 +2490,7 @@ fn diagnose_install() -> Value {
     let size_authority = size_env.clone().or(size_file);
     let size_detail = match size_authority.as_deref() {
         Some(authority) if authority == "native" || authority.starts_with("native:") => {
-            format!("size-authority=native (plugin SIGWINCH no-op); value={authority}")
+            format!("size-authority=native; value={authority}")
         }
         Some(authority) => format!("size-authority pane={authority}"),
         None => "size-authority unset (first attach may claim)".to_string(),

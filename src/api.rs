@@ -629,11 +629,11 @@ pub fn build_cli_argv(method: &str, params: &Value) -> Option<Vec<String>> {
         return v(&[
             "pane",
             "release-agent",
+            &pane,
             "--source",
             &source,
             "--agent",
             &agent,
-            &pane,
         ]);
     }
     if method == "pane.rename" && !pane.is_empty() && !label.is_empty() {

@@ -88,12 +88,23 @@ fn moves_tabs_and_workspaces() {
         "workspace.move",
         json!({"workspace_id": "w3", "insert_index": 0}),
     );
-    // The block moves as one; the index counts the workspaces that stay.
-    assert_request(
-        &["workspace-move", "w3", "--block", "w1", "--index", "0"],
-        "workspace.move_block",
-        json!({"workspace_ids": ["w3", "w1"], "before_workspace_id": "w2"}),
-    );
+    // With a block the index means the same: the workspace now at that place,
+    // or the first one after it that stays.
+    for (id, block, index, before) in [
+        ("w3", "w1", "0", json!("w2")),
+        ("w1", "w2", "2", json!("w3")),
+        ("w1", "w2", "3", Value::Null),
+    ] {
+        let mut params = json!({"workspace_ids": [id, block]});
+        if !before.is_null() {
+            params["before_workspace_id"] = before;
+        }
+        assert_request(
+            &["workspace-move", id, "--block", block, "--index", index],
+            "workspace.move_block",
+            params,
+        );
+    }
     assert_request(
         &["workspace-move", "w1", "--block", "w2"],
         "workspace.move_block",
@@ -239,6 +250,7 @@ fn applies_layouts_and_ratios() {
             &root.to_string(),
             "--tab",
             "w1:t1",
+            "--force",
         ],
         "layout.apply",
         params.clone(),
@@ -253,6 +265,7 @@ fn applies_layouts_and_ratios() {
             &exported.to_string(),
             "--tab",
             "w1:t1",
+            "--force",
         ],
         "layout.apply",
         params,
@@ -275,6 +288,41 @@ fn applies_layouts_and_ratios() {
         "layout.set_split_ratio",
         json!({"ratio": 0.6, "path": []}),
     );
+}
+
+#[test]
+fn a_layout_replaces_a_tab_only_when_forced() {
+    let tree = r#"{"type":"pane"}"#;
+    let plugin = Plugin::new();
+    let output = plugin.run(&["layout-apply", "--tree", tree, "--tab", "w1:t1"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let error = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(error.contains("closes every pane") && error.contains("--force"));
+    assert_eq!(plugin.herdr.methods(), [""; 0]);
+    assert_request(
+        &["layout-apply", "--tree", tree],
+        "layout.apply",
+        json!({"root": {"type": "pane"}}),
+    );
+}
+
+#[test]
+fn finds_a_worktree_by_any_path_to_it() {
+    let plugin = Plugin::new();
+    let root = plugin.temp.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("feat")).unwrap();
+    std::os::unix::fs::symlink(root.join("feat"), root.join("link")).unwrap();
+    plugin.herdr.set_snapshot(json!({"worktrees": [
+        {"path": root, "branch": "main", "open_workspace_id": "w1"},
+        {"path": root.join("feat"), "branch": "feat", "open_workspace_id": "w3"}
+    ]}));
+    for (name, count) in [("feat/", 1), ("link", 2), ("./link/", 3)] {
+        let path = format!("{}/{name}", root.display());
+        let output = plugin.run(&["worktree", "remove", &path]);
+        assert!(output.status.success(), "{path}: {output:?}");
+        let requests = plugin.herdr.requests("worktree.remove");
+        assert_eq!(requests, vec![json!({"workspace_id": "w3"}); count]);
+    }
 }
 
 #[test]

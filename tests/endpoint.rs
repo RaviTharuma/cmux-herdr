@@ -216,6 +216,14 @@ fn the_socket_option_beats_the_environment() {
     assert_eq!(servers.default.methods(), [""; 0]);
     assert_eq!(servers.cli_writes(), [""; 0]);
 
+    // The tab of this shell belongs to the other server.
+    let mut command = servers.plugin(&["mirror", "--workspace", "workspace:1", "--socket", socket]);
+    command
+        .env("HERDR_SOCKET_PATH", &default)
+        .env("HERDR_TAB_ID", "w1:t1");
+    let output = command.output().unwrap();
+    assert!(stderr(&output).contains("needs HERDR_TAB_ID"), "{output:?}");
+
     // A wrong path must not fall back to the server of the environment.
     let mut command = servers.plugin(&["--socket", "other.sock", "send", "w1:p1", "hello"]);
     let output = command.env("HERDR_SOCKET_PATH", &default).output().unwrap();
@@ -269,16 +277,84 @@ fn assert_viewer_reads_the_other_server(servers: &TwoServers, command: &str) {
 #[test]
 fn a_mirrored_viewer_keeps_its_server() {
     let servers = TwoServers::start();
-    let output = servers
-        .plugin(&["mirror", "--all", "--workspace", "workspace:1"])
-        .env("HERDR_SOCKET_PATH", servers.other_socket())
-        .output()
-        .unwrap();
+    // The viewer starts in another directory.
+    for (index, socket) in [servers.other_socket(), "other.sock".into()]
+        .iter()
+        .enumerate()
+    {
+        let workspace = ["mirror", "--all", "--workspace", "workspace:1"];
+        let output = servers
+            .plugin(&workspace)
+            .current_dir(servers.temp.path())
+            .env("HERDR_SOCKET_PATH", socket)
+            .env(
+                "XDG_STATE_HOME",
+                servers.temp.path().join(index.to_string()),
+            )
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let cmux = fs::read(servers.temp.path().join("cmux.json")).unwrap();
+        let cmux: Value = serde_json::from_slice(&cmux).unwrap();
+        let newest = format!("surface:{}", cmux["next"].as_i64().unwrap() - 1);
+        let viewer = cmux["surfaces"][newest]["command"].as_str().unwrap();
+        assert_viewer_reads_the_other_server(&servers, viewer);
+    }
+}
+
+/// The plugin asks the herdr command line when nothing listens on the socket.
+#[test]
+fn the_command_line_is_used_once_and_in_its_own_words() {
+    let servers = TwoServers::start();
+    let herdr = servers.temp.path().join("herdr");
+    // What a server leaves behind when it dies.
+    let socket = servers.temp.path().join("gone.sock");
+    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+    let run = |script: &str, args: &[&str]| {
+        let _ = fs::remove_file(herdr.with_extension("log"));
+        write_executable(
+            &herdr,
+            &format!("#!/bin/sh\necho \"$*\" >> \"$0.log\"\n{script}\n"),
+        );
+        let mut command = servers.plugin(args);
+        command.env("HERDR_SOCKET_PATH", &socket);
+        let output = command.output().unwrap();
+        let log = fs::read_to_string(herdr.with_extension("log")).unwrap_or_default();
+        (output, log)
+    };
+    let press = ["send-key", "w1:p1", "C-Up"];
+    // It ends without a word or does not end: the key may be in the pane.
+    for script in ["exit 1", "exec sleep 20"] {
+        let (output, log) = run(script, &press);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(stderr(&output).contains("delivery uncertain"), "{output:?}");
+        assert_eq!(log, "pane send-keys w1:p1 ctrl+up\n");
+    }
+    // It refused the key, so the terminal sequence is safe.
+    let refusal = r#"case "$2" in send-keys) echo '{"error":{"code":"invalid_key","message":"no"}}' >&2; exit 1;; esac"#;
+    let (output, log) = run(refusal, &press);
     assert!(output.status.success(), "{output:?}");
-    let cmux = fs::read(servers.temp.path().join("cmux.json")).unwrap();
-    let cmux: Value = serde_json::from_slice(&cmux).unwrap();
-    let viewer = cmux["surfaces"]["surface:2"]["command"].as_str().unwrap();
-    assert_viewer_reads_the_other_server(&servers, viewer);
+    assert_eq!(log.lines().count(), 2, "{log}");
+
+    let (_, log) = run(
+        "",
+        &[
+            "release-agent",
+            "w1:p1",
+            "--source",
+            "hook",
+            "--agent",
+            "pi",
+        ],
+    );
+    assert_eq!(log, "pane release-agent w1:p1 --source hook --agent pi\n");
+    let params = r#"{"pane_id":"w1:p1","source":"recent_unwrapped"}"#;
+    let (_, log) = run("", &["api", "pane.read", "--params", params]);
+    assert_eq!(log, "pane read w1:p1 --source recent-unwrapped\n");
+    // The wait that the user asked for comes on top of the normal limit.
+    let wait = ["wait-output", "w1:p1", "ready", "--timeout", "4000"];
+    let (output, _) = run("sleep 9; echo '{\"result\":{\"type\":\"ok\"}}'", &wait);
+    assert!(output.status.success(), "{output:?}");
 }
 
 #[test]

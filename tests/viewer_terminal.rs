@@ -206,6 +206,47 @@ fn a_lost_acknowledgement_is_shown_and_not_sent_again() {
 }
 
 #[test]
+fn keys_typed_while_herdr_is_silent_go_nowhere() {
+    let mut viewer = Viewer::start();
+    viewer.herdr().lose_replies("pane.send_text");
+    viewer.herdr().delay_replies(Duration::from_secs(1));
+    // The last byte starts a character that never comes.
+    viewer.type_bytes(b"x\xc3");
+    viewer.wait_for_sent_text("x");
+    viewer.type_bytes(b"rm\r");
+    viewer.wait_for_text("delivery uncertain");
+    viewer.herdr().delay_replies(Duration::ZERO);
+    viewer.type_bytes(b"z");
+    viewer.wait_for_sent_text("xz");
+}
+
+// macOS revokes the terminal of a viewer that is gone.
+#[cfg(target_os = "linux")]
+#[test]
+fn keys_for_a_gone_pane_do_not_reach_the_shell() {
+    let mut viewer = Viewer::start();
+    assert!(wait_until(SOON, || !viewer.is_line_mode()));
+    write_executable(
+        &viewer.temp.path().join("herdr"),
+        "#!/bin/sh\necho read > \"$0.log\"\nsleep 1\nexit 1\n",
+    );
+    viewer.herdr = None;
+    assert!(wait_until(SOON, || !viewer.cli_calls().is_empty()));
+    viewer.type_bytes(b"rm -r x\r");
+    viewer.wait_for_exit();
+    let mut mode = tcgetattr(&viewer._terminal).unwrap();
+    mode.make_raw();
+    rustix::termios::tcsetattr(
+        &viewer._terminal,
+        rustix::termios::OptionalActions::Now,
+        &mode,
+    )
+    .unwrap();
+    let waiting = rustix::io::ioctl_fionread(&viewer._terminal).unwrap();
+    assert_eq!(waiting, 0, "bytes wait for the shell");
+}
+
+#[test]
 fn a_refusal_is_shown_as_a_refusal() {
     let mut viewer = Viewer::start();
     let herdr = viewer.herdr();

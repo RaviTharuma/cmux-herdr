@@ -132,6 +132,11 @@ impl FakeHerdr {
         self.state().refusals.insert(method.to_string(), error);
     }
 
+    /// Answer `method` again after `refuse`.
+    pub fn accept(&self, method: &str) {
+        self.state().refusals.remove(method);
+    }
+
     /// Every request, in order, as its method name.
     pub fn methods(&self) -> Vec<String> {
         let state = self.state();
@@ -234,12 +239,15 @@ fn answer_one_request(mut stream: UnixStream, state: &Mutex<HerdrState>) {
         return;
     }
     let request: Value = serde_json::from_str(&line).unwrap();
-    let delay = state.lock().unwrap().reply_delay;
+    let delay = {
+        let mut state = state.lock().unwrap();
+        state.requests.push(request.clone());
+        state.reply_delay
+    };
     thread::sleep(delay);
     let method = request["method"].as_str().unwrap_or_default().to_string();
     let params = &request["params"];
     let mut state = state.lock().unwrap();
-    state.requests.push(request.clone());
     let reply = match check_request(&method, params) {
         Err(message) => Err((
             "invalid_request".to_string(),

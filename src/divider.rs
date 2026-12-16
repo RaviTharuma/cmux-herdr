@@ -8,7 +8,8 @@ use crate::layout::{pane_rects_from_dicts, tree_from_rects, LayoutNode, LayoutRe
 
 /// The divider in front of a mirrored pane.
 pub struct Divider {
-    horizontal: bool,
+    /// The panes lie side by side.
+    pub is_horizontal: bool,
     /// The panes that touch it on either side.
     before: String,
     after: String,
@@ -26,7 +27,7 @@ impl Divider {
             return None;
         }
         // cmux moves the nearest divider on that side of the pane.
-        let (pane, direction) = match (points > 0.0, self.horizontal) {
+        let (pane, direction) = match (points > 0.0, self.is_horizontal) {
             (true, true) => (&self.before, "-R"),
             (true, false) => (&self.before, "-D"),
             (false, true) => (&self.after, "-L"),
@@ -86,17 +87,17 @@ pub fn find_divider(tree: &Value, listing: &Value, surface: &str) -> Option<Divi
         .iter()
         .map(|(pane_id, rect)| (pane_id.as_str(), *rect))
         .collect();
-    // cmux leaves the layout out while a Dock has panes, and before 0.64.25.
+    // cmux leaves the layout out while a Dock has panes, and before 0.64.23.
     let root = find_layout(tree, &rect_by_pane, own).or_else(|| tree_from_rects(&rects))?;
     let split = split_before(&root, own)?;
-    let horizontal = split.kind == "horizontal";
-    let span = if horizontal {
+    let is_horizontal = split.kind == "horizontal";
+    let span = if is_horizontal {
         split.rect.width
     } else {
         split.rect.height
     };
     Some(Divider {
-        horizontal,
+        is_horizontal,
         before: edge_pane(&split.children[0], &split.kind, true)?,
         after: edge_pane(&split.children[1], &split.kind, false)?,
         position: split.first_child_ratio()?,

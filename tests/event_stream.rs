@@ -270,6 +270,62 @@ fn a_pane_that_closes_before_the_subscription_does_not_end_the_stream() {
 }
 
 #[test]
+fn a_flood_of_events_does_not_hold_back_the_screen() {
+    let run = WatchRun::start(&[("w1:p1", Some("working"))], |_| {});
+    assert!(wait_until(EVENT_DELAY, || run
+        .pill("w1:p1")
+        .contains("working")
+        && run.herdr.subscriber_count() >= 1));
+    run.herdr
+        .set_snapshot(snapshot(&[("w1:p1", Some("blocked"))]));
+    // Faster than the pause that normally ends a batch, but not so fast that the
+    // socket fills up while the plugin works.
+    let is_shown = wait_until(EVENT_DELAY, || {
+        std::thread::sleep(Duration::from_millis(20));
+        run.herdr.publish_status("w1:p1", "w1", "blocked");
+        run.pill("w1:p1").contains("blocked")
+    });
+    assert!(is_shown, "{}", run.watch_log());
+}
+
+#[test]
+fn a_stream_that_always_ends_is_not_opened_in_a_hurry() {
+    let run = WatchRun::start(&[("w1:p1", Some("working"))], |_| {});
+    let opened = || run.herdr.requests("events.subscribe").len();
+    assert!(wait_until(EVENT_DELAY, || run.herdr.subscriber_count() >= 1));
+    let before = opened();
+    wait_until(Duration::from_secs(5), || {
+        run.herdr.disconnect();
+        false
+    });
+    let again = opened() - before;
+    assert!((1..=4).contains(&again), "opened {again} times in 5 s");
+}
+
+#[test]
+fn a_failed_refresh_is_made_up_for_at_once() {
+    let run = WatchRun::start(&[("w1:p1", None)], |_| {});
+    assert!(wait_until(EVENT_DELAY, || run.mirrored()
+        == ids(&["w1:p1"])
+        && run.herdr.subscriber_count() >= 1));
+    let grown = snapshot(&[("w1:p1", None), ("w1:p2", None)]);
+    run.herdr.set_snapshot(grown);
+    run.herdr
+        .refuse("session.snapshot", "internal_error", "busy");
+    let before = run.herdr.requests("session.snapshot").len();
+    let pane = json!({"pane_id": "w1:p2", "tab_id": "w1:t1", "workspace_id": "w1"});
+    run.herdr.publish("pane.created", json!({"pane": pane}));
+    let has_failed = || run.herdr.requests("session.snapshot").len() > before;
+    assert!(wait_until(EVENT_DELAY, has_failed));
+    run.herdr.accept("session.snapshot");
+    assert!(
+        wait_until(EVENT_DELAY, || run.mirrored() == ids(&["w1:p1", "w1:p2"])),
+        "{}",
+        run.watch_log()
+    );
+}
+
+#[test]
 fn doctor_without_a_watch_record_creates_nothing() {
     let temp = tempfile::tempdir().unwrap();
     let state = temp.path().join("state");
