@@ -719,7 +719,7 @@ fn the_viewer_of_a_closed_pane_goes_away() {
 #[test]
 fn a_tab_that_runs_no_viewer_stays_open() {
     // cmux closes the idle shell without asking.
-    for command in [json!("vim notes.txt"), Value::Null] {
+    for command in [Value::Null, json!("vim notes.txt")] {
         let tree = json!(["down", 0.5, "p1", "p2"]);
         let run = Projection::start(snapshot(&[("w1:t1", tree)]));
         run.mirror_cleanly(&["--prune"]);
