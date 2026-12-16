@@ -16,6 +16,7 @@ use serde_json::{json, Map, Value};
 use crate::api::{self, ApiError, ApiOutcome, HerdrApi};
 use crate::bridge::{self, BridgeError, API_TIMEOUT};
 use crate::state::{self, SystemEnv};
+use crate::viewer_writer::ViewerWriter;
 
 static VERSION: LazyLock<String> = LazyLock::new(crate::version::read_version);
 
@@ -1780,6 +1781,10 @@ fn cmd_clear(m: &ArgMatches) -> i32 {
 }
 
 fn cmd_sync(m: &ArgMatches) -> i32 {
+    sync_status(m, s(m, "workspace"))
+}
+
+fn sync_status(m: &ArgMatches, workspace: Option<&str>) -> i32 {
     if let Err(code) = ensure_herdr() {
         return code;
     }
@@ -1787,7 +1792,7 @@ fn cmd_sync(m: &ArgMatches) -> i32 {
         Ok(value) => value,
         Err(error) => return die(error),
     };
-    let Some(workspace) = resolve_workspace(s(m, "workspace")) else {
+    let Some(workspace) = resolve_workspace(workspace) else {
         return die(
             "could not resolve cmux workspace for status sync. Need a complete host fingerprint (CMUX_SURFACE_ID + HERDR_SOCKET_PATH) so identify --surface can pin the caller workspace, or pass --workspace explicitly. cmux-herdr will not borrow bare focused workspace (same fail-closed rule as cmux ssh-tmux launch context).",
         );
@@ -1805,7 +1810,8 @@ fn cmd_sync(m: &ArgMatches) -> i32 {
         }
         return 0;
     }
-    crate::mirror::remember_parent_workspace(&SystemEnv, &workspace);
+    let uuid = crate::viewers::is_uuid(&workspace).then_some(workspace.as_str());
+    crate::mirror::remember_parent_workspace(&SystemEnv, &workspace, uuid);
     let tabs: HashMap<String, crate::model::Tab> = snap
         .tabs
         .iter()
@@ -1839,6 +1845,7 @@ fn cmd_sync(m: &ArgMatches) -> i32 {
     let mut errors = Vec::new();
     let mut desired = HashSet::new();
     let mut write_meta = Map::new();
+    let shown = list_status_keys(&workspace);
     for pane in &panes {
         let key = pane.status_key();
         desired.insert(key.clone());
@@ -1850,7 +1857,8 @@ fn cmd_sync(m: &ArgMatches) -> i32 {
         counts[&status] = json!(counts[&status].as_i64().unwrap_or(0) + 1);
         let prior = state::prior_for_pane(pane, previous);
         let payload = crate::status::status_write_payload(pane, Some(&tabs), Some(prior));
-        if !crate::status::should_write_status_pill(&payload, Some(prior)) {
+        // A restart of cmux takes the pills away.
+        if shown.contains(&key) && !crate::status::should_write_status_pill(&payload, Some(prior)) {
             skipped.push(key);
             continue;
         }
@@ -1884,7 +1892,7 @@ fn cmd_sync(m: &ArgMatches) -> i32 {
     }
     let mut stale = Vec::new();
     if !b(m, "no-clear-stale") {
-        for key in list_status_keys(&workspace) {
+        for key in shown {
             if !desired.contains(&key)
                 && !snap.panes.is_empty()
                 && bridge::cmux_cmd(&["clear-status", &key], Some(&workspace))
@@ -2855,6 +2863,7 @@ fn cmd_mirror(m: &ArgMatches) -> i32 {
         tmux,
         b(m, "dry-run"),
         !b(m, "no-log"),
+        &mut ViewerWriter::default(),
     ) {
         Ok(value) => value,
         Err(error) => return die(error),
@@ -2877,6 +2886,9 @@ const NEEDS_ABSOLUTE_SOCKET: &str = "need an absolute Herdr socket (--socket or 
 
 const FIRST_OFFLINE_PAUSE: Duration = Duration::from_millis(500);
 const LAST_OFFLINE_PAUSE: Duration = Duration::from_secs(5);
+/// How long a tab that a person seems to use is left alone before the next look.
+const LEFT_TAB_PAUSE: Duration = Duration::from_secs(3);
+const CLOCK_TOLERANCE: Duration = Duration::from_secs(5);
 
 type WatchPump = crate::pump::LivePump<crate::pump::ApiTransport<'static>>;
 
@@ -2915,18 +2927,15 @@ fn watch_reconcile_host(
     let fingerprint = watch_fingerprint_key();
     let decision = crate::handoff::resolve_writer(&fingerprint, None, None);
     if decision.yields() {
-        if let Some(mut host) = live_host.take() {
-            let _ = host.detach();
-            watch_note(
-                note,
-                "cmux-herdr watch: yielded to native (Herdr session left running)".into(),
-            );
-        } else {
-            watch_note(
-                note,
-                "cmux-herdr watch: native owns this host; plugin apply idle".into(),
-            );
-        }
+        let yielded = live_host.take().map(|mut host| host.detach()).is_some();
+        let text = match decision.lease.filter(|_| decision.foreign_plugin) {
+            Some(lease) => note_other_watch(lease.pid),
+            None if yielded => {
+                "cmux-herdr watch: yielded to native (Herdr session left running)".into()
+            }
+            None => "cmux-herdr watch: native owns this host; plugin apply idle".into(),
+        };
+        watch_note(note, text);
         return Ok(());
     }
     if let Some(host) = live_host.as_mut() {
@@ -2937,17 +2946,16 @@ fn watch_reconcile_host(
             .ok_or("live host has no writer lease")?;
         let lease = crate::handoff::heartbeat_writer(owned, &host.socket_path, &endpoint_hash)
             .map_err(|error| format!("writer heartbeat failed: {error}"))?;
-        if lease.is_none() {
-            let _ = host.detach();
-            *live_host = None;
-            watch_note(
-                note,
-                "cmux-herdr watch: yielded to native (Herdr session left running)".into(),
-            );
-        } else {
+        if lease.is_some() {
             host.writer_lease = lease;
+            return Ok(());
         }
-        return Ok(());
+        // It ran out while this process hung or the computer slept.
+        let _ = host.detach();
+        *live_host = None;
+        if crate::handoff::resolve_writer(&fingerprint, None, None).yields() {
+            return watch_reconcile_host(m, live_host, note);
+        }
     }
     let (host, attached) = match watch_attach_from_snapshot() {
         Ok(attached) => attached,
@@ -2993,8 +3001,13 @@ fn make_watch_pump() -> WatchPump {
     crate::pump::LivePump::new(crate::pump::ApiTransport::new(Some(api)))
 }
 
-fn watch_sync_pills(m: &ArgMatches) -> Result<(), String> {
-    let code = cmd_sync(m);
+fn note_other_watch(pid: i64) -> String {
+    format!("cmux-herdr watch: another cmux-herdr (process {pid}) writes to this cmux workspace; waiting until it stops")
+}
+
+fn watch_sync_pills(m: &ArgMatches, writer: &ViewerWriter) -> Result<(), String> {
+    let workspace = writer.workspace_uuid.as_deref();
+    let code = sync_status(m, workspace.or(s(m, "workspace")));
     if code == 0 {
         Ok(())
     } else {
@@ -3002,13 +3015,13 @@ fn watch_sync_pills(m: &ArgMatches) -> Result<(), String> {
     }
 }
 
-fn watch_project(m: &ArgMatches) -> Result<(), String> {
+fn watch_project(m: &ArgMatches, writer: &mut ViewerWriter) -> Result<(), String> {
     // A Herdr that hangs has already held this turn up once.
     if WATCH_STOP.load(Ordering::Relaxed) {
         return Ok(());
     }
     if !b(m, "mirror") && !tmux_parity(m) {
-        return watch_sync_pills(m);
+        return watch_sync_pills(m, writer);
     }
     let tmux = tmux_parity(m);
     let result = crate::mirror::mirror_to_cmux(
@@ -3025,8 +3038,12 @@ fn watch_project(m: &ArgMatches) -> Result<(), String> {
         tmux,
         b(m, "dry-run"),
         false,
+        writer,
     )
     .map_err(|error| error.to_string())?;
+    if writer.waits_for().is_some() {
+        return Ok(());
+    }
     let formatted = crate::mirror::format_mirror_plan(&result);
     println!("{}", formatted.lines().next().unwrap_or_default());
     Ok(())
@@ -3046,6 +3063,7 @@ fn watch_resync(
 
 fn watch_apply_events(
     m: &ArgMatches,
+    writer: &mut ViewerWriter,
     live_host: Option<&mut crate::live::LiveApplyHost>,
     pump: Option<&mut WatchPump>,
     events: &[Value],
@@ -3054,7 +3072,7 @@ fn watch_apply_events(
     if let (Some(live_host), Some(pump)) = (live_host, pump) {
         if event_gap {
             watch_resync(live_host, pump, "event_gap")?;
-            return watch_project(m);
+            return watch_project(m, writer);
         }
         if events.is_empty() {
             let _ = pump.poll(Some(live_host));
@@ -3070,17 +3088,17 @@ fn watch_apply_events(
         };
         if let Some(changed) = pumped.iter().find(|result| wants(result, "project")) {
             watch_resync(live_host, pump, &changed.log)?;
-            return watch_project(m);
+            return watch_project(m, writer);
         }
         if pumped.iter().any(|result| wants(&result, "pills")) {
-            return watch_sync_pills(m);
+            return watch_sync_pills(m, writer);
         }
         return Ok(());
     }
     if event_gap || events.is_empty() || tmux_parity(m) {
-        watch_project(m)
+        watch_project(m, writer)
     } else {
-        watch_sync_pills(m)
+        watch_sync_pills(m, writer)
     }
 }
 
@@ -3113,6 +3131,35 @@ fn watch_pause(duration: Duration) {
             Duration::from_millis(250)
                 .min(deadline.saturating_duration_since(std::time::Instant::now())),
         );
+    }
+}
+
+/// The two clocks at one moment. Only the wall clock goes on while the computer
+/// sleeps.
+struct ClockReading {
+    steady: std::time::Instant,
+    wall: std::time::SystemTime,
+}
+
+impl ClockReading {
+    fn now() -> Self {
+        Self {
+            steady: std::time::Instant::now(),
+            wall: std::time::SystemTime::now(),
+        }
+    }
+
+    /// True when the wall clock jumped since then.
+    fn has_jumped(&self) -> bool {
+        let steady = self.steady.elapsed();
+        self.wall
+            .elapsed()
+            .map_or(true, |wall| wall.abs_diff(steady) > CLOCK_TOLERANCE)
+    }
+
+    /// True when much more time went by than was planned: this process stood still.
+    fn has_overrun(&self, planned: Duration) -> bool {
+        self.steady.elapsed() > planned + CLOCK_TOLERANCE
     }
 }
 
@@ -3159,9 +3206,17 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
     let mut note = String::new();
     let mut errors = ErrorDeduplicator::default();
 
+    let mut writer = if want_events {
+        ViewerWriter::for_watch(s(m, "workspace"))
+    } else {
+        ViewerWriter::default()
+    };
+
     let mut initial = true;
     let mut offline_pause: Option<Duration> = None;
+    let mut cmux_pause: Option<Duration> = None;
     let mut last_resync: Option<std::time::Instant> = None;
+    let mut clocks = ClockReading::now();
     let periodic_resync = Duration::from_secs_f64((interval * 10.0).max(15.0));
     while !WATCH_STOP.load(Ordering::Relaxed) {
         if let Err(reason) = find_named_herdr() {
@@ -3179,18 +3234,37 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
                 // Only the heartbeat: this is still the writer.
                 let _ = watch_reconcile_host(m, &mut live_host, &mut note);
             }
+            let _ = writer.renew();
             offline_pause = Some(pause);
             watch_pause(pause);
             continue;
         }
-        let is_back = offline_pause.take().is_some();
+        let mut is_back = offline_pause.take().is_some();
         if is_back {
             eprintln!("cmux-herdr watch: Herdr answers again");
+        }
+        if let Some(pause) = cmux_pause {
+            if crate::viewers::find_cmux().is_err() {
+                if live_host.is_some() {
+                    let _ = watch_reconcile_host(m, &mut live_host, &mut note);
+                }
+                let _ = writer.renew();
+                cmux_pause = Some((pause * 2).min(LAST_OFFLINE_PAUSE));
+                watch_pause(pause);
+                continue;
+            }
+            eprintln!("cmux-herdr watch: cmux answers again");
+            cmux_pause = None;
+            is_back = true;
+        }
+        if is_back {
             last_resync = None;
+            clocks = ClockReading::now();
         }
         if let Some(pump) = pump.as_mut() {
             pump.transport.is_silent = false;
         }
+        let was_waiting = writer.waits_for().is_some();
         let iteration = (|| -> Result<(), String> {
             // Events count from here on, so the first snapshot comes after this.
             if initial && stream.as_mut().is_some_and(|stream| stream.refresh()) {
@@ -3207,13 +3281,14 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
                     if let Some(mut old_pump) = pump.take() {
                         old_pump.close();
                     }
+                    writer.release();
                 }
             }
             if initial {
                 if let (Some(host), Some(pump)) = (live_host.as_mut(), pump.as_mut()) {
                     let _ = pump.poll(Some(host));
                 }
-                watch_project(m)?;
+                watch_project(m, &mut writer)?;
                 initial = false;
                 last_resync = Some(std::time::Instant::now());
                 if let Some(stream) = stream.as_mut() {
@@ -3222,6 +3297,7 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
                 return Ok(());
             }
             if let Some(stream) = stream.as_mut() {
+                let waiting = ClockReading::now();
                 let (events, lost) = if stream.is_open() {
                     stream.wait(wait)
                 } else {
@@ -3230,10 +3306,23 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
                     }
                     (Vec::new(), false)
                 };
-                let lost = stream.leave_replaced_server() || lost;
+                let mut lost = stream.leave_replaced_server() || lost;
+                if clocks.has_jumped() || waiting.has_overrun(wait) {
+                    eprintln!("cmux-herdr watch: the computer or this process slept, or the clock was set; reading everything again");
+                    stream.leave();
+                    lost = true;
+                }
+                clocks = ClockReading::now();
                 if lost && find_named_herdr().is_err() {
                     // The next turn says so and waits.
                     return Ok(());
+                }
+                lost |= writer.renew().is_err();
+                if writer.waits_for().is_some() {
+                    if !writer.may_take_over() {
+                        return Ok(());
+                    }
+                    lost = true;
                 }
                 let is_due = live_host.is_some()
                     && pump.is_some()
@@ -3245,7 +3334,14 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
                 if event_gap || panes_changed || !stream.is_open() {
                     event_gap |= stream.refresh();
                 }
-                watch_apply_events(m, live_host.as_mut(), pump.as_mut(), &events, event_gap)?;
+                watch_apply_events(
+                    m,
+                    &mut writer,
+                    live_host.as_mut(),
+                    pump.as_mut(),
+                    &events,
+                    event_gap,
+                )?;
                 if event_gap {
                     last_resync = Some(std::time::Instant::now());
                 }
@@ -3253,18 +3349,43 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
                     stream.note_refresh();
                 }
             } else {
-                watch_project(m)?;
+                watch_project(m, &mut writer)?;
             }
             Ok(())
         })();
         match iteration {
             Ok(()) => errors.success(),
             Err(error) => {
-                errors.report(format!("cmux-herdr: {error}"));
                 initial = false;
                 // The change is not shown yet, so read a snapshot next time.
                 last_resync = None;
+                if let Err(reason) = crate::viewers::find_cmux() {
+                    eprintln!("cmux-herdr watch: cmux does not answer ({reason}). Waiting until it is back");
+                    if let Some(stream) = stream.as_mut() {
+                        stream.note_cmux_away(reason);
+                    }
+                    cmux_pause = Some(FIRST_OFFLINE_PAUSE);
+                    continue;
+                }
+                errors.report(format!("cmux-herdr: {error}"));
             }
+        }
+        if let Some(pid) = writer.waits_for() {
+            watch_note(&mut note, note_other_watch(pid));
+        } else if was_waiting {
+            watch_note(
+                &mut note,
+                "cmux-herdr watch: the other one is gone; this one writes to cmux now".into(),
+            );
+        }
+        if let Some(stream) = stream.as_mut() {
+            stream.show_record(writer.waits_for().is_none());
+        }
+        if writer.has_left_tabs {
+            // Make the next full look come sooner.
+            let soon = std::time::Instant::now() + LEFT_TAB_PAUSE;
+            let due = soon.checked_sub(periodic_resync);
+            last_resync = last_resync.and_then(|last| Some(last.min(due?)));
         }
         if !want_events {
             watch_pause(wait);
@@ -3320,6 +3441,27 @@ fn live_inputs() -> Result<
     Ok((snap, windows, socket))
 }
 
+fn print_restored_viewers(viewers: &Value) {
+    let rows = |key: &str| viewers[key].as_array().cloned().unwrap_or_default();
+    if viewers.is_object() {
+        println!(
+            "viewers: {} back in their tabs, {} in a new tab",
+            rows("restored").len(),
+            rows("created").len()
+        );
+    }
+    if let Some(pid) = viewers["waits_for_pid"].as_i64() {
+        println!("  another cmux-herdr (process {pid}) writes to this cmux workspace");
+    }
+    for tab in rows("left") {
+        let (pane, reason) = (plain(&tab["pane_id"]), plain(&tab["reason"]));
+        println!("  left as it is: the tab of {pane}: {reason}");
+    }
+    for error in rows("errors") {
+        println!("  error: {}", plain(&error));
+    }
+}
+
 fn cmd_live(name: &str, m: &ArgMatches) -> i32 {
     if let Err(code) = ensure_herdr() {
         return code;
@@ -3346,7 +3488,22 @@ fn cmd_live(name: &str, m: &ArgMatches) -> i32 {
         "detach" => crate::live::detach_live(&windows, &socket),
         "restore" => {
             let sessions = crate::live::sessions_from_snapshot(&snap);
-            let (_, payload) = crate::live::restore_live(&windows, &sessions, &socket);
+            let (host, mut payload) = crate::live::restore_live(&windows, &sessions, &socket);
+            // Without a host another writer is at work, and its `watch` does this.
+            if host.is_some() {
+                match crate::mirror::restore_viewers(&snap) {
+                    Ok(Some(viewers)) => {
+                        let is_done =
+                            viewers["errors"] == json!([]) && viewers["waits_for_pid"].is_null();
+                        if payload["outcome"] == json!("no_persist") && is_done {
+                            payload["ok"] = json!(true);
+                        }
+                        payload["viewers"] = viewers;
+                    }
+                    Ok(None) => {}
+                    Err(error) => payload["viewers"] = json!({"errors": [error.to_string()]}),
+                }
+            }
             payload
         }
         "sessions" => crate::live::list_sessions_live(&snap, &socket),
@@ -3409,7 +3566,8 @@ fn cmd_live(name: &str, m: &ArgMatches) -> i32 {
                             .map(plain)
                             .unwrap_or_default(),
                         plain(&payload["server_stopped"])
-                    )
+                    );
+                    print_restored_viewers(&payload["viewers"]);
                 }
             }
             "sessions" => {
@@ -3610,6 +3768,17 @@ mod tests {
         assert!(build_parser()
             .try_get_matches_from(["cmux-herdr", "resize-pane", "--direction", "diagonal"])
             .is_err());
+    }
+    #[test]
+    fn a_wall_clock_that_ran_on_alone_counts_as_sleep() {
+        // While the computer sleeps the steady clock stands still.
+        let hour = Duration::from_secs(3600);
+        let mut clocks = ClockReading::now();
+        assert!(!clocks.has_jumped());
+        clocks.wall -= hour;
+        assert!(clocks.has_jumped());
+        clocks.wall += 2 * hour;
+        assert!(clocks.has_jumped(), "the clock was set back");
     }
     #[test]
     fn error_deduplicator_resets_after_success() {

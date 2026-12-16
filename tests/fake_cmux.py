@@ -8,7 +8,10 @@ $FAKE_CMUX_LOG. A state with "old": true plays a cmux before 0.64.23: its tree
 has no layout and it closes a surface without asking. "dock": true opens a Dock.
 "fail" lists commands that exist but fail, "shown": false puts another workspace
 in front, "slow": true serves the geometry from before a resize once more, as
-the real app does for up to some 100 ms.
+the real app does for up to some 100 ms. "down": true plays a closed app.
+"shell" of a surface is the pid of the process group leader in it, "ready":
+false says that it never started a process. Only tests call "fake-restart": the
+app ends and comes back with its session, like the real one after a quit.
 """
 import fcntl
 import json
@@ -41,13 +44,49 @@ def new_state():
         "focused": "surface:1",
         "shown": True,
         "status": {},
+        "boot": 0,
+        "uuids": {},
     }
 
 
+BOOT = 0
+UUIDS = {}
+
+
 def uuid(ref):
+    """A UUID survives a restart. A ref does not, and names something else then."""
+    if ref in UUIDS:
+        return UUIDS[ref]
     kind, number = ref.split(":")
     prefix = {"window": "0", "workspace": "1", "pane": "2", "surface": "3"}[kind]
-    return "%s0000000-0000-4000-8000-%012d" % (prefix, int(number))
+    return "%s0000000-0000-4000-8%03d-%012d" % (prefix, BOOT, int(number))
+
+
+def restart(state):
+    """Windows, workspaces and surfaces keep their UUID, panes do not. Every
+    program is gone; a surface that a person sees has a new shell."""
+    old = {kind: list(state[kind + "s"]) for kind in ("surface", "pane")}
+    new = {ref: "%s:%d" % (kind, index + 1) for kind in old for index, ref in enumerate(reversed(old[kind]))}
+    uuids = {new[ref]: uuid(ref) for ref in old["surface"]}
+    workspace = "workspace:%d" % (int(state["workspace"].split(":")[1]) + 1)
+    uuids[workspace] = uuid(state["workspace"])
+
+    def rename(node):
+        return new[node] if isinstance(node, str) else dict(node, children=[rename(child) for child in node["children"]])
+
+    state.update(
+        boot=state["boot"] + 1,
+        uuids=uuids,
+        workspace=workspace,
+        next=max(len(refs) for refs in old.values()) + 1,
+        focused=new[state["focused"]],
+        tree=rename(state["tree"]),
+        panes={new[ref]: {"surfaces": [new[x] for x in pane["surfaces"]], "selected": new[pane["selected"]]}
+               for ref, pane in state["panes"].items()},
+        surfaces={new[ref]: {"title": surface["title"], "command": None, "ready": state["shown"]}
+                  for ref, surface in state["surfaces"].items()},
+        status={},
+    )
 
 
 def both(kind, ref):
@@ -199,7 +238,7 @@ class Cmux:
         if command == "respawn-pane":
             opts, _ = self.options(args, ["--surface", "--command", "--workspace"])
             surface = self.resolve("surface", opts["--surface"])
-            s["surfaces"][surface]["command"] = opts["--command"]
+            s["surfaces"][surface].update(command=opts["--command"], ready=True, shell=None)
             # The real cmux moves the focus to a respawned surface that its pane shows.
             if s["panes"][self.pane_of(surface)]["selected"] == surface:
                 self.select(surface)
@@ -251,7 +290,8 @@ class Cmux:
         if command == "list-panels":
             self.options(args, ["--workspace"])
             surfaces = [
-                dict(id=uuid(ref), ref=ref, title=surface["title"], type="terminal", tmux_start_command=surface["command"])
+                dict(id=uuid(ref), ref=ref, title=surface["title"], type="terminal", tmux_start_command=surface["command"],
+                     initial_command=surface.get("initial"), resume_binding=None)
                 for ref, surface in s["surfaces"].items()
             ]
             return dict(both("workspace", s["workspace"]), surfaces=surfaces)
@@ -280,9 +320,28 @@ class Cmux:
                 params = json.loads(" ".join(args[1:]) or "{}")
             except ValueError as error:
                 raise CmuxError("rpc params must be valid JSON: %s" % error)
-            if args[0] != "pane.resize":
+            if args[0] in s.get("fail", []) or args[0] not in ("pane.resize", "debug.terminals", "agent.resolve_delivery_target"):
                 raise CmuxError("method_not_found: Unknown method")
-            return self.resize(params)
+            if args[0] == "pane.resize":
+                return self.resize(params)
+            if args[0] == "debug.terminals":
+                return {"terminals": [
+                    dict(both("surface", ref), **both("workspace", s["workspace"]), tty=surface.get("tty"),
+                         runtime_surface_ready=surface.get("ready", True), tmux_start_command=surface["command"])
+                    for ref, surface in s["surfaces"].items()
+                ]}
+            if params.get("pid_resolution") != "controlling_tty":
+                raise CmuxError("invalid_params: pid_resolution")
+            found = [ref for ref, surface in s["surfaces"].items() if surface.get("shell") == params["pid"]]
+            if not found:
+                raise CmuxError("not_found: No live delivery target")
+            return dict(both("surface", found[0]), **both("workspace", s["workspace"]), source="pid")
+        if command == "ping":
+            return "PONG"
+        if command == "events":
+            if args != ["--snapshot"]:
+                raise CmuxError("unknown flag '%s'" % args)
+            return {"type": "ack", "protocol": "cmux-events", "boot_id": "boot-%d" % s["boot"]}
         if command == "identify":
             self.options(args, ["--surface", "--workspace"], ["--no-caller"])
             caller = dict(both("surface", "surface:1"), **both("workspace", s["workspace"]))
@@ -391,21 +450,27 @@ def main(argv):
         if os.path.exists(path):
             with open(path) as file:
                 state.update(json.load(file))
+        global BOOT
+        BOOT = state["boot"]
+        UUIDS.update(state["uuids"])
         command = args[0] if args else ""
         known = {"tree", "identify", "close-surface", "log", "set-status", "clear-status", "list-status",
                  "set-progress", "clear-progress", "reorder-surface", "focus-panel", "resize-pane",
-                 "list-panes", "list-panels", "rpc"} | set(HELP)
+                 "list-panes", "list-panels", "rpc", "ping", "events", "fake-restart"} | set(HELP)
         if command not in known:
             raise CmuxError("Unknown command '%s'. Run 'cmux --help' for the full command list." % command, 2)
         if "--help" in args:
             print(HELP.get(command, "Usage: cmux %s" % command))
             return
-        result = Cmux(state).run(command, args[1:])
+        if state.get("down"):
+            raise CmuxError("Failed to connect to socket at /tmp/cmux.sock (Connection refused, errno 61)")
+        result = restart(state) if command == "fake-restart" else Cmux(state).run(command, args[1:])
         with open(path + ".new", "w") as file:
             json.dump(state, file, indent=1)
         os.replace(path + ".new", path)
     if isinstance(result, dict):
-        print(json.dumps(format_ids(result, mode)))
+        # rpc prints the reply of the app as it is.
+        print(json.dumps(format_ids(result, "both" if command == "rpc" else mode)))
     elif result:
         print(result)
 

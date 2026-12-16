@@ -262,21 +262,24 @@ pub fn load_parent_binding(env: &dyn HostEnv, fp: &Fingerprint) -> Option<String
     if !binding_matches_fingerprint(&data, fp) {
         return None;
     }
-    match data.get("workspace_ref") {
-        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
-        _ => None,
-    }
+    // A ref names another workspace after a restart of cmux, the UUID does not.
+    ["workspace_uuid", "workspace_ref"]
+        .iter()
+        .find_map(|key| data.get(key)?.as_str().filter(|id| !id.is_empty()))
+        .map(str::to_string)
 }
 
 /// Persist the parent-binding workspace ref (`_save_parent_binding`).
 pub fn save_parent_binding(
     env: &dyn HostEnv,
     workspace: &str,
+    uuid: Option<&str>,
     fp: &Fingerprint,
 ) -> std::io::Result<()> {
     let dir = state_dir(env);
     let mut payload = Map::new();
     payload.insert("workspace_ref".into(), Value::String(workspace.to_string()));
+    payload.insert("workspace_uuid".into(), json!(uuid));
     for (k, v) in fp.as_json_fields() {
         payload.insert(k.into(), v);
     }

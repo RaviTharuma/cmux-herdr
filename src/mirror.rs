@@ -32,6 +32,8 @@ use crate::layout::{
 use crate::model::{Pane, Snapshot, Tab};
 use crate::socket::{request_once, ErrorStage, SocketError, ANSWER_TIMEOUT, OVERSIZED_LINE};
 use crate::state::{self, SystemEnv};
+use crate::viewer_writer::ViewerWriter;
+use crate::viewers::{self, shows_pane, viewer_surface};
 
 pub const ATTACH_ENV: &str = "CMUX_HERDR_ATTACH_PANE";
 pub const SIZE_AUTHORITY_ENV: &str = "CMUX_HERDR_SIZE_AUTHORITY";
@@ -551,9 +553,8 @@ pub fn plan_mirror(
     let engine_created = engine_hints.map(|value| string_set(value.get("created_pane_ids")));
 
     let mapped_surface = |pane_id: &str| -> Option<String> {
-        let entry = existing_mirrors?.get(pane_id)?.as_object()?;
-        let surface = entry.get("cmux_surface_id")?.as_str()?;
-        if surface.is_empty() || live_surface_ids.is_some_and(|live| !live.contains(surface)) {
+        let surface = viewer_surface(existing_mirrors?.get(pane_id)?)?;
+        if live_surface_ids.is_some_and(|live| !live.contains(surface)) {
             None
         } else {
             Some(surface.to_string())
@@ -768,6 +769,12 @@ pub fn format_mirror_plan(result: &Value) -> String {
         );
     }
 
+    if let Some(pid) = get("waits_for_pid").and_then(Value::as_i64) {
+        return format!(
+            "herdr → cmux mirror  SKIPPED (another cmux-herdr, process {pid}, writes to this workspace)"
+        );
+    }
+
     let plan = object_or_empty(get("plan"));
     let plan_get = |key: &str| plan.and_then(|value| value.get(key));
     let scope = python_str(get("scope"));
@@ -793,6 +800,25 @@ pub fn format_mirror_plan(result: &Value) -> String {
         format!("  moved   {}", sequence_len(plan_get("moved"))),
         format!("  focused {}", sequence_len(plan_get("focused"))),
     ];
+    let restored = string_sequence(plan_get("restored"));
+    if !restored.is_empty() {
+        lines.push(format!(
+            "  restored {}: {}",
+            restored.len(),
+            restored.join(", ")
+        ));
+    }
+    for tab in plan_get("left")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        lines.push(format!(
+            "  left as it is: the tab of {}: {}",
+            python_str(tab.get("pane_id")),
+            python_str(tab.get("reason"))
+        ));
+    }
     if truthy(get("tmux_parity")) {
         lines[0].push_str("  tmux-parity");
     }
@@ -1139,13 +1165,9 @@ fn extract_cmux_id(payload: &Value, keys: &[&str]) -> Option<String> {
 fn extract_identify_workspace(payload: &Value) -> Option<String> {
     const KEYS: &[&str] = &["workspace_ref", "workspace_id", "workspace"];
     let object = payload.as_object()?;
-    for nest in ["caller", "focused"] {
-        if let Some(found) = object
-            .get(nest)
-            .and_then(|value| extract_cmux_id(value, KEYS))
-        {
-            return Some(found);
-        }
+    if let Some(caller) = object.get("caller") {
+        // Null: cmux does not know the surface. The focused workspace is no answer.
+        return extract_cmux_id(caller, KEYS);
     }
     extract_cmux_id(payload, KEYS)
 }
@@ -1180,20 +1202,26 @@ pub fn resolve_cmux_workspace_with<R: CmuxRunner>(
         return None;
     }
 
-    if let Some(workspace) = state::load_parent_binding(env, &fingerprint) {
-        return Some(workspace);
+    let stored = state::load_parent_binding(env, &fingerprint).or_else(|| {
+        let association = state::load_association_map(env, &fingerprint);
+        let workspace = association["cmux_workspace"].as_str();
+        workspace.filter(|id| !id.is_empty()).map(str::to_string)
+    });
+    if stored.as_deref().is_some_and(viewers::is_uuid) {
+        return stored;
     }
+    // A stored ref alone can be from before a restart of cmux.
+    let found = identify_workspace_with(runner, fingerprint.cmux_surface_id.as_deref()?);
+    found.or(stored).or_else(|| {
+        // Validated env fallback: only after a complete fingerprint pins this host.
+        // Never used alone — that was the stale nested-shell thrash class.
+        env.var("CMUX_WORKSPACE_ID")
+            .filter(|value| !value.is_empty())
+    })
+}
 
-    let association = state::load_association_map(env, &fingerprint);
-    if let Some(workspace) = association
-        .get("cmux_workspace")
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-    {
-        return Some(workspace.to_string());
-    }
-
-    let surface = fingerprint.cmux_surface_id.as_deref()?;
+/// The workspace that this cmux surface is in now.
+fn identify_workspace_with<R: CmuxRunner>(runner: &mut R, surface: &str) -> Option<String> {
     for args in [
         vec![
             "identify".to_string(),
@@ -1209,18 +1237,14 @@ pub fn resolve_cmux_workspace_with<R: CmuxRunner>(
             }
         }
     }
-
-    // Validated env fallback: only after a complete fingerprint pins this host.
-    // Never used alone — that was the stale nested-shell thrash class.
-    env.var("CMUX_WORKSPACE_ID")
-        .filter(|value| !value.is_empty())
+    None
 }
 
 /// Persist the resolved outer workspace for this host fingerprint.
-pub fn remember_parent_workspace(env: &dyn state::HostEnv, workspace: &str) {
+pub fn remember_parent_workspace(env: &dyn state::HostEnv, workspace: &str, uuid: Option<&str>) {
     let fingerprint = state::collect_host_fingerprint(env);
     if state::fingerprint_missing_fields(&fingerprint).is_empty() {
-        if let Err(error) = state::save_parent_binding(env, workspace, &fingerprint) {
+        if let Err(error) = state::save_parent_binding(env, workspace, uuid, &fingerprint) {
             eprintln!("cmux-herdr: warning: could not persist parent binding: {error}");
         }
     }
@@ -1398,10 +1422,7 @@ fn runs_viewer<R: CmuxRunner>(
     Ok(surfaces
         .find(|row| has_cmux_id(row, surface))
         .and_then(|row| row["tmux_start_command"].as_str())
-        .is_some_and(|command| {
-            let command = command.replace('\'', "");
-            command.ends_with(&format!(" attach-pane {pane_id}"))
-        }))
+        .is_some_and(|command| shows_pane(command, pane_id)))
 }
 
 /// Bring the divider in front of `surface` to `ratio`. False when cmux cannot
@@ -1493,7 +1514,7 @@ fn order_tabs_with<R: CmuxRunner>(
 }
 
 /// The tabs of every cmux pane in a `tree` reply.
-fn collect_cmux_panes<'a>(node: &'a Value, panes: &mut Vec<&'a Vec<Value>>) {
+pub(crate) fn collect_cmux_panes<'a>(node: &'a Value, panes: &mut Vec<&'a Vec<Value>>) {
     match node {
         Value::Object(object) => {
             for (key, value) in object {
@@ -1565,7 +1586,7 @@ fn restore_focus_with<R: CmuxRunner>(
     }
 }
 
-fn collect_ids(node: &Value, found: &mut HashSet<String>) {
+pub(crate) fn collect_ids(node: &Value, found: &mut HashSet<String>) {
     match node {
         Value::Object(object) => {
             for (key, value) in object {
@@ -1616,10 +1637,6 @@ pub fn list_live_surface_ids_with<R: CmuxRunner>(
     None
 }
 
-pub fn list_live_surface_ids(workspace: Option<&str>) -> Option<HashSet<String>> {
-    list_live_surface_ids_with(&mut SystemCmuxRunner, workspace)
-}
-
 pub fn load_mirrors() -> Value {
     let fingerprint = state::collect_host_fingerprint(&SystemEnv);
     state::load_association_map(&SystemEnv, &fingerprint)
@@ -1641,7 +1658,12 @@ pub fn save_mirrors(mirrors: &Value, workspace: Option<&str>) -> Result<(), Mirr
         fields.remove(EMPTY_SINCE);
     }
     if let Some(workspace) = workspace.filter(|value| !value.is_empty()) {
-        association["cmux_workspace"] = json!(workspace);
+        let is_uuid = viewers::is_uuid(workspace);
+        association[if is_uuid {
+            "cmux_workspace_uuid"
+        } else {
+            "cmux_workspace"
+        }] = json!(workspace);
     }
     state::save_association_map(&SystemEnv, &association, &fingerprint)
         .map_err(|error| MirrorError(error.to_string()))
@@ -1714,7 +1736,7 @@ fn attach_argv(pane_id: &str) -> Vec<String> {
 }
 
 /// The server that a viewer gets along, or `None` for Herdr's default server.
-fn viewer_socket() -> Option<PathBuf> {
+pub(crate) fn viewer_socket() -> Option<PathBuf> {
     let socket = env::var_os("HERDR_SOCKET_PATH").filter(|path| !path.is_empty())?;
     Some(std::path::absolute(&socket).unwrap_or(socket.into()))
 }
@@ -1757,7 +1779,7 @@ fn find_tab_pane<R: CmuxRunner>(
     let roots: Vec<&str> = mirrors
         .values()
         .filter(|entry| entry["role"] == "tab-root")
-        .filter_map(|entry| entry["cmux_surface_id"].as_str())
+        .filter_map(viewer_surface)
         .collect();
     if roots.is_empty() {
         return None;
@@ -1789,12 +1811,7 @@ fn root_surfaces(plan: &MirrorPlan, mirrors: &Map<String, Value>) -> Vec<String>
     roots.sort_by_key(|action| action.tab_index);
     roots
         .iter()
-        .filter_map(|action| {
-            mirrors
-                .get(&action.pane_id)?
-                .get("cmux_surface_id")?
-                .as_str()
-        })
+        .filter_map(|action| viewer_surface(mirrors.get(&action.pane_id)?))
         .map(str::to_string)
         .collect()
 }
@@ -1856,13 +1873,9 @@ pub fn apply_mirror_plan_with<R: CmuxRunner>(
     let mut is_shown = None;
     let mut tab_order: Option<Result<(), MirrorError>> = None;
     let mut tab_root_surface = HashMap::new();
-    for entry in mirrors.values().filter_map(Value::as_object) {
+    for entry in mirrors.values() {
         if entry.get("role").and_then(Value::as_str) == Some("tab-root") {
-            if let Some(surface) = entry
-                .get("cmux_surface_id")
-                .and_then(Value::as_str)
-                .filter(|value| !value.is_empty())
-            {
+            if let Some(surface) = viewer_surface(entry) {
                 tab_root_surface.insert(
                     value_or_default_string(entry.get("tab_id"), ""),
                     surface.to_string(),
@@ -1875,9 +1888,7 @@ pub fn apply_mirror_plan_with<R: CmuxRunner>(
     // the viewer of a gone pane can leave the focus anywhere.
     let is_in_viewer = !dry_run && plan.actions.iter().any(|action| action.op == "focus") && {
         let ids = focused_surface_ids(runner, workspace);
-        let mut surfaces = mirrors
-            .values()
-            .filter_map(|e| e["cmux_surface_id"].as_str());
+        let mut surfaces = mirrors.values().filter_map(viewer_surface);
         surfaces.any(|surface| ids.contains(surface))
     };
 
@@ -1965,11 +1976,8 @@ pub fn apply_mirror_plan_with<R: CmuxRunner>(
                 "move_tab" => {
                     if let Some(index) = action.tab_index {
                         let surface = action.surface_id.clone().or_else(|| {
-                            mirrors
-                                .get(&action.pane_id)
-                                .and_then(|entry| entry.get("cmux_surface_id"))
-                                .and_then(Value::as_str)
-                                .map(str::to_string)
+                            let entry = mirrors.get(&action.pane_id)?;
+                            viewer_surface(entry).map(str::to_string)
                         });
                         if surface.is_some() {
                             // One pass sorts every tab, also the ones that kept their index.
@@ -1987,11 +1995,8 @@ pub fn apply_mirror_plan_with<R: CmuxRunner>(
                 }
                 "focus" => {
                     let surface = action.surface_id.clone().or_else(|| {
-                        mirrors
-                            .get(&action.pane_id)
-                            .and_then(|entry| entry.get("cmux_surface_id"))
-                            .and_then(Value::as_str)
-                            .map(str::to_string)
+                        let entry = mirrors.get(&action.pane_id)?;
+                        viewer_surface(entry).map(str::to_string)
                     });
                     let Some(surface) = surface else {
                         return Ok(());
@@ -2010,9 +2015,7 @@ pub fn apply_mirror_plan_with<R: CmuxRunner>(
                         let split_from = action
                             .split_from_pane_id
                             .as_ref()
-                            .and_then(|pane_id| mirrors.get(pane_id))
-                            .and_then(|entry| entry.get("cmux_surface_id"))
-                            .and_then(Value::as_str)
+                            .and_then(|pane_id| viewer_surface(mirrors.get(pane_id)?))
                             .map(str::to_string)
                             .or_else(|| action.split_from_surface_id.clone())
                             .or_else(|| tab_root_surface.get(&action.tab_id).cloned());
@@ -2187,26 +2190,6 @@ pub fn apply_mirror_plan_with<R: CmuxRunner>(
     }))
 }
 
-pub fn apply_mirror_plan(
-    plan: &MirrorPlan,
-    existing: &Value,
-    workspace: Option<&str>,
-    dry_run: bool,
-    log: bool,
-    engine_states: Option<&mut HashMap<String, WindowMirrorState>>,
-) -> Result<Value, MirrorError> {
-    apply_mirror_plan_with(
-        plan,
-        existing,
-        workspace,
-        dry_run,
-        log,
-        engine_states,
-        &mut SystemCmuxRunner,
-        true,
-    )
-}
-
 fn fingerprint_json() -> Value {
     let fingerprint = state::collect_host_fingerprint(&SystemEnv);
     json!({
@@ -2241,17 +2224,17 @@ fn focused_surface_ids<R: CmuxRunner>(runner: &mut R, workspace: Option<&str>) -
     found
 }
 
-pub fn sync_focus_from_cmux(
+fn sync_focus_from_cmux<R: CmuxRunner>(
+    runner: &mut R,
     mirrors: &mut Value,
     workspace: Option<&str>,
 ) -> Result<(), MirrorError> {
-    let focused = focused_surface_ids(&mut SystemCmuxRunner, workspace);
+    let focused = focused_surface_ids(runner, workspace);
     let Some(entries) = mirrors.as_object_mut() else {
         return Ok(());
     };
     let selected = entries.iter().find_map(|(pane_id, entry)| {
-        let surface = entry.get("cmux_surface_id").and_then(Value::as_str);
-        surface
+        viewer_surface(entry)
             .is_some_and(|surface| focused.contains(surface))
             .then(|| (pane_id.clone(), truthy(entry.get("focused"))))
     });
@@ -2291,7 +2274,12 @@ fn status_keys_with<R: CmuxRunner>(runner: &mut R, workspace: &str) -> Vec<Strin
         .collect()
 }
 
-fn sync_status_to_cmux(snapshot: &Snapshot, workspace: &str, log: bool) -> Value {
+fn sync_status_to_cmux<R: CmuxRunner>(
+    runner: &mut R,
+    snapshot: &Snapshot,
+    workspace: &str,
+    log: bool,
+) -> Value {
     let tabs: HashMap<String, Tab> = snapshot
         .tabs
         .iter()
@@ -2321,7 +2309,6 @@ fn sync_status_to_cmux(snapshot: &Snapshot, workspace: &str, log: bool) -> Value
     let mut errors = Vec::new();
     let mut desired = HashSet::new();
     let mut write_meta = Map::new();
-    let mut runner = SystemCmuxRunner;
     for pane in &panes {
         let key = pane.status_key();
         desired.insert(key.clone());
@@ -2354,7 +2341,7 @@ fn sync_status_to_cmux(snapshot: &Snapshot, workspace: &str, log: bool) -> Value
         }
     }
     let mut stale = Vec::new();
-    for key in status_keys_with(&mut runner, workspace) {
+    for key in status_keys_with(runner, workspace) {
         if desired.contains(&key) || snapshot.panes.is_empty() {
             continue;
         }
@@ -2365,13 +2352,9 @@ fn sync_status_to_cmux(snapshot: &Snapshot, workspace: &str, log: bool) -> Value
             stale.push(key);
         }
     }
-    let associations = state::update_association_map(
-        &SystemEnv,
-        snapshot,
-        Some(workspace),
-        Some(&Value::Object(write_meta)),
-    )
-    .unwrap_or(Value::Null);
+    let associations =
+        state::update_association_map(&SystemEnv, snapshot, None, Some(&Value::Object(write_meta)))
+            .unwrap_or(Value::Null);
     let summary = format!("herdr sync: {} panes → cmux ws={workspace}", applied.len());
     if log {
         let _ = runner.run(&["log".to_string(), summary.clone()], Some(workspace));
@@ -2471,6 +2454,209 @@ fn confirm_empty_herdr() -> Result<(), MirrorError> {
     ))
 }
 
+/// Only the panes whose viewer the plugin knows, for `restore`.
+pub const RECORDED_SCOPE: &str = "recorded";
+const TAB_RETURN_PAUSE: Duration = Duration::from_secs(2);
+
+/// Read the workspace that `resolve_cmux_workspace` found. What is stored can be
+/// from before a restart of cmux, or name a workspace that was closed since.
+fn open_workspace<R: CmuxRunner>(
+    runner: &mut R,
+    explicit: Option<&str>,
+    stored: Option<String>,
+) -> Result<(String, viewers::Listing), MirrorError> {
+    let stored = stored.unwrap_or_default();
+    let error = match viewers::read_listing(runner, Some(&stored)) {
+        Ok(listing) => return Ok((stored, listing)),
+        Err(error) => error,
+    };
+    let other = explicit
+        .map(str::to_string)
+        .or_else(|| identify_host_workspace(runner))
+        .filter(|other| *other != stored && viewers::is_not_found(&error))
+        .ok_or(error)?;
+    let listing = viewers::read_listing(runner, Some(&other))?;
+    Ok((other, listing))
+}
+
+fn identify_host_workspace<R: CmuxRunner>(runner: &mut R) -> Option<String> {
+    let fingerprint = state::collect_host_fingerprint(&SystemEnv);
+    identify_workspace_with(runner, fingerprint.cmux_surface_id.as_deref()?)
+}
+
+fn remember_workspace(
+    explicit: Option<&str>,
+    listing: &viewers::Listing,
+    resolved: Option<&str>,
+) -> Result<(), MirrorError> {
+    let fingerprint = state::collect_host_fingerprint(&SystemEnv);
+    let uuid = listing.workspace_uuid.as_deref();
+    let reference = listing.workspace_ref.as_deref().or(resolved);
+    if let Some(workspace) = reference {
+        remember_parent_workspace(&SystemEnv, workspace, uuid);
+    }
+    let mut association = state::load_association_map(&SystemEnv, &fingerprint);
+    association["cmux_workspace"] = json!(reference);
+    association["cmux_workspace_uuid"] = json!(uuid);
+    association["requested_workspace"] = json!(explicit);
+    state::save_association_map(&SystemEnv, &association, &fingerprint)
+        .map_err(|error| MirrorError(error.to_string()))
+}
+
+/// What happened to the tabs that came back from a restart of cmux as plain shells.
+#[derive(Default)]
+struct RestoredViewers {
+    pane_ids: Vec<String>,
+    /// Tabs that stay as they are, each with the reason.
+    left: Vec<Value>,
+    /// One of them may become free soon.
+    has_waiting: bool,
+}
+
+impl RestoredViewers {
+    fn report(self, applied: &mut Value) {
+        if !self.pane_ids.is_empty() {
+            applied["restored"] = json!(self.pane_ids);
+        }
+        if !self.left.is_empty() {
+            applied["left"] = json!(self.left);
+        }
+    }
+}
+
+/// Start the viewers again in the tabs that the plugin created, where cmux shows
+/// nothing but an idle shell after a restart.
+fn restore_viewers_with<R: CmuxRunner>(
+    runner: &mut R,
+    listing: &viewers::Listing,
+    entries: &mut Map<String, Value>,
+    desired: &[DesiredMirror],
+    is_asked_for: bool,
+    workspace: Option<&str>,
+) -> RestoredViewers {
+    let mut result = RestoredViewers::default();
+    let emptied = listing.find_emptied(entries, desired);
+    if emptied.is_empty() {
+        return result;
+    }
+    let boot_id = viewers::read_boot_id(runner);
+    let boot_id = boot_id.as_deref();
+    let is_shown = is_workspace_shown(runner, workspace);
+    let mut finder = crate::plain_shell::ShellFinder::default();
+    for (item, surface) in emptied {
+        let entry = entries.get_mut(&item.pane_id).expect("it was found there");
+        if boot_id.is_some() && entry["cmux_boot_id"].as_str() == boot_id {
+            // No restart ended this viewer. A person put a shell there.
+            continue;
+        }
+        let now = handoff::now_ms();
+        let outcome = if !is_asked_for && viewers::is_given_up(entry, boot_id, now) {
+            Err("it was in use for too long; `cmux-herdr restore` tries again".to_string())
+        } else {
+            let found = finder.check_is_free(runner, &surface);
+            result.has_waiting |= found.is_err();
+            found
+        };
+        let outcome = outcome.and_then(|()| {
+            let title = if truthy(entry.get("title_lock")) {
+                value_or_default_string(entry.get("title"), &item.title)
+            } else {
+                item.title.clone()
+            };
+            let focus_before = focused_surface_ids(runner, workspace);
+            let command = attach_command(&item.pane_id);
+            launch_surface_with(runner, &surface, &title, &command, workspace)
+                .map_err(|error| error.to_string())?;
+            entry["title"] = json!(title);
+            if is_shown {
+                restore_focus_with(runner, &surface, &focus_before, None, workspace);
+            }
+            Ok(())
+        });
+        match outcome {
+            Ok(()) => {
+                entry["cmux_boot_id"] = json!(boot_id);
+                entry["herdr_socket"] = json!(viewer_socket());
+                entry["refused"] = Value::Null;
+                if !is_shown {
+                    // As for a new viewer: cmux moved the focus in a hidden workspace.
+                    note_focus(entries, None);
+                }
+                result.pane_ids.push(item.pane_id.clone());
+            }
+            Err(reason) => {
+                viewers::note_refusal(entry, boot_id, now);
+                result.left.push(json!({
+                    "pane_id": item.pane_id, "cmux_surface_uuid": surface, "reason": reason,
+                }));
+            }
+        }
+    }
+    result
+}
+
+/// Write the record, also the UUID of every viewer and the start of cmux that it
+/// belongs to.
+fn save_viewers(
+    cmux: &mut ViewerWriter,
+    mirrors: &mut Value,
+    workspace: Option<&str>,
+) -> Result<(), MirrorError> {
+    // Without the lease this would overwrite what another process wrote.
+    cmux.renew()?;
+    save_mirrors(mirrors, workspace)?;
+    let Some(entries) = mirrors.as_object_mut() else {
+        return Ok(());
+    };
+    let is_noted = |entry: &Value| {
+        entry["cmux_surface_uuid"].is_string() && entry.get("cmux_boot_id").is_some()
+    };
+    if entries.values().all(is_noted) {
+        return Ok(());
+    }
+    let listing = viewers::read_listing(cmux, workspace)?;
+    listing.refresh(entries);
+    if listing.has_unstamped(entries) {
+        let boot_id = viewers::read_boot_id(cmux);
+        listing.stamp(entries, boot_id.as_deref());
+    }
+    cmux.renew()?;
+    save_mirrors(mirrors, workspace)
+}
+
+/// Bring the viewers of the recorded panes back into cmux. `None`: no record.
+pub fn restore_viewers(snapshot: &Snapshot) -> Result<Option<Value>, MirrorError> {
+    if load_mirrors().as_object().is_none_or(Map::is_empty) {
+        return Ok(None);
+    }
+    let record =
+        state::load_association_map(&SystemEnv, &state::collect_host_fingerprint(&SystemEnv));
+    let mut cmux = ViewerWriter::default();
+    cmux.workspace_uuid = record["cmux_workspace_uuid"].as_str().map(str::to_string);
+    let report = mirror_to_cmux_with_snapshot(
+        snapshot,
+        RECORDED_SCOPE,
+        None,
+        None,
+        None,
+        false,
+        false,
+        true,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        &mut cmux,
+    )?;
+    let mut viewers = json!({"waits_for_pid": report["waits_for_pid"]});
+    for key in ["restored", "created", "left", "errors"] {
+        viewers[key] = report["plan"].get(key).cloned().unwrap_or(json!([]));
+    }
+    Ok(Some(viewers))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn mirror_to_cmux_with_snapshot(
     snapshot: &Snapshot,
@@ -2487,6 +2673,7 @@ pub fn mirror_to_cmux_with_snapshot(
     tmux_parity: bool,
     dry_run: bool,
     log: bool,
+    cmux: &mut ViewerWriter,
 ) -> Result<Value, MirrorError> {
     if is_attach_process() {
         return Err(MirrorError(format!(
@@ -2495,10 +2682,11 @@ pub fn mirror_to_cmux_with_snapshot(
         )));
     }
     let fingerprint = state::collect_host_fingerprint(&SystemEnv);
-    let writer = handoff::writer_status(&state::parent_key(&fingerprint));
-    if writer["yields"].as_bool() == Some(true) {
+    let key = state::parent_key(&fingerprint);
+    let writer = handoff::writer_status(&key);
+    let skip = |cmux: &ViewerWriter, workspace: Option<&str>| {
         let mirrors = load_mirrors();
-        return Ok(json!({
+        json!({
             "scope": scope,
             "workspace": workspace,
             "desired_count": 0,
@@ -2515,7 +2703,13 @@ pub fn mirror_to_cmux_with_snapshot(
             "writer": writer["writer"],
             "native_live": writer["native_live"],
             "skipped_reason": "foreign_writer",
-        }));
+            "waits_for_pid": cmux.waits_for(),
+        })
+    };
+    cmux.start_run();
+    if writer["yields"].as_bool() == Some(true) {
+        cmux.wait_for(&key);
+        return Ok(skip(cmux, workspace));
     }
     if !dry_run {
         plugin_command_compatibility()?;
@@ -2540,25 +2734,76 @@ pub fn mirror_to_cmux_with_snapshot(
         workspace.map(str::to_string)
     } else {
         resolve_cmux_workspace(workspace)
+}
+
+    // A Herdr without any pane may have lost its session, or not loaded it yet.
+    let prune = prune && !snapshot.panes.is_empty();
+    let is_restore = scope == RECORDED_SCOPE;
+    let wanted = if is_restore { "all" } else { scope };
+    let mut desired = desired_mirrors(snapshot, wanted, tab, herdr_workspace, use_layout)?;
+    let resolved_workspace = match &cmux.workspace_uuid {
+        _ if dry_run => workspace.map(str::to_string),
+        Some(uuid) => Some(uuid.clone()),
+        None => resolve_cmux_workspace_with(cmux, &SystemEnv, workspace),
     };
     if !dry_run && resolved_workspace.is_none() {
         return Err(MirrorError(
             "could not resolve cmux workspace for mirror. Need CMUX_SURFACE_ID + HERDR_SOCKET_PATH (or --workspace); will not borrow bare focused workspace".to_string(),
         ));
     }
-    if let Some(workspace) = resolved_workspace.as_deref() {
-        if !dry_run {
-            remember_parent_workspace(&SystemEnv, workspace);
+    let (resolved_workspace, listing) = if dry_run {
+        (resolved_workspace, None)
+    } else {
+        let (found, listing) = open_workspace(cmux, workspace, resolved_workspace)?;
+        if let Some(uuid) = listing.workspace_uuid.as_deref() {
+            if !cmux.claim(uuid)? {
+                return Ok(skip(cmux, Some(&found)));
+            }
+            cmux.workspace_uuid = Some(uuid.to_string());
         }
+        (Some(found), Some(listing))
+    };
+    // Commands name the workspace by UUID: a ref can change under a slow run.
+    let target = listing
+        .as_ref()
+        .and_then(|listing| listing.workspace_uuid.clone())
+        .or_else(|| resolved_workspace.clone());
+    let mut existing = load_mirrors();
+    if is_restore {
+        desired.retain(|item| {
+            existing
+                .get(&item.pane_id)
+                .and_then(viewer_surface)
+                .is_some()
+        });
     }
-    let existing = load_mirrors();
+    let mut restored = RestoredViewers::default();
+    let mut live_ids = None;
+    if let Some(mut listing) = listing {
+        let entries = existing
+            .as_object_mut()
+            .expect("load_mirrors gives an object");
+        remember_workspace(workspace, &listing, resolved_workspace.as_deref())?;
+        if listing.misses_any(entries, &desired) {
+            // Right after its start cmux may not have every tab back yet.
+            std::thread::sleep(TAB_RETURN_PAUSE);
+            listing = viewers::read_listing(cmux, target.as_deref())?;
+        }
+        listing.refresh(entries);
+        listing.adopt(entries, &desired);
+        restored = restore_viewers_with(
+            cmux,
+            &listing,
+            entries,
+            &desired,
+            is_restore,
+            target.as_deref(),
+        );
+        cmux.has_left_tabs = restored.has_waiting;
+        live_ids = listing.live_ids;
+    }
     let mut engine = reconcile_engine_for_desired(snapshot, &desired, &existing);
     let hints = engine.planner_hints();
-    let live_ids = if dry_run {
-        None
-    } else {
-        list_live_surface_ids(resolved_workspace.as_deref())
-    };
     let mut plan = plan_mirror(
         &desired,
         &existing,
@@ -2570,22 +2815,27 @@ pub fn mirror_to_cmux_with_snapshot(
         Some(&hints),
     );
     plan.scope = scope.to_string();
-    let mut applied = apply_mirror_plan(
+    let mut applied = apply_mirror_plan_with(
         &plan,
         &existing,
-        resolved_workspace.as_deref(),
+        target.as_deref(),
         dry_run,
         log,
         Some(&mut engine.states),
+        cmux,
+        false,
     )?;
+    if !dry_run {
+        save_viewers(cmux, &mut applied["mirrors"], target.as_deref())?;
+        restored.report(&mut applied);
+    }
     if sync_focus && !dry_run {
         // As long as cmux does not show the new Herdr focus, the old one there must
         // not undo it.
         let is_behind = plan.actions.iter().any(|action| action.op == "focus")
             && applied["focused"] == json!([]);
         if !is_behind {
-            let synced =
-                sync_focus_from_cmux(&mut applied["mirrors"], resolved_workspace.as_deref());
+            let synced = sync_focus_from_cmux(cmux, &mut applied["mirrors"], target.as_deref());
             if let (Err(error), Some(errors)) = (synced, applied["errors"].as_array_mut()) {
                 errors.push(json!(format!("focus reverse: {error}")));
             }
@@ -2612,9 +2862,9 @@ pub fn mirror_to_cmux_with_snapshot(
         Value::Null
     };
     let status_summary = if sync_status && !dry_run {
-        resolved_workspace
+        target
             .as_deref()
-            .map(|workspace| sync_status_to_cmux(snapshot, workspace, log))
+            .map(|workspace| sync_status_to_cmux(cmux, snapshot, workspace, log))
             .unwrap_or(Value::Null)
     } else {
         Value::Null
@@ -2622,6 +2872,7 @@ pub fn mirror_to_cmux_with_snapshot(
     Ok(json!({
         "scope": scope,
         "workspace": resolved_workspace,
+        "workspace_uuid": target.filter(|target| viewers::is_uuid(target)),
         "desired_count": desired.len(),
         "tmux_parity": tmux_parity,
         "sync_focus": sync_focus,
@@ -2657,6 +2908,7 @@ pub fn mirror_to_cmux(
     tmux_parity: bool,
     dry_run: bool,
     log: bool,
+    cmux: &mut ViewerWriter,
 ) -> Result<Value, MirrorError> {
     let mut api = bridge::herdr_api();
     let snapshot =
@@ -2676,6 +2928,7 @@ pub fn mirror_to_cmux(
         tmux_parity,
         dry_run,
         log,
+        cmux,
     )
 }
 
@@ -3625,7 +3878,7 @@ mod tests {
             state::load_parent_binding(&env, &fingerprint).is_none(),
             "resolve must not persist until the plugin writer claims the host"
         );
-        remember_parent_workspace(&env, "workspace:pinned");
+        remember_parent_workspace(&env, "workspace:pinned", None);
         assert_eq!(
             state::load_parent_binding(&env, &fingerprint).as_deref(),
             Some("workspace:pinned")
@@ -3633,7 +3886,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_workspace_reuses_parent_binding_without_cmux_probe() {
+    fn resolve_workspace_believes_a_stored_uuid_but_checks_a_stored_ref() {
         let temp = tempfile::tempdir().unwrap();
         let sock = temp.path().join("herdr.sock");
         std::fs::write(&sock, "").unwrap();
@@ -3641,13 +3894,28 @@ mod tests {
             .with("CMUX_SURFACE_ID", "surface-2")
             .with("HERDR_SOCKET_PATH", sock.to_str().unwrap());
         let fingerprint = state::collect_host_fingerprint(&env);
-        state::save_parent_binding(&env, "workspace:bound", &fingerprint).unwrap();
+        let uuid = "10000000-0000-4000-8000-000000000001";
         let mut runner = FakeCmuxRunner::default();
-        assert_eq!(
-            resolve_cmux_workspace_with(&mut runner, &env, None).as_deref(),
-            Some("workspace:bound")
-        );
+        state::save_parent_binding(&env, "workspace:bound", Some(uuid), &fingerprint).unwrap();
+        let found = resolve_cmux_workspace_with(&mut runner, &env, None);
+        assert_eq!(found.as_deref(), Some(uuid));
         assert!(runner.calls.is_empty());
+
+        state::save_parent_binding(&env, "workspace:bound", None, &fingerprint).unwrap();
+        for (caller, expected) in [
+            (json!({"workspace_ref": "workspace:now"}), "workspace:now"),
+            // cmux does not know the surface and only names what a person looks at.
+            (Value::Null, "workspace:bound"),
+        ] {
+            let reply = json!({"caller": caller, "focused": {"workspace_ref": "workspace:other"}});
+            for _ in 0..2 {
+                let reply = command_output(0, &reply.to_string(), "");
+                runner.replies.push_back(Ok(reply));
+            }
+            let found = resolve_cmux_workspace_with(&mut runner, &env, None);
+            assert_eq!(found.as_deref(), Some(expected));
+            runner.replies.clear();
+        }
     }
 
     #[test]

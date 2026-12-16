@@ -9,11 +9,13 @@
 #![allow(dead_code)]
 
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -545,6 +547,39 @@ pub fn write_executable(path: &Path, body: &str) {
 /// the files named by `FAKE_CMUX_STATE` and `FAKE_CMUX_LOG`.
 pub fn install_fake_cmux(directory: &Path) {
     write_executable(&directory.join("cmux"), include_str!("../fake_cmux.py"));
+}
+
+/// The two ends of a pseudo terminal: where a person types, and where a program runs.
+pub fn open_terminal() -> (File, File) {
+    use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
+    let keyboard = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+    grantpt(&keyboard).unwrap();
+    unlockpt(&keyboard).unwrap();
+    let name = ptsname(&keyboard, Vec::new()).unwrap();
+    let terminal = rustix::fs::open(
+        Path::new(name.to_str().unwrap()),
+        rustix::fs::OFlags::RDWR | rustix::fs::OFlags::NOCTTY,
+        rustix::fs::Mode::empty(),
+    )
+    .unwrap();
+    (File::from(keyboard), File::from(terminal))
+}
+
+/// Start a program as the first one in this terminal.
+pub fn spawn_in_terminal(command: &mut Command, terminal: &File) -> Child {
+    command
+        .stdin(Stdio::from(terminal.try_clone().unwrap()))
+        .stdout(Stdio::from(terminal.try_clone().unwrap()))
+        .stderr(Stdio::from(terminal.try_clone().unwrap()));
+    // SAFETY: both calls are plain system calls on the child's own descriptors.
+    unsafe {
+        command.pre_exec(|| {
+            rustix::process::setsid()?;
+            rustix::process::ioctl_tiocsctty(std::io::stdin())?;
+            Ok(())
+        });
+    }
+    command.spawn().unwrap()
 }
 
 pub fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {

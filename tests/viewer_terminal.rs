@@ -3,9 +3,7 @@
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::os::unix::process::CommandExt;
-use std::path::Path;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -14,7 +12,9 @@ use rustix::termios::{tcgetattr, InputModes, LocalModes};
 use serde_json::{json, Value};
 
 mod strict_fakes;
-use strict_fakes::{wait_until, write_executable, DeadForward, FakeHerdr};
+use strict_fakes::{
+    open_terminal, spawn_in_terminal, wait_until, write_executable, DeadForward, FakeHerdr,
+};
 
 const SOON: Duration = Duration::from_secs(10);
 /// After an outage the viewer throws keys away until nobody typed for a moment.
@@ -70,19 +70,8 @@ impl Viewer {
             .env("PATH", format!("{}:{path}", temp.path().display()))
             .env("HOME", temp.path())
             .env("XDG_STATE_HOME", temp.path().join("state"))
-            .env("HERDR_SOCKET_PATH", temp.path().join("herdr.sock"))
-            .stdin(Stdio::from(terminal.try_clone().unwrap()))
-            .stdout(Stdio::from(terminal.try_clone().unwrap()))
-            .stderr(Stdio::from(terminal.try_clone().unwrap()));
-        // SAFETY: both calls are plain system calls on the child's own descriptors.
-        unsafe {
-            command.pre_exec(|| {
-                rustix::process::setsid()?;
-                rustix::process::ioctl_tiocsctty(std::io::stdin())?;
-                Ok(())
-            });
-        }
-        let child = command.spawn().unwrap();
+            .env("HERDR_SOCKET_PATH", temp.path().join("herdr.sock"));
+        let child = spawn_in_terminal(&mut command, &terminal);
         let screen = Arc::new(Mutex::new(Vec::new()));
         let (mut output, shown) = (keyboard.try_clone().unwrap(), Arc::clone(&screen));
         thread::spawn(move || {
@@ -193,21 +182,6 @@ impl Drop for Viewer {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
-}
-
-fn open_terminal() -> (File, File) {
-    use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
-    let keyboard = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
-    grantpt(&keyboard).unwrap();
-    unlockpt(&keyboard).unwrap();
-    let name = ptsname(&keyboard, Vec::new()).unwrap();
-    let terminal = rustix::fs::open(
-        Path::new(name.to_str().unwrap()),
-        rustix::fs::OFlags::RDWR | rustix::fs::OFlags::NOCTTY,
-        rustix::fs::Mode::empty(),
-    )
-    .unwrap();
-    (File::from(keyboard), File::from(terminal))
 }
 
 #[test]
