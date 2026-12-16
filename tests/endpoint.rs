@@ -352,7 +352,7 @@ fn the_live_check_refuses_a_server_that_it_did_not_create() {
     let status = json!({"running": false, "socket": socket});
     write_executable(
         &servers.temp.path().join("herdr"),
-        &format!("#!/bin/sh\necho \"$*\" >> \"$0.log\"\necho '{status}'\n"),
+        &format!("#!/bin/sh\necho \"$* $XDG_CONFIG_HOME\" >> \"$0.log\"\necho '{status}'\n"),
     );
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("e2e/live.sh");
     let mut command = servers.command(script);
@@ -362,5 +362,8 @@ fn the_live_check_refuses_a_server_that_it_did_not_create() {
     assert!(stderr(&output).contains("REFUSED"), "{output:?}");
     let log = fs::read_to_string(servers.temp.path().join("herdr.log")).unwrap();
     assert_eq!(log.lines().count(), 1, "{log}");
-    assert!(log.trim_end().ends_with("status server --json"), "{log}");
+    let (call, own_config) = log.trim_end().rsplit_once(' ').unwrap();
+    assert!(call.ends_with("status server --json"), "{log}");
+    assert!(own_config.starts_with("/tmp/chx."), "{log}");
+    assert!(!Path::new(own_config).exists(), "{own_config} is left over");
 }

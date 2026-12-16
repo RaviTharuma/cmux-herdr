@@ -3,6 +3,7 @@
 Two Herdr servers start in a private directory. Both have a pane with the same
 id. cmux is the strict fake of the test suite, so no cmux app is touched.
 """
+import atexit
 import fcntl
 import json
 import os
@@ -176,6 +177,7 @@ class Home:
 
     def __init__(self, plugin):
         self.path = tempfile.mkdtemp(prefix="chx.", dir="/tmp")
+        atexit.register(shutil.rmtree, self.path, ignore_errors=True)
         for name in ("bin", "config/herdr", "state", "home"):
             os.makedirs(self.file(name))
         os.symlink(os.path.abspath(plugin), self.file("bin/cmux-herdr"))
@@ -433,15 +435,12 @@ def main(plugin, report):
     signal.signal(signal.SIGTERM, interrupt)
     check = Check(plugin)
     try:
-        try:
-            check.all()
-        except Exception as error:
-            check.rows.append(("FAIL", "set-up", "%s: %s" % (type(error).__name__, error)))
-        finally:
-            check.run("everything is cleaned up", check.clean_up)
-        return 1 if check.report(report) else 0
+        check.all()
+    except Exception as error:
+        check.rows.append(("FAIL", "set-up", "%s: %s" % (type(error).__name__, error)))
     finally:
-        shutil.rmtree(check.home.path, ignore_errors=True)
+        check.run("everything is cleaned up", check.clean_up)
+    return 1 if check.report(report) else 0
 
 
 if __name__ == "__main__":
