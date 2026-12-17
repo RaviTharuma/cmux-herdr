@@ -3374,6 +3374,19 @@ pub fn attach_pane_loop(
                 let _ = tcflush(io::stdin(), QueueSelector::IFlush);
             }
             writeln!(stdout, "\ncmux-herdr: pane {pane_id} is gone").map_err(failed)?;
+            if env::var("CMUX_HERDR_KEEP_VIEWER").as_deref() == Ok("1") {
+                // cmux closes the workspace when its last terminal exits. Keep
+                // this terminal until machines watch can replace its viewer.
+                stdout.flush().map_err(failed)?;
+                if reads_keys {
+                    while read_typed_bytes(&mut Vec::new(), KEY_PAUSE).map_err(failed)? {}
+                } else {
+                    loop {
+                        std::thread::park();
+                    }
+                }
+                return Ok(0);
+            }
             return Ok(1);
         };
         if terminal_id.is_some() && terminal_id != view.terminal_id {

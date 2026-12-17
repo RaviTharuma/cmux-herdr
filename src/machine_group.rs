@@ -402,7 +402,11 @@ impl MachineGroup {
     }
 
     fn make_command(&self, pane_id: &str) -> String {
-        let mut argv = vec!["/usr/bin/env".into(), format!("PATH={}", shorten_path())];
+        let mut argv = vec![
+            "/usr/bin/env".into(),
+            format!("PATH={}", shorten_path()),
+            "CMUX_HERDR_KEEP_VIEWER=1".into(),
+        ];
         let set = |name: &&str| Some(format!("{name}={}", std::env::var(name).ok()?));
         argv.extend(VARIABLES.iter().filter_map(set));
         if let Some(socket) = &self.socket {
