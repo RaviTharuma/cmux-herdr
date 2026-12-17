@@ -128,7 +128,8 @@ Cross-links: PR and issue reference each other; both point back here as the fall
       keys). Not Ghostty PTY theft — extra viewers, like a second tmux client.
 - [x] **Persistent NDJSON session + engine:** `src/pump.rs` and `src/engine.rs`
       provide `watch --tmux-parity` (zoom/close/structure version/sizing/output
-      delta). Remaining plugin gap is PTY theft / divider-drag (native PR7).
+      delta). Remaining plugin gap is PTY theft (native PR7). A divider drag in cmux
+      reaches Herdr through a look at the layout, not through an event.
 - [x] **tmux-parity plugin:** `mirror --tmux-parity` / `watch --tmux-parity` —
       layout tree, ratios, tab order, focus, prune, attach key mode/ANSI.
       `watch --tmux-parity` attaches on start and detaches on stop.

@@ -308,7 +308,7 @@ are not release guarantees.
 |---|---|
 | Tab | cmux tab (first pane is the tab root); order follows Herdr |
 | Extra panes | cmux splits from the layout tree (`horizontal` → right, `vertical` → down) |
-| Split ratios | `cmux resize-pane` to the ratio Herdr reports |
+| Split ratios | `cmux resize-pane` to the ratio Herdr reports; `watch` also takes a divider that you move in cmux back to Herdr ([limits](#divider-sizes)) |
 | Focused pane | matching cmux surface |
 | Pane contents | `cmux-herdr attach-pane` follower (`herdr pane read` + `pane send-text`) |
 
@@ -316,6 +316,25 @@ Each viewer carries the socket of its Herdr server in its command. When Herdr
 does not confirm a key or a paste, the viewer shows `delivery uncertain` and does
 not send it again. The viewer does not resize the Herdr pane: long lines wrap when
 the cmux surface is narrower.
+
+### Divider sizes
+
+While `watch` runs, a divider has the same place in Herdr and in cmux, whichever side you
+move it on. A drag in Herdr follows while it lasts. cmux tells nobody about a drag, so
+`watch` looks at its layout: every second while the workspace is selected, every 3 seconds
+after a quiet minute, and every 5 seconds while it is not. Herdr follows with the next look.
+
+- When both sides move the same divider, Herdr wins. After a restart of either side the
+  sizes of Herdr count too.
+- A divider goes from cmux to Herdr only when the same panes lie on both sides of it. When
+  several Herdr tabs have splits, cmux nests them into each other, and some dividers have
+  no partner. These still follow Herdr. `cmux-herdr doctor` says how many there are.
+- Both stop at 10% and 90%. cmux moves by whole points, so the two can differ by a
+  fraction of a percent.
+- It needs a cmux that reports its layout (0.64.23 or later) and a Herdr with
+  `layout.set_split_ratio` (0.8 or later). It pauses while a cmux Dock is open. `doctor` says so.
+- `watch --no-cmux-ratios` keeps the old behaviour: only from Herdr to cmux. `mirror` sets
+  the sizes once, from Herdr to cmux.
 
 ### When Herdr goes away
 
@@ -373,6 +392,7 @@ Reconcile is idempotent: each pane is keyed `herdr-mirror:<pane_id>`. A second
 ```bash
 cmux-herdr watch                  # product path: live tabs/splits + pills
 cmux-herdr watch --pills-only     # pills, no projection
+cmux-herdr watch --no-cmux-ratios # a divider moved in cmux does not move in Herdr
 cmux-herdr mirror                 # current $HERDR_TAB_ID only (safe one-shot)
 cmux-herdr mirror --all           # full Herdr session
 cmux-herdr mirror --tmux-parity

@@ -6,7 +6,7 @@ Last updated: 2026-12-17. Read docs/superpowers/specs/2026-12-16-native-sync-des
 work[6]{order,item,branch,state}:
   1,Compatibility with Herdr 0.9.5 and cmux 0.65.2,fix/herdr-095-compat,merged
   2,Reconnect and restore,feat/reconnect,done
-  3,Divider resizing,feat/divider-resize,not started
+  3,Divider resizing,feat/divider-resize,done
   4,Two-way layout sync,feat/layout-sync,not started
   5,Multi-machine navigation,feat/multi-machine,not started
   6,Version PR and notes (no tag without the maintainer's go),release/next,not started
@@ -14,6 +14,12 @@ work[6]{order,item,branch,state}:
 
 ## Gotchas
 
+- Dividers: `src/divider_sync.rs` finds what moved in cmux, the projection moves cmux. The
+  failure cases are tests in `tests/divider_sync.rs`. `tree` in cmux shows an old position
+  for a while after a resize, so a position only counts as a change when it is neither the
+  one from before our move nor younger than a second.
+- The fake Herdr now really carries out `layout.set_split_ratio` and refuses a split it
+  does not have, and `fake_cmux.py` has `fake-drag` for a move without an event.
 - Reconnect, Herdr side: the failure cases are tests in `tests/viewer_terminal.rs` and
   `tests/event_stream.rs`, and `e2e/live.sh` repeats a stop, a kill -9 and a freeze with
   a real Herdr. It passed with 0.9.5 on Linux and macOS and with 0.8.2 on Linux. The
