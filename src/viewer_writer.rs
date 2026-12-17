@@ -27,9 +27,9 @@ pub struct ViewerWriter {
     pub has_left_tabs: bool,
     /// What `watch` said last about the tabs that stay without a viewer.
     pub left_notes: Vec<String>,
-    /// A person asked for the viewers, so also tabs that were given up count.
-    pub is_restore_asked: bool,
-    /// The newest request that was handled, or the start of `watch`.
+    /// When a person asked for the viewers, so also tabs that were given up count.
+    pub restore_asked_ms: Option<i64>,
+    /// The newest request that was carried out, or the start of `watch`.
     pub last_request_ms: i64,
 }
 
@@ -43,6 +43,11 @@ fn request_path() -> std::path::PathBuf {
 pub fn request_restore(workspace_uuid: Option<&str>) -> std::io::Result<()> {
     let request = json!({"at_ms": now_ms(), "cmux_workspace_uuid": workspace_uuid});
     handoff::atomic_write(&request_path(), &request)
+}
+
+fn load_request() -> Value {
+    let request = std::fs::read_to_string(request_path()).unwrap_or_default();
+    serde_json::from_str(&request).unwrap_or_default()
 }
 
 impl ViewerWriter {
@@ -60,15 +65,27 @@ impl ViewerWriter {
         writer
     }
 
-    /// Look whether `restore` asked for the viewers in this workspace.
+    /// Look whether `restore` asked for the viewers in this workspace. A process that
+    /// waits leaves the request to the one that writes, until it takes over.
     pub fn read_request(&mut self) {
-        let request = std::fs::read_to_string(request_path()).unwrap_or_default();
-        let request: Value = serde_json::from_str(&request).unwrap_or_default();
-        let at_ms = request["at_ms"].as_i64().unwrap_or(0);
-        if at_ms > self.last_request_ms {
-            self.last_request_ms = at_ms;
-            let is_here = request["cmux_workspace_uuid"].as_str() == self.workspace_uuid.as_deref();
-            self.is_restore_asked = is_here && self.waits_for.is_none();
+        let asked_ms = self.find_request().filter(|_| self.waits_for.is_none());
+        self.restore_asked_ms = asked_ms.filter(|at_ms| *at_ms > self.last_request_ms);
+    }
+
+    /// When `restore` asked for this workspace.
+    fn find_request(&self) -> Option<i64> {
+        let request = load_request();
+        let is_here = request["cmux_workspace_uuid"].as_str() == self.workspace_uuid.as_deref();
+        request["at_ms"].as_i64().filter(|_| is_here)
+    }
+
+    /// The request is carried out, or `restore` did the work itself. Nobody may do it
+    /// again after a takeover: by then a person can have typed something in the tab.
+    pub fn finish_request(&mut self) {
+        let asked_ms = self.restore_asked_ms.take().unwrap_or_else(now_ms);
+        self.last_request_ms = asked_ms;
+        if self.find_request().is_some_and(|at_ms| at_ms <= asked_ms) {
+            let _ = std::fs::remove_file(request_path());
         }
     }
 

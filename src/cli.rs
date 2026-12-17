@@ -3005,7 +3005,12 @@ fn note_other_watch(pid: i64) -> String {
     format!("cmux-herdr watch: another cmux-herdr (process {pid}) writes to this cmux workspace; waiting until it stops")
 }
 
-fn watch_sync_pills(m: &ArgMatches, writer: &ViewerWriter) -> Result<(), String> {
+fn watch_sync_pills(m: &ArgMatches, writer: &mut ViewerWriter) -> Result<(), String> {
+    if let (None, Some(name)) = (&writer.workspace_uuid, s(m, "workspace")) {
+        // After a restart of cmux this name can belong to another workspace.
+        let uuid = crate::viewers::read_workspace_uuid(&mut crate::mirror::SystemCmuxRunner, name);
+        writer.workspace_uuid = Some(uuid.map_err(|error| error.to_string())?);
+    }
     let workspace = writer.workspace_uuid.as_deref();
     let code = sync_status(m, workspace.or(s(m, "workspace")));
     if code == 0 {
@@ -3334,7 +3339,7 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
                     // The next turn says so and waits.
                     return Ok(());
                 }
-                lost |= writer.renew().is_err() || writer.is_restore_asked;
+                lost |= writer.renew().is_err() || writer.restore_asked_ms.is_some();
                 if writer.waits_for().is_some() {
                     if !writer.may_take_over() {
                         return Ok(());
