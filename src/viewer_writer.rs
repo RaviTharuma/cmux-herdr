@@ -4,6 +4,8 @@
 //! tabs have different hosts, and can still mirror the same Herdr into the same
 //! workspace. The lease is the one from `handoff`, under a key of its own.
 
+use serde_json::{json, Value};
+
 use crate::bridge::CmdOutput;
 use crate::handoff::{self, lease_ttl_ms, now_ms, WriterLease};
 use crate::live;
@@ -23,6 +25,24 @@ pub struct ViewerWriter {
     pub workspace_uuid: Option<String>,
     /// Some tabs still wait for their viewer.
     pub has_left_tabs: bool,
+    /// What `watch` said last about the tabs that stay without a viewer.
+    pub left_notes: Vec<String>,
+    /// A person asked for the viewers, so also tabs that were given up count.
+    pub is_restore_asked: bool,
+    /// The newest request that was handled, or the start of `watch`.
+    pub last_request_ms: i64,
+}
+
+fn request_path() -> std::path::PathBuf {
+    let socket = live::resolve_socket_path().unwrap_or_default();
+    let name = format!("restore-request-{}.json", live::endpoint_hash(&socket));
+    state::state_dir(&SystemEnv).join(name)
+}
+
+/// Ask the `watch` that writes to this cmux workspace to bring the viewers back.
+pub fn request_restore(workspace_uuid: Option<&str>) -> std::io::Result<()> {
+    let request = json!({"at_ms": now_ms(), "cmux_workspace_uuid": workspace_uuid});
+    handoff::atomic_write(&request_path(), &request)
 }
 
 impl ViewerWriter {
@@ -31,11 +51,25 @@ impl ViewerWriter {
     pub fn for_watch(workspace: Option<&str>) -> Self {
         let record =
             state::load_association_map(&SystemEnv, &state::collect_host_fingerprint(&SystemEnv));
-        let is_known = workspace.is_some() && record["requested_workspace"].as_str() == workspace;
+        // A number is a place, where another workspace can be by now.
+        let is_name = workspace.is_some_and(|name| name.parse::<u32>().is_err());
+        let is_known = is_name && record["requested_workspace"].as_str() == workspace;
         let uuid = record["cmux_workspace_uuid"].as_str();
         let mut writer = Self::default();
         writer.workspace_uuid = uuid.filter(|_| is_known).map(str::to_string);
         writer
+    }
+
+    /// Look whether `restore` asked for the viewers in this workspace.
+    pub fn read_request(&mut self) {
+        let request = std::fs::read_to_string(request_path()).unwrap_or_default();
+        let request: Value = serde_json::from_str(&request).unwrap_or_default();
+        let at_ms = request["at_ms"].as_i64().unwrap_or(0);
+        if at_ms > self.last_request_ms {
+            self.last_request_ms = at_ms;
+            let is_here = request["cmux_workspace_uuid"].as_str() == self.workspace_uuid.as_deref();
+            self.is_restore_asked = is_here && self.waits_for.is_none();
+        }
     }
 
     /// Start a run. It may look at cmux without the lease, but `claim` comes before

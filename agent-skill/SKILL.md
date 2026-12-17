@@ -58,7 +58,9 @@ cmux-herdr status
 - Keep deep mirror live: `cmux-herdr watch` (defaults to pane projection; `--pills-only` skips it)
 - After a cmux restart: `cmux-herdr restore` (or `watch`, `mirror`) starts the viewers again
   in their old tabs. `left as it is` means a program runs there: do not close it, ask the person.
-  `SKIPPED` or `another cmux-herdr` means another process already does the work
+  `may wait there for Enter` means an unfinished command: `restore` would drop it.
+  `SKIPPED` or `another cmux-herdr` means another process already does the work; a
+  `watch` gets the request of `restore` and does it
 - Compact agent list: `cmux-herdr agents`
 - Focus helpers: `focus-workspace`, `focus-tab`, `focus-pane`, `focus-agent`
 - Read helpers: `read-pane <pane_id>`, `read-agent <target>`

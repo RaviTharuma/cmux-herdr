@@ -488,8 +488,10 @@ pub fn build_cli_argv(method: &str, params: &Value) -> Option<Vec<String>> {
         }
         return Some(argv);
     }
-    if method == "pane.send_text" && !pane.is_empty() && !text.is_empty() {
-        return Some(vec!["pane".into(), "send-text".into(), pane, text]);
+    // Not trimmed: an Enter or a space at the end is a key that was pressed.
+    let typed = params["text"].as_str().unwrap_or(&text);
+    if method == "pane.send_text" && !pane.is_empty() && !typed.is_empty() {
+        return Some(vec!["pane".into(), "send-text".into(), pane, typed.into()]);
     }
     if method == "pane.send_keys" && !pane.is_empty() {
         let keys = keys_param(params, &text);

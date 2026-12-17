@@ -60,10 +60,7 @@ pub struct FakeHerdr {
 impl FakeHerdr {
     /// Start at `path`, also when a killed server left its socket file there.
     pub fn start(path: &Path, snapshot: Value) -> Self {
-        let _ = fs::remove_file(path);
-        let listener = UnixListener::bind(path).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
-        listener.set_nonblocking(true).unwrap();
+        let listener = listen(path);
         let state = Arc::new(Mutex::new(HerdrState {
             snapshot,
             requests: Vec::new(),
@@ -242,6 +239,17 @@ impl Drop for FakeHerdr {
     }
 }
 
+/// Listen at `path`. The file appears there with its final mode: the plugin refuses a
+/// socket that others can open, and would ask the `herdr` command in between.
+fn listen(path: &Path) -> UnixListener {
+    let new = path.with_extension("new");
+    let listener = UnixListener::bind(&new).unwrap();
+    fs::set_permissions(&new, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::rename(&new, path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    listener
+}
+
 /// A forwarded socket whose server is gone: it accepts a connection and then
 /// closes it without a word, or never says anything.
 pub struct DeadForward {
@@ -251,10 +259,7 @@ pub struct DeadForward {
 
 impl DeadForward {
     pub fn start(path: &Path, is_silent: bool) -> Self {
-        let _ = fs::remove_file(path);
-        let listener = UnixListener::bind(path).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
-        listener.set_nonblocking(true).unwrap();
+        let listener = listen(path);
         let stop = Arc::new(AtomicBool::new(false));
         let is_stopped = Arc::clone(&stop);
         let thread = thread::spawn(move || {
@@ -550,6 +555,11 @@ pub fn write_executable(path: &Path, body: &str) {
 /// the files named by `FAKE_CMUX_STATE` and `FAKE_CMUX_LOG`.
 pub fn install_fake_cmux(directory: &Path) {
     write_executable(&directory.join("cmux"), include_str!("../fake_cmux.py"));
+}
+
+/// Put a `herdr` command in `directory` that asks the fake server behind the socket.
+pub fn install_fake_herdr(directory: &Path) {
+    write_executable(&directory.join("herdr"), include_str!("../fake_herdr.py"));
 }
 
 /// The two ends of a pseudo terminal: where a person types, and where a program runs.

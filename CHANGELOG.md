@@ -67,6 +67,12 @@ modified, isolated copy of cmux 0.65.2, not with the untouched app.
 - Two `watch` or `mirror` runs for the same Herdr and cmux workspace open no second
   viewer for a pane, also from different cmux tabs. One writes. A second `watch` waits and
   takes over, a second `mirror` prints `SKIPPED` and ends with success.
+- A cmux that answers only in part no longer leads to second viewers. `mirror` ends with
+  an error then.
+- `mirror` and `watch` ask cmux for its long ids in the way that also cmux before 0.64.5
+  understands. This follows its source code; only a fake of such a version was run.
+- Text that goes through the `herdr` command, because the plugin refuses the socket file,
+  keeps its Enter and its spaces at the end.
 
 ### Changed
 
@@ -82,15 +88,18 @@ modified, isolated copy of cmux 0.65.2, not with the untouched app.
   answer. `doctor` shows the event stream as waiting for Herdr.
 - A request to Herdr has a limit of 8 seconds instead of 15, and a read that got no
   answer in time is not sent again. A viewer no longer tries the `herdr` command when
-  its socket does not answer.
-- A snapshot that failed, has no panes or lacks their tabs closes no tab and clears no
-  pill.
+  its socket does not answer. It still does when the plugin refuses the socket file, for
+  example a symbolic link.
+- A snapshot that failed or lacks the tabs of its panes closes no tab and clears no pill.
 
 ### Added
 
 - After a restart of cmux, `watch`, `mirror` and `restore` start the viewers again in
-  the tabs they had. They replace only a shell that waits at its prompt. A tab with
-  anything else in it is left alone and reported. This needs calls that cmux 0.65.2 has.
+  the tabs they had, from any tab of the same workspace. They replace only a shell that
+  waits at an empty prompt. A tab with anything else in it is left alone and reported,
+  also by `watch`. `restore` takes back what `watch` gave up and asks a running `watch`
+  to do it. cmux itself brings its tabs back, but not the viewers in them. This needs
+  calls that cmux 0.65.2 has.
 - `watch` waits for a closed cmux with one line for each outage, can be started before
   cmux, and reads everything again after the computer or the process slept.
 - `doctor` says since when `watch` is connected or waits.

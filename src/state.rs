@@ -316,6 +316,43 @@ pub fn load_association_map(env: &dyn HostEnv, fp: &Fingerprint) -> Value {
     default_association_map(fp)
 }
 
+/// What runs of the plugin in other cmux tabs noted about the viewers of this Herdr
+/// server, in this cmux workspace or in any; the newest record first. The process
+/// id of the server is a part of the file name too, so a restart of Herdr can leave
+/// such a record for the same tab.
+pub fn load_other_mirrors(
+    env: &dyn HostEnv,
+    fp: &Fingerprint,
+    workspace: Option<&str>,
+) -> Vec<Value> {
+    let own = association_path(env, fp);
+    let files = std::fs::read_dir(state_dir(env));
+    let mut records: Vec<Value> = files
+        .into_iter()
+        .flatten()
+        .filter_map(|file| Some(file.ok()?.path()))
+        .filter(|path| {
+            let name = path.file_name().and_then(|name| name.to_str());
+            *path != own && name.is_some_and(|name| name.starts_with("associations-"))
+        })
+        .filter_map(|path| serde_json::from_str(&env.read_file(path.to_str()?)?).ok())
+        .filter(|record: &Value| {
+            record["version"] == 1
+                && record["herdr_socket_path"] == opt_str_json(&fp.herdr_socket_path)
+                && workspace.is_none_or(|uuid| record["cmux_workspace_uuid"] == uuid)
+                && record["mirrors"]
+                    .as_object()
+                    .is_some_and(|mirrors| !mirrors.is_empty())
+        })
+        .collect();
+    let updated_at = |record: &Value| record["updated_at"].as_f64().unwrap_or(0.0);
+    records.sort_by(|one, other| updated_at(other).total_cmp(&updated_at(one)));
+    records
+        .into_iter()
+        .map(|mut record| record["mirrors"].take())
+        .collect()
+}
+
 fn default_association_map(fp: &Fingerprint) -> Value {
     json!({
         "version": 1,

@@ -3046,6 +3046,17 @@ fn watch_project(m: &ArgMatches, writer: &mut ViewerWriter) -> Result<(), String
     }
     let formatted = crate::mirror::format_mirror_plan(&result);
     println!("{}", formatted.lines().next().unwrap_or_default());
+    if let Some(restored) = result["plan"]["restored"].as_array() {
+        eprintln!(
+            "cmux-herdr watch: {} viewers are back in their tabs",
+            restored.len()
+        );
+    }
+    let left = crate::mirror::list_left_tabs(result["plan"].get("left"));
+    for note in left.iter().filter(|note| !writer.left_notes.contains(note)) {
+        eprintln!("cmux-herdr watch: {note}");
+    }
+    writer.left_notes = left;
     Ok(())
 }
 
@@ -3115,7 +3126,8 @@ fn event_stream_record_path() -> PathBuf {
 /// nothing to ask: the `herdr` command finds the server.
 fn find_named_herdr() -> Result<(), String> {
     use crate::socket::{request_once, ErrorStage};
-    if api::require_endpoint().is_err() {
+    // The `herdr` command can take a socket that this program refuses.
+    if api::require_endpoint().is_err() || crate::socket::is_refused(&current_socket_path()) {
         return Ok(());
     }
     match request_once(&current_socket_path(), "ping", json!({})) {
@@ -3211,6 +3223,8 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
     } else {
         ViewerWriter::default()
     };
+    writer.last_request_ms = crate::handoff::now_ms();
+    let writes_viewers = (b(m, "mirror") || tmux_parity(m)) && !b(m, "dry-run");
 
     let mut initial = true;
     let mut offline_pause: Option<Duration> = None;
@@ -3265,6 +3279,9 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
             pump.transport.is_silent = false;
         }
         let was_waiting = writer.waits_for().is_some();
+        if writes_viewers {
+            writer.read_request();
+        }
         let iteration = (|| -> Result<(), String> {
             // Events count from here on, so the first snapshot comes after this.
             if initial && stream.as_mut().is_some_and(|stream| stream.refresh()) {
@@ -3317,7 +3334,7 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
                     // The next turn says so and waits.
                     return Ok(());
                 }
-                lost |= writer.renew().is_err();
+                lost |= writer.renew().is_err() || writer.is_restore_asked;
                 if writer.waits_for().is_some() {
                     if !writer.may_take_over() {
                         return Ok(());
@@ -3452,10 +3469,10 @@ fn print_restored_viewers(viewers: &Value) {
     }
     if let Some(pid) = viewers["waits_for_pid"].as_i64() {
         println!("  another cmux-herdr (process {pid}) writes to this cmux workspace");
+        println!("  a `watch` brings them back now and says so in its output; after a `mirror` run this again");
     }
-    for tab in rows("left") {
-        let (pane, reason) = (plain(&tab["pane_id"]), plain(&tab["reason"]));
-        println!("  left as it is: the tab of {pane}: {reason}");
+    for note in crate::mirror::list_left_tabs(viewers.get("left")) {
+        println!("  {note}");
     }
     for error in rows("errors") {
         println!("  error: {}", plain(&error));
@@ -3489,8 +3506,8 @@ fn cmd_live(name: &str, m: &ArgMatches) -> i32 {
         "restore" => {
             let sessions = crate::live::sessions_from_snapshot(&snap);
             let (host, mut payload) = crate::live::restore_live(&windows, &sessions, &socket);
-            // Without a host another writer is at work, and its `watch` does this.
-            if host.is_some() {
+            // Without a host another writer is at work. A `watch` is asked to do this.
+            if host.is_some() || payload["plugin_live"] == json!(true) {
                 match crate::mirror::restore_viewers(&snap) {
                     Ok(Some(viewers)) => {
                         let is_done =

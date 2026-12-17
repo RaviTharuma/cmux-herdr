@@ -745,7 +745,7 @@ fn a_viewer_that_cmux_could_not_look_up_is_closed_later() {
     run.herdr.set_snapshot(snapshot(&[("w1:t1", json!("p1"))]));
     run.change_cmux(|cmux| cmux["fail"] = json!(["list-panels"]));
     let output = run.mirror(&["--prune"]);
-    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert_eq!(run.shape(), "V0.50(p1,p2)");
     run.change_cmux(|cmux| cmux["fail"] = json!([]));
     run.mirror_cleanly(&["--prune"]);

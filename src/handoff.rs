@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 #[cfg(test)]
@@ -559,28 +559,86 @@ pub(crate) fn atomic_write(path: &Path, payload: &Value) -> io::Result<()> {
     Ok(())
 }
 
-// Keep lock inodes stable, including global compatibility markers. All writers
-// acquire shared state roots in lexical order to avoid cross-root deadlocks.
-fn lock_state() -> io::Result<Vec<fs::File>> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut roots = state_dirs();
-    roots.sort();
-    roots.dedup();
-    let mut locks = Vec::with_capacity(roots.len());
-    for root in roots {
-        fs::create_dir_all(&root)?;
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-            .open(root.join("writer.guard"))?;
-        rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)?;
-        locks.push(file);
+/// A process needs the state files for milliseconds. One that has them for so long
+/// stands still, and the others go on without it.
+const FROZEN_AFTER: Duration = Duration::from_secs(5);
+
+/// The right to change the state files. Each guard file stays the same one, unless
+/// its holder stood still.
+struct StateLock(Vec<(fs::File, PathBuf)>);
+
+impl StateLock {
+    /// False when others went on without this process.
+    fn is_held(&self) -> bool {
+        self.0.iter().all(|(guard, path)| is_file_at(guard, path))
     }
-    Ok(locks)
+}
+
+fn is_file_at(file: &fs::File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let id = |found: &fs::Metadata| (found.dev(), found.ino());
+    matches!((file.metadata(), fs::symlink_metadata(path)), (Ok(one), Ok(other)) if id(&one) == id(&other))
+}
+
+/// Have every guard at once, or none: nobody waits for one while it holds another.
+fn lock_state() -> io::Result<StateLock> {
+    let mut guards = Vec::new();
+    for root in state_dirs() {
+        fs::create_dir_all(&root)?;
+        let path = root.join("writer.guard");
+        guards.push((open_guard(&path)?, path));
+    }
+    let mut busy_since = vec![None; guards.len()];
+    loop {
+        let mut is_locked = true;
+        for ((guard, path), busy_since) in guards.iter_mut().zip(&mut busy_since) {
+            if !is_file_at(guard, path) {
+                *guard = open_guard(path)?;
+                *busy_since = None;
+            }
+            if try_lock(guard)? {
+                *busy_since = None;
+                is_locked &= is_file_at(guard, path);
+                continue;
+            }
+            is_locked = false;
+            if busy_since.get_or_insert_with(Instant::now).elapsed() >= FROZEN_AFTER {
+                // One at a time, so that nobody removes the guard that another one made.
+                let turn = open_guard(&path.with_extension("guard.turn"))?;
+                if try_lock(&turn)? && is_file_at(guard, path) {
+                    fs::remove_file(path)?;
+                }
+            }
+        }
+        if is_locked {
+            return Ok(StateLock(guards));
+        }
+        for (guard, _) in &guards {
+            rustix::fs::flock(guard, rustix::fs::FlockOperation::Unlock)?;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn open_guard(path: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(path)
+}
+
+/// False while another process has it.
+fn try_lock(guard: &fs::File) -> io::Result<bool> {
+    match rustix::fs::flock(guard, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(true),
+        Err(rustix::io::Errno::WOULDBLOCK) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn unlink(path: &Path) -> bool {
@@ -591,7 +649,10 @@ fn unlink(path: &Path) -> bool {
     }
 }
 
-fn write_lease_locked(lease: &WriterLease) -> io::Result<WriterLease> {
+fn write_lease_locked(locks: &StateLock, lease: &WriterLease) -> io::Result<WriterLease> {
+    if !locks.is_held() {
+        return Err(io::Error::other("this process stood still for too long"));
+    }
     let payload = lease.to_dict();
     let paths = writer_paths(&lease.fingerprint, &lease.owner)
         .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
@@ -636,7 +697,7 @@ fn write_lease(
     pid: Option<i64>,
     heartbeat: Option<i64>,
 ) -> io::Result<WriterLease> {
-    let _locks = lock_state()?;
+    let locks = lock_state()?;
     let mut lease = new_lease(
         owner,
         fingerprint,
@@ -645,7 +706,7 @@ fn write_lease(
         pid.unwrap_or(std::process::id() as i64),
     );
     lease.heartbeat_ms = heartbeat.unwrap_or_else(now_ms);
-    write_lease_locked(&lease)
+    write_lease_locked(&locks, &lease)
 }
 
 fn same_writer(left: &WriterLease, right: &WriterLease) -> bool {
@@ -698,7 +759,7 @@ pub fn heartbeat_writer(
     if lease.pid != std::process::id() as i64 {
         return Ok(None);
     }
-    let _locks = lock_state()?;
+    let locks = lock_state()?;
     let decision = resolve_writer(&lease.fingerprint, Some(lease.pid), None);
     if !decision
         .lease
@@ -716,7 +777,7 @@ pub fn heartbeat_writer(
     if !endpoint_hash.is_empty() {
         renewed.endpoint_hash = endpoint_hash.into();
     }
-    write_lease_locked(&renewed).map(Some)
+    write_lease_locked(&locks, &renewed).map(Some)
 }
 
 fn claim_writer(
@@ -726,7 +787,7 @@ fn claim_writer(
     endpoint_hash: &str,
     pid: i64,
 ) -> io::Result<Option<WriterLease>> {
-    let _locks = lock_state()?;
+    let locks = lock_state()?;
     let decision = resolve_writer(fingerprint, Some(pid), None);
     if owner == OWNER_PLUGIN {
         if decision.yields() || decision.plugin_live {
@@ -746,14 +807,8 @@ fn claim_writer(
         }
         clear_owner_locked(OWNER_PLUGIN, fingerprint, None);
     }
-    write_lease_locked(&new_lease(
-        owner,
-        fingerprint,
-        socket_path,
-        endpoint_hash,
-        pid,
-    ))
-    .map(Some)
+    let lease = new_lease(owner, fingerprint, socket_path, endpoint_hash, pid);
+    write_lease_locked(&locks, &lease).map(Some)
 }
 
 pub fn claim_plugin_writer(
@@ -912,7 +967,6 @@ pub fn iter_stale_leases(fingerprint: &str) -> Vec<WriterLease> {
 mod tests {
     use super::*;
     use std::sync::MutexGuard;
-    use std::time::Duration;
     use tempfile::TempDir;
 
     use super::HANDOFF_ENV_LOCK;

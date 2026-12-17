@@ -99,7 +99,7 @@ not additional features shipped by the plugin.
 | **External pane viewers** | Shipped plugin path | cmux terminal surfaces run `attach-pane`; Herdr retains the TTYs. |
 | **Live watch and mirror** | Shipped plugin path | Userspace tab/split, layout, focus, order and prune projection; not builtin ssh-tmux output streaming or native TTY takeover. |
 | **Return after a Herdr stop, crash or hang** | Plugin path, unreleased | Viewers and `watch` wait and go on; keys typed meanwhile are dropped. Programs in the panes do not survive a Herdr restart. |
-| **Return after a cmux restart** | Plugin path, unreleased | The viewers start again in the tabs they had, only where an idle shell is. Needs a `watch` outside cmux, or one run of `watch`, `mirror` or `restore` after the start. Not native session restore. |
+| **Return after a cmux restart** | Plugin path, unreleased | cmux brings back its tabs; the plugin starts its viewers again in them, only where an idle shell is. Needs a `watch` outside cmux, or one run of `watch`, `mirror` or `restore` after the start. Not native session restore. |
 | **Status pills** | Shipped plugin path | Agent status chips and session progress on the containing cmux workspace. |
 | **CLI and agent skill** | Shipped plugin path | Topology, control, external viewers and the allowlisted Herdr socket API; never `server.stop`. |
 | **Writer coordination** | Shipped protocol | Instance-owned leases and recognition of native ownership records; a record does not prove a native controller exists. |
@@ -327,21 +327,32 @@ a short pause that grows to 5 seconds. cmux tabs stay open meanwhile.
 - Herdr brings its tabs and panes back after a restart, but a pane then has a new
   program in it. The viewer says so, at the latest at the first key, which it does not
   send. After a crash, panes made in the last few seconds can be missing.
-- When Herdr lists no pane at all, nothing is closed, because a Herdr that lost its
-  session looks the same. The viewer of the last pane you close therefore stays; end
-  it with Ctrl-C.
+- When Herdr lists no pane at all, a viewer waits, because a Herdr that lost its session
+  looks the same. `watch` closes the tab when a later look finds Herdr still empty.
 
 ### When cmux restarts
 
-cmux brings its tabs back as plain shells. `watch`, `mirror` and `restore` start each
-viewer again in the tab it had. They find it by its UUID, because the short ids
-change.
+cmux brings its tabs back by itself, but as plain shells. `watch`, `mirror` and
+`restore` start each viewer again in the tab it had. They find it by its UUID, because
+the short ids change, and it does not matter in which tab of the same workspace you run
+them.
 
 - Only a tab that the plugin filled is touched, and only with proof that nothing runs
   there but a shell at its prompt. A program of yours stays, and the tab is reported as
   `left as it is`. cmux says which tab a shell belongs to, the Mac says what it does.
-- `watch` looks again for two minutes and then leaves such a tab to you. `restore`
-  tries again whenever you ask.
+  A tab where cmux itself started something stays too.
+- `watch` looks again until it has seen a program there for two minutes, and then
+  leaves the tab to you. Sleep does not count. It writes each such tab and the reason to
+  its output.
+- A command that you typed but did not start stays, as far as it can be seen: the line on
+  the screen then does not end like a prompt. What you type in the first 10 seconds
+  after the shell started is not recognised. A prompt that does not end with a sign such
+  as `$`, `%`, `#`, `>` or `❯` can look like a typed command.
+- `restore` tries again whenever you ask, also after the two minutes, and drops a
+  command that waits for Enter. While a `watch` runs, `restore` names its process and
+  asks it to do the work.
+- When cmux does not answer completely, nothing is opened or replaced; the next look
+  decides.
 - A tab that did not come back is opened once. Running it twice adds nothing.
 - A `watch` that runs in a cmux tab ends with cmux. Start it again, or run it outside
   cmux, where it waits while cmux is closed. cmux must then accept commands from outside
@@ -353,7 +364,7 @@ After sleep, or when `watch` itself stood still, it reads everything once more.
 
 Only one `watch` or `mirror` writes the viewers of one Herdr into one cmux workspace.
 A second `watch` says which process it waits for and takes over when that one ends or
-does not move for 45 seconds. A second `mirror` is skipped and says so.
+does not move for about a minute. A second `mirror` is skipped and says so.
 `doctor` shows since when `watch` is connected or waits, and its last refresh.
 
 Reconcile is idempotent: each pane is keyed `herdr-mirror:<pane_id>`. A second

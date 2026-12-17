@@ -3,10 +3,18 @@
 Locked choices for this repository, newest first.
 
 ```toon
-decisions[31]{date,choice,why}:
+decisions[39]{date,choice,why}:
+  2026-12-17,"cmux restores its tabs and their UUIDs and we use that; we only start our viewers in them again","restore-session gives plain shells, session restore covers only its own agent sessions, surface resume set needs a click per command, and cmux pull request 20293 (not in 0.65.2) reattaches herdr clients but no viewers"
+  2026-12-17,A tab where cmux has an initial_command or resume_binding is never replaced,cmux or a person started that program on purpose
+  2026-12-17,A run that cannot read the whole cmux workspace ends with an error,"The old fallback saw no tabs, took no lease and opened second viewers"
+  2026-12-17,A missing answer about the start of cmux never counts as a restart,Only two different ids prove that nobody ended the viewer
+  2026-12-17,The two minutes count only looks that found a program,Sleep or a closed cmux or a cmux without an answer says nothing about a person
+  2026-12-17,"Records of other cmux tabs for the same Herdr socket and workspace are read, not merged into one file",Old records stay valid and no run has to migrate them
+  2026-12-17,restore asks a running watch through a file instead of writing next to it,One writer stays one writer
+  2026-12-17,A state guard held for 5 seconds is replaced,A stopped process kept every other one waiting for good
   2026-12-16,A viewer replaces a shell after a cmux restart only with proof that it idles,What cannot be proven may be the work of a person
   2026-12-16,The tty that cmux prints is only a first guess; controlling_tty decides,cmux shows the one from before the restart until a shell reports again
-  2026-12-16,watch stops trying for a used tab after two minutes; restore always tries,After that a person has made the tab theirs
+  2026-12-16,watch stops trying for a used tab after it watched a program there for two minutes; restore always tries,After that a person has made the tab theirs
   2026-12-16,Address cmux workspaces and tabs by UUID and keep the short refs beside them,Refs change with every start of cmux; older state files have only refs
   2026-12-16,"One lease per Herdr endpoint and cmux workspace, beside the lease of the host",Two watches in different cmux tabs have different hosts and still write to the same place
   2026-12-16,A pill counts as unchanged only while cmux still shows it,cmux forgets its pills in a restart

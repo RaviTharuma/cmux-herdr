@@ -3,6 +3,8 @@
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -13,7 +15,8 @@ use serde_json::{json, Value};
 
 mod strict_fakes;
 use strict_fakes::{
-    open_terminal, spawn_in_terminal, wait_until, write_executable, DeadForward, FakeHerdr,
+    install_fake_herdr, open_terminal, spawn_in_terminal, wait_until, write_executable,
+    DeadForward, FakeHerdr,
 };
 
 const SOON: Duration = Duration::from_secs(10);
@@ -49,6 +52,16 @@ impl Viewer {
     }
 
     fn start_with(options: &[&str], is_herdr_up: bool) -> Self {
+        Self::start_where(options, is_herdr_up, |_, _| ())
+    }
+
+    /// `prepare` gets the directory with the socket and the keyboard before the
+    /// viewer runs.
+    fn start_where(
+        options: &[&str],
+        is_herdr_up: bool,
+        prepare: impl FnOnce(&Path, &mut File),
+    ) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let herdr = is_herdr_up.then(|| {
             FakeHerdr::start(
@@ -61,7 +74,8 @@ impl Viewer {
             &temp.path().join("herdr"),
             "#!/bin/sh\necho \"$*\" >> \"$0.log\"\necho '{\"result\":{\"type\":\"ok\"}}'\n",
         );
-        let (keyboard, terminal) = open_terminal();
+        let (mut keyboard, terminal) = open_terminal();
+        prepare(temp.path(), &mut keyboard);
         let path = std::env::var("PATH").unwrap_or_default();
         let mut command = Command::new(env!("CARGO_BIN_EXE_cmux-herdr"));
         command
@@ -200,6 +214,42 @@ fn typed_bytes_arrive_complete_and_in_order() {
     viewer.wait_for_sent_text(&format!("{typed}é\r"));
     let is_echoed = viewer.screen().contains("aaa");
     assert!(!is_echoed, "the terminal echoed what the pane shows itself");
+}
+
+#[test]
+fn keys_that_waited_in_the_terminal_before_the_viewer_started_go_nowhere() {
+    for options in [&[][..], &["--no-raw-tty"]] {
+        // A person was typing into the shell that the viewer took the place of.
+        let mut viewer = Viewer::start_where(options, true, |_, keyboard| {
+            keyboard.write_all(b"ce-with-lease\r\n").unwrap();
+        });
+        thread::sleep(PAUSE);
+        assert_eq!(viewer.sent_text(), "");
+        viewer.type_bytes(b"ls\n");
+        viewer.wait_for_sent_text("ls\n");
+    }
+}
+
+#[test]
+fn a_socket_that_only_the_herdr_command_accepts_still_works() {
+    for problem in ["link", "mode"] {
+        let mut viewer = Viewer::start_where(&[], true, |directory, _| {
+            install_fake_herdr(directory);
+            let socket = directory.join("herdr.sock");
+            if problem == "link" {
+                fs::rename(&socket, directory.join("real.sock")).unwrap();
+                std::os::unix::fs::symlink(directory.join("real.sock"), socket).unwrap();
+            } else {
+                fs::set_permissions(socket, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+        });
+        viewer.type_bytes(b"ls\r");
+        viewer.wait_for_sent_text("ls\r");
+        assert_eq!(viewer.count_on_screen("offline"), 0);
+        // The pane is gone.
+        viewer.herdr().set_snapshot(panes(&[("w1:p2", "term_2")]));
+        assert_eq!(viewer.wait_for_exit().code(), Some(1), "{problem}");
+    }
 }
 
 #[test]

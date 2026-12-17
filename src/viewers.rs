@@ -9,13 +9,16 @@ use serde_json::{json, Map, Value};
 
 use crate::bridge;
 use crate::mirror::{
-    cmux_json_with, collect_cmux_panes, collect_ids, list_live_surface_ids_with, viewer_socket,
-    CmuxRunner, DesiredMirror, MirrorError,
+    cmux_json_with, collect_cmux_panes, collect_ids, viewer_socket, with_both_ids, CmuxRunner,
+    DesiredMirror, MirrorError,
 };
 
-/// So long after its first look the plugin still takes a tab back from a shell.
-/// Later a person may have made it theirs.
+/// So long the plugin watches a program in a tab of its own. After that the tab
+/// belongs to the person who runs it.
 const GRACE_MS: i64 = 120_000;
+/// What one look adds at most: nobody watched while the computer slept, or while
+/// no `watch` ran.
+const LOOK_MS: i64 = 10_000;
 
 pub fn is_uuid(id: &str) -> bool {
     id.len() == 36 && id.split('-').map(str::len).eq([8, 4, 4, 4, 12])
@@ -49,6 +52,8 @@ enum Program {
     Unknown,
     /// cmux started its usual shell.
     Shell,
+    /// cmux started something by itself, such as a program that it resumes.
+    Other,
     Command(String),
 }
 
@@ -61,11 +66,18 @@ struct Tab {
 
 /// What cmux shows in one workspace now.
 pub struct Listing {
-    pub workspace_uuid: Option<String>,
-    pub workspace_ref: Option<String>,
-    /// Every id in the workspace, as UUID and as ref. `None`: cmux cannot tell.
-    pub live_ids: Option<HashSet<String>>,
+    pub workspace_uuid: String,
+    pub workspace_ref: String,
+    /// Every id in the workspace, as UUID and as ref.
+    pub live_ids: HashSet<String>,
     tabs: Vec<Tab>,
+}
+
+/// A tab of ours where no viewer runs.
+pub struct EmptiedTab<'a> {
+    pub item: &'a DesiredMirror,
+    pub uuid: String,
+    pub has_shell: bool,
 }
 
 /// Does cmux answer? Without the command there is nothing to wait for.
@@ -84,29 +96,19 @@ pub fn find_cmux() -> Result<(), String> {
     }
 }
 
-/// Read the workspace. An error when cmux is away or the workspace is gone: a
-/// failed look never means that a viewer is gone.
+/// Read the workspace. Half an answer is an error too: a failed look never means
+/// that a viewer is gone, or that nothing runs in a tab.
 pub fn read_listing<R: CmuxRunner>(
     runner: &mut R,
     workspace: Option<&str>,
 ) -> Result<Listing, MirrorError> {
-    let both = |command: &str| [command.into(), "--id-format".into(), "both".into()];
-    let tree = match cmux_json_with(runner, &both("tree"), workspace) {
-        Ok(tree) => tree,
-        Err(error) => {
-            find_cmux()
-                .map_err(|reason| MirrorError(format!("cmux does not answer ({reason})")))?;
-            if is_not_found(&error) {
-                return Err(error);
-            }
-            return Ok(Listing {
-                workspace_uuid: None,
-                workspace_ref: None,
-                live_ids: list_live_surface_ids_with(runner, workspace),
-                tabs: Vec::new(),
-            });
-        }
-    };
+    let tree =
+        cmux_json_with(runner, &with_both_ids("tree"), workspace).map_err(
+            |error| match find_cmux() {
+                Err(reason) => MirrorError(format!("cmux does not answer ({reason})")),
+                Ok(()) => error,
+            },
+        )?;
     let mut live_ids = HashSet::new();
     collect_ids(&tree, &mut live_ids);
     let windows = tree["windows"].as_array().into_iter().flatten();
@@ -121,11 +123,16 @@ pub fn read_listing<R: CmuxRunner>(
     };
     let node = workspaces.iter().find(is_named);
     let node = node.or(workspaces.first().filter(|_| workspaces.len() == 1));
-    let text = |key: &str| node?[key].as_str().map(str::to_string);
+    let text = |key: &str| {
+        let id = node.and_then(|node| node[key].as_str());
+        let no_answer = || MirrorError("cmux did not describe its workspace".into());
+        id.map(str::to_string).ok_or_else(no_answer)
+    };
+    let (workspace_uuid, workspace_ref) = (text("id")?, text("ref")?);
     let mut panes = Vec::new();
     node.into_iter()
         .for_each(|node| collect_cmux_panes(node, &mut panes));
-    let panels = cmux_json_with(runner, &both("list-panels"), workspace).unwrap_or_default();
+    let panels = cmux_json_with(runner, &with_both_ids("list-panels"), workspace)?;
     let rows = panels["surfaces"].as_array().map_or(&[][..], Vec::as_slice);
     let tabs = panes.into_iter().flatten().filter_map(|tab| {
         let uuid = tab["id"].as_str()?;
@@ -141,9 +148,9 @@ pub fn read_listing<R: CmuxRunner>(
     });
     Ok(Listing {
         tabs: tabs.collect(),
-        workspace_uuid: text("id"),
-        workspace_ref: text("ref"),
-        live_ids: Some(live_ids).filter(|ids| !ids.is_empty()),
+        workspace_uuid,
+        workspace_ref,
+        live_ids,
     })
 }
 
@@ -151,12 +158,11 @@ fn read_program(row: &Value) -> Program {
     // A cmux without this field cannot say what it started.
     match row.get("tmux_start_command") {
         Some(Value::String(command)) => Program::Command(command.clone()),
-        Some(Value::Null)
-            if row["initial_command"].is_null() && row["resume_binding"].is_null() =>
-        {
+        Some(_) if row["initial_command"].is_null() && row["resume_binding"].is_null() => {
             Program::Shell
         }
-        _ => Program::Unknown,
+        Some(_) => Program::Other,
+        None => Program::Unknown,
     }
 }
 
@@ -165,11 +171,15 @@ pub fn is_not_found(error: &MirrorError) -> bool {
     text.contains("not_found") || text.contains("not found")
 }
 
-/// Every start of cmux has its own id. `None` when this cmux cannot tell.
-pub fn read_boot_id<R: CmuxRunner>(runner: &mut R) -> Option<String> {
+/// Every start of cmux has its own id. `None`: this cmux has no such id. An error
+/// when it did not answer.
+pub fn read_boot_id<R: CmuxRunner>(runner: &mut R) -> Result<Option<String>, MirrorError> {
     let args = ["events".into(), "--snapshot".into()];
-    let reply = cmux_json_with(runner, &args, None).ok()?;
-    reply["boot_id"].as_str().map(str::to_string)
+    match cmux_json_with(runner, &args, None) {
+        Ok(reply) => Ok(reply["boot_id"].as_str().map(str::to_string)),
+        Err(error) if error.0.to_lowercase().contains("unknown command") => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 impl Listing {
@@ -194,11 +204,12 @@ impl Listing {
             let is_ours = match &tab.program {
                 Program::Command(command) => shows_pane(command, pane_id),
                 Program::Unknown => continue,
-                Program::Shell => false,
+                Program::Shell | Program::Other => false,
             };
             if is_known || is_ours {
                 entry["cmux_surface_id"] = json!(tab.reference);
                 entry["cmux_surface_uuid"] = json!(tab.uuid);
+                entry["is_left"] = json!(!is_ours);
             } else {
                 entry["cmux_surface_id"] = Value::Null;
             }
@@ -232,30 +243,51 @@ impl Listing {
         }
     }
 
-    /// Tabs of ours where cmux now has a plain shell.
+    /// Take over what the plugin noted in another cmux tab about the viewers here.
+    pub fn recall(
+        &self,
+        entries: &mut Map<String, Value>,
+        desired: &[DesiredMirror],
+        others: &[Value],
+    ) {
+        for item in desired {
+            if self.find_viewer(entries.get(&item.pane_id)).is_some() {
+                continue;
+            }
+            let mut known = others.iter().filter_map(|other| noted_uuid(other, item));
+            if let Some((entry, _)) = known.find(|(_, uuid)| self.find(uuid).is_some()) {
+                entries.insert(item.pane_id.clone(), entry.clone());
+            }
+        }
+    }
+
+    /// Tabs of ours where no viewer runs.
     pub fn find_emptied<'a>(
         &self,
         entries: &Map<String, Value>,
         desired: &'a [DesiredMirror],
-    ) -> Vec<(&'a DesiredMirror, String)> {
+    ) -> Vec<EmptiedTab<'a>> {
         let emptied = desired.iter().filter_map(|item| {
             let entry = entries.get(&item.pane_id)?;
             entry["cmux_surface_uuid"].as_str()?;
             let tab = self.find_viewer(Some(entry))?;
-            matches!(tab.program, Program::Shell).then(|| (item, tab.uuid.clone()))
+            matches!(tab.program, Program::Shell | Program::Other).then(|| EmptiedTab {
+                item,
+                uuid: tab.uuid.clone(),
+                has_shell: matches!(tab.program, Program::Shell),
+            })
         });
         emptied.collect()
     }
 
-    /// True when a tab that the plugin knows by UUID is not there.
-    pub fn misses_any(&self, entries: &Map<String, Value>, desired: &[DesiredMirror]) -> bool {
-        !self.tabs.is_empty()
-            && desired.iter().any(|item| {
-                entries.get(&item.pane_id).is_some_and(|entry| {
-                    entry["cmux_surface_uuid"].is_string()
-                        && self.find_viewer(Some(entry)).is_none()
-                })
-            })
+    /// True when a pane has no tab here, and one that the plugin knows by UUID is
+    /// not there.
+    pub fn misses_any(&self, records: &[&Value], desired: &[DesiredMirror]) -> bool {
+        desired.iter().any(|item| {
+            let known = records.iter().filter_map(|record| noted_uuid(record, item));
+            let mut tabs = known.map(|(_, uuid)| self.find(uuid)).peekable();
+            tabs.peek().is_some() && tabs.all(|tab| tab.is_none())
+        })
     }
 
     /// Viewers that run, but without a note of the start of cmux they belong to.
@@ -281,20 +313,46 @@ impl Listing {
     }
 }
 
-/// True when the plugin looked at this tab some time ago in this run of cmux and
-/// could not take it back. By now it is the tab of a person.
-pub fn is_given_up(entry: &Value, boot_id: Option<&str>, now: i64) -> bool {
-    let refusal = &entry["refused"];
-    refusal["cmux_boot_id"].as_str() == boot_id
-        && refusal["since_ms"]
-            .as_i64()
-            .is_some_and(|since| now - since >= GRACE_MS)
+/// The viewer of this pane in a record, when its tab is known by UUID.
+fn noted_uuid<'a>(record: &'a Value, item: &DesiredMirror) -> Option<(&'a Value, &'a str)> {
+    let entry = record.get(&item.pane_id)?;
+    Some((entry, entry["cmux_surface_uuid"].as_str()?))
 }
 
-pub fn note_refusal(entry: &mut Value, boot_id: Option<&str>, now: i64) {
-    let is_noted =
-        entry["refused"].is_object() && entry["refused"]["cmux_boot_id"].as_str() == boot_id;
-    if !is_noted {
-        entry["refused"] = json!({"cmux_boot_id": boot_id, "since_ms": now});
+/// Add what the plugin learned about this tab from other cmux tabs in this run of
+/// cmux: that a viewer ran here, or how long it watched another program.
+pub fn share_notes(entry: &mut Value, item: &DesiredMirror, others: &[Value], boot_id: &str) {
+    for (other, uuid) in others.iter().filter_map(|other| noted_uuid(other, item)) {
+        if entry["cmux_surface_uuid"] != uuid {
+            continue;
+        }
+        if other["cmux_boot_id"] == boot_id {
+            entry["cmux_boot_id"] = json!(boot_id);
+        }
+        if watched_ms(other, boot_id) > watched_ms(entry, boot_id) {
+            entry["refused"] = other["refused"].clone();
+        }
     }
+}
+
+/// How long the plugin watched another program in this tab, in this run of cmux.
+fn watched_ms(entry: &Value, boot_id: &str) -> i64 {
+    let refused = &entry["refused"];
+    let is_current = refused["cmux_boot_id"] == boot_id;
+    refused["watched_ms"]
+        .as_i64()
+        .filter(|_| is_current)
+        .unwrap_or(0)
+}
+
+/// True when a program was in the tab for so long that the tab is a person's.
+pub fn is_given_up(entry: &Value, boot_id: &str) -> bool {
+    watched_ms(entry, boot_id) >= GRACE_MS
+}
+
+/// Note that a program was seen in the tab.
+pub fn note_refusal(entry: &mut Value, boot_id: &str, now: i64) {
+    let last = entry["refused"]["last_ms"].as_i64().unwrap_or(now);
+    let watched = watched_ms(entry, boot_id) + (now - last).clamp(0, LOOK_MS);
+    entry["refused"] = json!({"cmux_boot_id": boot_id, "watched_ms": watched, "last_ms": now});
 }

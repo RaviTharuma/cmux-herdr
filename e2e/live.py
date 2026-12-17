@@ -200,7 +200,7 @@ class Home:
 
     def env(self, **more):
         kept = {key: value for key, value in os.environ.items() if not key.startswith(("HERDR_", "CMUX_", "XDG_"))}
-        return dict(
+        own = dict(
             kept,
             HOME=self.file("home"),
             PATH=self.file("bin") + os.pathsep + kept.get("PATH", ""),
@@ -210,8 +210,8 @@ class Home:
             CMUX_SURFACE_ID="surface-host",
             FAKE_CMUX_LOG=self.file("cmux.log"),
             FAKE_CMUX_STATE=self.file("cmux.json"),
-            **more,
         )
+        return dict(own, **more)
 
 
 class Check:
@@ -459,6 +459,21 @@ class Check:
         expect(ran == "once\n", "the command ran like this: %r" % ran)
         return "1 request, ran once, the viewer says: delivery uncertain"
 
+    def follows_a_link(self):
+        # The plugin refuses such a socket file itself, and the herdr command takes it.
+        link = self.home.file("link.sock")
+        os.symlink(self.herdr.socket, link)
+        pane = self.herdr.call("pane.split", target_pane_id=self.pane, direction="down")["pane"]["pane_id"]
+        viewer = self.view("cmux-herdr --socket %s attach-pane %s" % (link, pane))
+        viewer.type("echo LINK-$((70+7))\r")
+        expect(wait_for(lambda: "LINK-77" in self.herdr.text(pane) and b"LINK-77" in viewer.shown), "the viewer shows %r" % viewer.shown[-300:])
+        expect(b"offline" not in viewer.shown, "the viewer says that Herdr is away")
+        self.herdr.call("pane.close", pane_id=pane)
+        expect(wait_for(lambda: os.waitpid(viewer.pid, os.WNOHANG)[0]), "the viewer still runs: %r" % viewer.shown[-300:])
+        self.viewers.remove(viewer)
+        expect(wait_for(lambda: pane not in self.viewer_commands()), "the tab is still there")
+        return "a viewer behind a symbolic link shows its pane, sends keys with Enter and ends with the pane"
+
     def renames_agent(self):
         self.herdr.call("pane.report_agent", pane_id=self.second, source="e2e", agent="codex", state="idle")
         result = self.plugin("rename-agent", self.second, "reviewer", HERDR_SOCKET_PATH=self.herdr.socket)
@@ -476,17 +491,16 @@ class Check:
             expect(mode() == termios.ICANON | termios.ECHO, "the terminal stayed in the mode of the viewer")
         return "Ctrl-C ended the viewer"
 
-    def survives_cmux_restart(self):
-        before, created = self.tabs(), self.count_new_tabs()
-        # A real shell for each of the two tabs, as cmux starts them.
-        tabs = [uuid for uuid, command in before.items() if command]
+    def start_shells(self):
+        """A real shell for each of the two viewer tabs, as cmux starts them."""
+        tabs = [uuid for uuid, command in self.tabs().items() if command]
         options = {"bash": "--norc --noprofile -i", "zsh": "-f -i"}
         shells = [Viewer("env PS1='free> ' %s %s" % (name, options[name]), self.home.env(), b"free> ") for name in ("bash", "zsh" if shutil.which("zsh") else "bash")]
         self.viewers += shells
-        owner = dict(zip(tabs, shells))
-        (idle_tab, busy_tab), busy = tabs, shells[1]
-        time.sleep(0.5)
-        busy.type("sleep 600\r")
+        return dict(zip(tabs, shells))
+
+    def restart_cmux(self, owner, screens):
+        """Quit cmux and open it again with these shells in its tabs."""
         self.change_cmux(lambda cmux: cmux.update(down=True))
         expect(wait_for(lambda: self.stream()["mode"] == "cmux_away", RESYNC + SOON), "doctor: %s" % self.stream())
         self.change_cmux(lambda cmux: cmux.update(down=False))
@@ -495,9 +509,17 @@ class Check:
         def put_shells(cmux):
             for ref, uuid in cmux["uuids"].items():
                 if uuid in owner:
-                    cmux["surfaces"][ref]["shell"] = owner[uuid].pid
+                    cmux["surfaces"][ref].update(shell=owner[uuid].pid, screen=screens.get(uuid, "free> "))
 
         self.change_cmux(put_shells)
+
+    def survives_cmux_restart(self):
+        before, created = self.tabs(), self.count_new_tabs()
+        owner = self.start_shells()
+        (idle_tab, _), (busy_tab, busy) = owner.items()
+        time.sleep(0.5)
+        busy.type("sleep 600\r")
+        self.restart_cmux(owner, {})
         expect(wait_for(lambda: self.tabs()[idle_tab] == before[idle_tab], 40), "the tab with an idle shell got no viewer: %s" % self.tabs())
         time.sleep(2 * 3 + 2)
         expect(self.tabs()[busy_tab] is None, "a running program was replaced")
@@ -505,6 +527,26 @@ class Check:
         expect(wait_for(lambda: self.tabs() == before, 40), "tabs: %s, before: %s" % (self.tabs(), before))
         expect(self.count_new_tabs() == created, "more tabs were opened")
         return "the idle shell became a viewer again, the running program stayed until it ended, no new tab"
+
+    def keeps_a_typed_line(self):
+        before, created = self.tabs(), self.count_new_tabs()
+        owner = self.start_shells()
+        (idle_tab, _), (typed_tab, typed) = owner.items()
+        # What a shell asks the terminal right after its start does not count.
+        time.sleep(20)
+        typed.type("rm -r build")
+        time.sleep(0.5)
+        self.restart_cmux(owner, {typed_tab: "free> rm -r build"})
+        expect(wait_for(lambda: self.tabs()[idle_tab] == before[idle_tab], 40), "the empty prompt got no viewer: %s" % self.tabs())
+        expect(wait_for(lambda: "wait there for Enter" in self.watch_said()), "the watch said: %s" % self.watch_said()[-500:])
+        time.sleep(2 * 3 + 2)
+        expect(self.tabs()[typed_tab] is None, "the typed command is gone")
+        # Another cmux tab asks, and the watch does it.
+        result = self.plugin("restore", HERDR_SOCKET_PATH=self.herdr.socket, CMUX_SURFACE_ID="surface-other")
+        expect(result.returncode == 0 and str(self.watch.pid) in result.stdout, "restore said: %s%s" % (result.stdout, result.stderr))
+        expect(wait_for(lambda: self.tabs() == before, 40), "tabs: %s, before: %s" % (self.tabs(), before))
+        expect(self.count_new_tabs() == created, "more tabs were opened")
+        return "the watch left the unfinished command alone and said so; restore in another tab brought the viewer back"
 
     def rereads_after_a_pause(self):
         # Pause it while it waits, not while it still writes to cmux.
@@ -572,9 +614,11 @@ class Check:
         self.run("viewer outlives a frozen Herdr", self.outlives_freeze)
         self.run("viewer ends with its pane", self.ends_with_its_pane)
         self.run("lost acknowledgement is not sent again", self.sends_a_lost_one_once)
+        self.run("a link to the socket works", self.follows_a_link)
         self.run("agent rename reads back", self.renames_agent)
         self.run("terminal mode comes back", self.gives_terminal_back)
         self.run("viewers return after a cmux restart", self.survives_cmux_restart)
+        self.run("a typed line stays until restore", self.keeps_a_typed_line)
         self.run("paused watch reads everything again", self.rereads_after_a_pause)
         self.run("of two watches one writes", self.yields_to_one_writer)
 

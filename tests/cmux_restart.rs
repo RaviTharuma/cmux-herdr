@@ -13,7 +13,8 @@ use serde_json::{json, Value};
 
 mod strict_fakes;
 use strict_fakes::{
-    install_fake_cmux, open_terminal, spawn_in_terminal, wait_until, write_executable, FakeHerdr,
+    install_fake_cmux, install_fake_herdr, open_terminal, spawn_in_terminal, wait_until,
+    write_executable, FakeHerdr,
 };
 
 /// Below the 15 s periodic resync of `watch`.
@@ -128,6 +129,11 @@ impl Run {
         fs::rename(path.with_extension("test"), path).unwrap();
     }
 
+    /// Write the state of a cmux that nobody has asked anything yet.
+    fn change_cmux_before_its_first_call(&self, state: Value) {
+        fs::write(self.temp.path().join("cmux.json"), state.to_string()).unwrap();
+    }
+
     /// Quit cmux and open it again with its session.
     fn restart_cmux(&self) {
         let status = Command::new(self.temp.path().join("cmux"))
@@ -138,16 +144,21 @@ impl Run {
         assert!(status.unwrap().success());
     }
 
-    /// The UUID of every cmux tab with the program that cmux started there.
-    fn tabs(&self) -> BTreeMap<String, String> {
+    fn rows(&self) -> Vec<Value> {
         let listing = Command::new(self.temp.path().join("cmux"))
             .args(["list-panels", "--id-format", "both"])
             .env("FAKE_CMUX_LOG", "/dev/null")
+            .env("FAKE_CMUX_NEVER_LATE", "1")
             .env("FAKE_CMUX_STATE", self.temp.path().join("cmux.json"))
             .output()
             .unwrap();
         let listing: Value = serde_json::from_slice(&listing.stdout).unwrap();
-        let rows = listing["surfaces"].as_array().unwrap().iter();
+        listing["surfaces"].as_array().unwrap().clone()
+    }
+
+    /// The UUID of every cmux tab with the program that cmux started there.
+    fn tabs(&self) -> BTreeMap<String, String> {
+        let rows = self.rows().into_iter();
         rows.map(|row| {
             let command = row["tmux_start_command"].as_str().unwrap_or_default();
             let pane = command.split('\'').rev().nth(1).unwrap_or(command);
@@ -222,6 +233,46 @@ impl Run {
             record["mirrors"].is_object().then_some((path, record))
         });
         records.collect()
+    }
+
+    /// A person ends the viewer in this tab and stays in its shell, while cmux runs on.
+    fn empty_tab(&self, uuid: &str) -> Shell {
+        self.change_cmux(|cmux| {
+            for surface in cmux["surfaces"].as_object_mut().unwrap().values_mut() {
+                let command = surface["command"].as_str().unwrap_or_default();
+                if command.contains("attach-pane") {
+                    surface["command"] = Value::Null;
+                }
+            }
+        });
+        let shell = Shell::start();
+        self.name_tabs();
+        self.put_shell(uuid, &shell);
+        shell
+    }
+
+    /// Note the UUID of every tab, as after a restart, so that `put_shell` finds them.
+    fn name_tabs(&self) {
+        let rows = self.rows();
+        self.change_cmux(|cmux| {
+            for row in &rows {
+                cmux["uuids"][row["ref"].as_str().unwrap()] = row["id"].clone();
+            }
+        });
+    }
+
+    /// What a person sees in this tab.
+    fn put_text(&self, uuid: &str, text: &str) {
+        self.change_cmux(|cmux| {
+            let found = cmux["uuids"].as_object().unwrap().iter();
+            let surface = found.clone().find(|(_, id)| *id == uuid).unwrap().0.clone();
+            cmux["surfaces"][surface]["screen"] = json!(text);
+        });
+    }
+
+    /// Run the plugin in this cmux tab. The run may fail.
+    fn try_plugin(&self, host: &str, arguments: &[&str]) -> Output {
+        self.plugin(host).args(arguments).output().unwrap()
     }
 
     fn change_entries(&self, change: impl Fn(&mut Value)) {
@@ -425,16 +476,39 @@ fn a_tab_that_a_person_emptied_stays_empty() {
     let run = Run::start(&["p1"]);
     run.mirror(&[]);
     let uuid = run.viewers().into_keys().next().unwrap();
-    let shell = Shell::start();
     // The same cmux still runs, so this plain shell is somebody's choice.
-    run.change_cmux(|cmux| {
-        cmux["surfaces"]["surface:2"]["command"] = Value::Null;
-        cmux["uuids"]["surface:2"] = json!(uuid);
-    });
-    run.put_shell(&uuid, &shell);
+    let _shell = run.empty_tab(&uuid);
     run.mirror(&[]);
     assert!(run.viewers().is_empty());
     assert_eq!(run.tabs().len(), 2);
+    // Without an answer about the start of cmux it stays too.
+    run.change_cmux(|cmux| cmux["fail_times"] = json!({"events": 2}));
+    let report = run.mirror(&[]);
+    assert!(run.viewers().is_empty(), "{report}");
+    assert_eq!(run.tabs().len(), 2);
+}
+
+#[test]
+fn a_viewer_that_was_noted_without_the_start_of_cmux_is_not_replaced_later() {
+    let run = Run::start(&["p1"]);
+    run.change_cmux_before_its_first_call(json!({"fail_times": {"events": 2}}));
+    run.mirror(&[]);
+    assert!(!run.has_noted(1), "{:?}", run.records());
+    let uuid = run.viewers().into_keys().next().unwrap();
+    let mut shells = Vec::new();
+    // The next run asks again. Before that nothing tells a restart from a person.
+    for asks_again in [false, true] {
+        if asks_again {
+            let output = run.try_plugin("host", &["restore"]);
+            assert_eq!(run.shown(), ["p1"], "{}", describe(&output));
+            run.mirror(&[]);
+            assert!(run.has_noted(1), "{:?}", run.records());
+        }
+        shells.push(run.empty_tab(&uuid));
+        let report = run.mirror(&[]);
+        assert!(run.viewers().is_empty(), "{report}");
+        assert_eq!(report["plan"]["left"][0]["pane_id"], "p1", "{report}");
+    }
 }
 
 #[test]
@@ -669,6 +743,10 @@ fn a_pause_of_the_process_leads_to_one_full_resync() {
         run.calls("host").len() == calls
     };
     assert!(wait_until(SOON, is_quiet));
+    // Each turn starts with a ping, does its small work and then waits.
+    let turns = run.herdr.requests("ping").len();
+    assert!(wait_until(SOON, || run.herdr.requests("ping").len() > turns));
+    std::thread::sleep(Duration::from_millis(200));
     watch.signal(Signal::STOP);
     run.herdr.set_snapshot(snapshot(&["p1", "p2"]));
     std::thread::sleep(Duration::from_secs(8));
@@ -713,7 +791,8 @@ fn of_two_watches_one_writes_and_the_other_takes_over() {
     first.signal(Signal::STOP);
     add_pane(&["p1", "p2", "p3"]);
     let is_shown = || run.shown() == ["p1", "p2", "p3"];
-    assert!(wait_until(SOON * 2, is_shown), "{}", second.log());
+    // Should it have stopped with the state files in its hand, 5 s more.
+    assert!(wait_until(LATE, is_shown), "{}", second.log());
     let (before, by_first) = (run.tabs(), writes("a"));
     first.signal(Signal::CONT);
     add_pane(&["p1", "p2", "p3", "p4"]);
@@ -744,4 +823,395 @@ fn doctor_says_since_when() {
     run.herdr.stop();
     assert!(wait_until(SOON, || run.doctor()["mode"] == "offline"));
     assert!(run.doctor()["since_ms"].as_i64().unwrap() > since);
+}
+
+/// Let cmux time out on this command so many times. One look asks twice.
+fn let_time_out(run: &Run, command: &str, times: u32) {
+    run.change_cmux(|cmux| cmux["fail_times"] = json!({command: times}));
+}
+
+#[test]
+fn a_failed_look_at_cmux_creates_no_second_viewer() {
+    for command in ["tree", "list-panels"] {
+        for times in 1..=4 {
+            // The other tab has no record and must find the running viewers.
+            for host in ["host", "other"] {
+                let run = Run::start(&["p1", "p2"]);
+                run.mirror(&[]);
+                let before = run.tabs();
+                let_time_out(&run, command, times);
+                for _ in 0..4 {
+                    let output = run.try_plugin(host, &["mirror", "--all", "--prune"]);
+                    let told = describe(&output);
+                    assert_eq!(run.tabs(), before, "{command} {times} {host}: {told}");
+                }
+            }
+        }
+    }
+}
+
+/// Bring the only viewer into a tab that the plugin has given up.
+fn give_tab_up(run: &Run) -> Shell {
+    run.mirror(&[]);
+    let mut shells = run.restart_cmux_with_shells();
+    let (_, mut shell) = shells.pop_first().unwrap();
+    shell.run("sleep 600");
+    run.mirror(&[]);
+    assert!(run.viewers().is_empty());
+    run.change_entries(|entry| {
+        assert!(entry["refused"]["watched_ms"].is_i64(), "{entry}");
+        entry["refused"]["watched_ms"] = json!(120_000);
+    });
+    shell.keyboard.write_all(b"\x03").unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    shell
+}
+
+#[test]
+fn a_tab_in_use_is_given_up_and_restore_takes_it_back() {
+    let run = Run::start(&["p1"]);
+    let _shell = give_tab_up(&run);
+    let report = run.mirror(&[]);
+    assert!(run.viewers().is_empty(), "{report}");
+    let reason = report["plan"]["left"][0]["reason"].as_str().unwrap();
+    assert!(reason.contains("cmux-herdr restore"), "{report}");
+    let output = run.try_plugin("host", &["restore"]);
+    assert_eq!(run.shown(), ["p1"], "{}", describe(&output));
+}
+
+#[test]
+fn only_looks_at_a_program_count_towards_giving_up() {
+    let run = Run::start(&["p1"]);
+    run.mirror(&[]);
+    let mut shells = run.restart_cmux_with_shells();
+    // cmux says nothing about the tab: that is no sign of a person.
+    run.change_cmux(|cmux| cmux["fail"] = json!(["debug.terminals"]));
+    run.mirror(&[]);
+    run.change_entries(|entry| assert!(entry["refused"].is_null(), "{entry}"));
+    run.change_cmux(|cmux| cmux["fail"] = json!([]));
+    // The computer sleeps for an hour between two looks at the same program.
+    let shell = shells.values_mut().next().unwrap();
+    shell.run("sleep 600");
+    run.mirror(&[]);
+    run.change_entries(|entry| {
+        let last = entry["refused"]["last_ms"].as_i64().unwrap();
+        entry["refused"]["last_ms"] = json!(last - 3_600_000);
+    });
+    run.mirror(&[]);
+    shell.keyboard.write_all(b"\x03").unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let report = run.mirror(&[]);
+    assert_eq!(run.shown(), ["p1"], "{report}");
+}
+
+#[test]
+fn restore_reaches_the_watch_that_writes() {
+    for host in ["host", "other"] {
+        let run = Run::start(&["p1"]);
+        let _shell = give_tab_up(&run);
+        let watch = run.watch("host", &[]);
+        let names_tab = || watch.log().contains("the tab of p1");
+        assert!(wait_until(SOON, names_tab), "{}", watch.log());
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(run.viewers().is_empty());
+        assert_eq!(watch.log().matches("the tab of p1").count(), 1);
+
+        let output = run.try_plugin(host, &["restore"]);
+        let told = describe(&output);
+        assert!(output.status.success(), "{host}: {told}");
+        assert!(
+            told.contains(&watch.child.id().to_string()),
+            "{host}: {told}"
+        );
+        let is_shown = || run.shown() == ["p1"];
+        assert!(wait_until(SOON, is_shown), "{host}: {told}{}", watch.log());
+    }
+}
+
+#[test]
+fn a_command_that_waits_for_enter_is_not_thrown_away() {
+    let run = Run::start(&["p1", "p2"]);
+    run.mirror(&[]);
+    let mut shells = run.restart_cmux_with_shells();
+    let (typed, erased) = {
+        let uuids: Vec<&String> = shells.keys().collect();
+        (uuids[0].clone(), uuids[1].clone())
+    };
+    // Right after its start a shell may itself ask the terminal something.
+    std::thread::sleep(Duration::from_secs(20));
+    let keys: [&[u8]; 2] = [b"git push --force", b"ls\x7f\x7f"];
+    for (shell, keys) in shells.values_mut().zip(keys) {
+        shell.keyboard.write_all(keys).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    run.put_text(&typed, "last login\n> git push --force\n");
+    run.put_text(&erased, "last login\n> \n");
+    let report = run.mirror(&[]);
+    assert!(!run.viewers().contains_key(&typed), "{report}");
+    assert!(run.viewers().contains_key(&erased), "{report}");
+    let output = run.try_plugin("host", &["restore"]);
+    assert_eq!(run.shown(), ["p1", "p2"], "{}", describe(&output));
+}
+
+#[test]
+fn viewers_return_also_when_the_plugin_runs_somewhere_else() {
+    for way in ["mirror", "restore", "new server process"] {
+        let run = Run::start(&["p1", "p2"]);
+        run.mirror(&[]);
+        let before = run.tabs();
+        let _shells = run.restart_cmux_with_shells();
+        let output = match way {
+            "mirror" => run.try_plugin("other", &["mirror", "--all"]),
+            "restore" => run.try_plugin("other", &["restore"]),
+            // It is a part of the name of the record.
+            _ => {
+                fs::write(run.temp.path().join("herdr.pid"), "4711").unwrap();
+                run.try_plugin("host", &["mirror", "--all"])
+            }
+        };
+        assert_eq!(run.tabs(), before, "{way}: {}", describe(&output));
+        if way == "mirror" {
+            // The first tab still has the note from before the restart.
+            let uuid = run.viewers().into_keys().next().unwrap();
+            let _shell = run.empty_tab(&uuid);
+            let report = run.mirror(&[]);
+            assert!(run.viewers().is_empty(), "{report}");
+        }
+    }
+}
+
+#[test]
+fn tabs_that_come_back_late_are_waited_for() {
+    for host in ["host", "other"] {
+        let run = Run::start(&["p1", "p2"]);
+        run.mirror(&[]);
+        let before = run.tabs();
+        let _shells = run.restart_cmux_with_shells();
+        let soon = std::time::SystemTime::now() + Duration::from_secs(1);
+        let soon = soon.duration_since(std::time::UNIX_EPOCH).unwrap();
+        run.change_cmux(|cmux| cmux["late"] = json!(soon.as_secs_f64()));
+        let output = run.try_plugin(host, &["mirror", "--all"]);
+        assert!(wait_until(SOON, || run.tabs().len() == before.len()));
+        assert_eq!(run.tabs(), before, "{host}: {}", describe(&output));
+    }
+}
+
+#[test]
+fn a_tab_that_went_to_a_person_is_left_alone_also_when_its_pane_is_gone() {
+    let run = Run::start(&["p1", "p2"]);
+    run.mirror(&["--prune"]);
+    let before = run.tabs();
+    let mut shells = run.restart_cmux_with_shells();
+    for shell in shells.values_mut() {
+        shell.run("sleep 600");
+    }
+    run.mirror(&["--prune"]);
+    run.change_entries(|entry| entry["refused"]["watched_ms"] = json!(120_000));
+    for shell in shells.values_mut() {
+        shell.keyboard.write_all(b"\x03").unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let mut renamed = snapshot(&["p1", "p2"]);
+    renamed["tabs"][0]["label"] = json!("new name");
+    run.herdr.set_snapshot(renamed);
+    let changes = [
+        "rename-tab",
+        "focus-panel",
+        "reorder-surface",
+        "rpc pane.resize",
+    ];
+    let asked = run.count_calls("host", &changes);
+    let report = run.mirror(&["--prune", "--focus", "--order", "--ratios"]);
+    assert_eq!(report["plan"]["renamed"], json!([]), "{report}");
+    assert_eq!(run.count_calls("host", &changes), asked, "{report}");
+    // The pane of the second tab closes.
+    run.herdr.set_snapshot(snapshot(&["p1"]));
+    for tells_of_it in [true, false] {
+        let told = describe(&run.try_plugin("host", &["mirror", "--all", "--prune"]));
+        assert_eq!(
+            told.contains("prune p2: its cmux tab"),
+            tells_of_it,
+            "{told}"
+        );
+        assert!(run.tabs().keys().eq(before.keys()), "a tab is gone");
+    }
+    assert_eq!(run.count_calls("host", &["close-surface"]), 0);
+}
+
+#[test]
+fn what_cmux_starts_in_a_tab_by_itself_is_not_replaced() {
+    for field in ["initial", "resume"] {
+        let run = Run::start(&["p1"]);
+        run.mirror(&[]);
+        let before = run.tabs();
+        let _shells = run.restart_cmux_with_shells();
+        let program = match field {
+            "initial" => json!("herdr"),
+            _ => json!({"command": "herdr", "source": "process-detected"}),
+        };
+        run.change_cmux(|cmux| {
+            for surface in cmux["surfaces"].as_object_mut().unwrap().values_mut() {
+                surface[field] = program.clone();
+            }
+        });
+        for command in [&["mirror", "--all"][..], &["restore"]] {
+            let told = describe(&run.try_plugin("host", command));
+            assert!(run.viewers().is_empty(), "{field}: {told}");
+            assert!(run.tabs().keys().eq(before.keys()), "{field}: {told}");
+            assert!(told.contains("the tab of p1"), "{field}: {told}");
+        }
+    }
+}
+
+#[test]
+fn the_viewer_of_another_herdr_with_the_same_pane_id_is_not_ours() {
+    let run = Run::start(&["p1"]);
+    run.mirror(&[]);
+    let other = run.temp.path().join("other.sock");
+    let _herdr = FakeHerdr::start(&other, snapshot(&["p1"]));
+    let mut command = run.plugin("host");
+    command.env("HERDR_SOCKET_PATH", &other);
+    let report = read_report(command.args(["mirror", "--all", "--json"]));
+    assert_eq!(run.shown(), ["p1", "p1"], "{report}");
+}
+
+#[test]
+fn a_watch_that_starts_again_stays_in_its_workspace() {
+    let run = Run::start(&["p1"]);
+    let watch = run.watch("host", &["--workspace", "workspace:1"]);
+    assert!(wait_until(SOON, || run.has_noted(1)), "{}", watch.log());
+    let before = run.tabs();
+    drop(watch);
+    // Its ref is another one now.
+    let _shells = run.restart_cmux_with_shells();
+    let watch = run.watch("host", &["--workspace", "workspace:1"]);
+    assert!(wait_until(LATE, || run.tabs() == before), "{}", watch.log());
+}
+
+#[test]
+fn a_workspace_by_its_place_is_looked_up_at_every_start() {
+    let run = Run::start(&["p1"]);
+    let watch = run.watch("host", &["--workspace", "0"]);
+    assert!(wait_until(SOON, || run.has_noted(1)), "{}", watch.log());
+    let before = run.tabs();
+    drop(watch);
+    // Another workspace was moved to the first place.
+    run.change_cmux(|cmux| {
+        cmux["index"] = json!(1);
+        cmux["other"] = json!({
+            "workspace": "workspace:50", "index": 0, "tree": "pane:50", "focused": "surface:50",
+            "surfaces": {"surface:50": {"title": "first", "command": null}},
+            "panes": {"pane:50": {"surfaces": ["surface:50"], "selected": "surface:50"}},
+        });
+    });
+    let watch = run.watch("host", &["--workspace", "0"]);
+    let is_there = || run.cmux()["other"].to_string().contains("attach-pane");
+    assert!(wait_until(SOON, is_there), "{}{}", run.cmux(), watch.log());
+    assert_eq!(run.tabs(), before);
+}
+
+#[test]
+fn a_closed_workspace_gives_way_to_the_one_of_the_host() {
+    let run = Run::start(&["p1"]);
+    run.mirror(&[]);
+    run.change_cmux(|cmux| {
+        cmux["workspace"] = json!("workspace:9");
+        cmux["surfaces"] = json!({"surface:1": {"title": "host", "command": null}});
+        cmux["panes"] = json!({"pane:1": {"surfaces": ["surface:1"], "selected": "surface:1"}});
+        cmux["tree"] = json!("pane:1");
+        cmux["focused"] = json!("surface:1");
+    });
+    let report = run.mirror(&[]);
+    assert_eq!(report["workspace"], "workspace:9", "{report}");
+    assert_eq!(run.shown(), ["p1"]);
+}
+
+#[test]
+fn a_process_that_stands_still_with_the_state_files_holds_nobody_up() {
+    use rustix::fs::{flock, FlockOperation};
+    let run = Run::start(&["p1"]);
+    run.mirror(&[]);
+    let guards: Vec<File> = ["state/cmux-herdr", "native"]
+        .iter()
+        .map(|place| {
+            let path = run.temp.path().join(place).join("writer.guard");
+            let guard = File::options().read(true).write(true).open(path).unwrap();
+            flock(&guard, FlockOperation::LockExclusive).unwrap();
+            guard
+        })
+        .collect();
+    let children: Vec<Child> = ["a", "b", "c"]
+        .iter()
+        .map(|host| {
+            let mut command = run.plugin(host);
+            command.args(["mirror", "--all"]).stdout(Stdio::null());
+            command.stderr(Stdio::null()).spawn().unwrap()
+        })
+        .collect();
+    for mut child in children {
+        let is_done = || child.try_wait().unwrap().is_some();
+        let has_ended = wait_until(Duration::from_secs(60), is_done);
+        let _ = child.kill();
+        assert!(child.wait().unwrap().success() && has_ended);
+    }
+    assert_eq!(run.shown(), ["p1"]);
+    drop(guards);
+}
+
+#[test]
+fn a_watch_that_stops_in_the_middle_of_its_work_does_not_finish_it_later() {
+    let run = Run::start(&["p1"]);
+    let first = run.watch("a", &[]);
+    assert!(wait_until(SOON, || run.has_noted(1)), "{}", first.log());
+    let second = run.watch("b", &[]);
+    let waits = || second.log().contains("another cmux-herdr");
+    assert!(wait_until(SOON, waits), "{}", second.log());
+
+    run.change_cmux(|cmux| cmux["sleep"] = json!({"new-split": 1}));
+    let panes = ["p1", "p2", "p3", "p4"];
+    run.herdr.set_snapshot(snapshot(&panes));
+    let pane = json!({"pane_id": "p4", "tab_id": "w1:t1", "workspace_id": "w1"});
+    run.herdr.publish("pane.created", json!({ "pane": pane }));
+    let splits = |host| run.count_calls(host, &["new-split"]);
+    assert!(wait_until(SOON, || splits("a") == 1), "{}", first.log());
+    first.signal(Signal::STOP);
+    // The command that cmux already has runs to its end.
+    let is_shown = || {
+        panes
+            .iter()
+            .all(|pane| run.shown().contains(&pane.to_string()))
+    };
+    assert!(
+        wait_until(LATE * 2, is_shown),
+        "{:?}{}",
+        run.shown(),
+        second.log()
+    );
+    first.signal(Signal::CONT);
+    std::thread::sleep(Duration::from_secs(5));
+    assert_eq!(splits("a"), 1, "{}", first.log());
+    assert_eq!(run.shown(), panes, "{}", first.log());
+}
+
+#[test]
+fn a_socket_that_only_the_herdr_command_accepts_still_works() {
+    use std::os::unix::fs::PermissionsExt;
+    for problem in ["link", "mode"] {
+        let run = Run::start(&["p1"]);
+        install_fake_herdr(run.temp.path());
+        let socket = run.temp.path().join("herdr.sock");
+        if problem == "link" {
+            fs::rename(&socket, socket.with_extension("real")).unwrap();
+            std::os::unix::fs::symlink(socket.with_extension("real"), &socket).unwrap();
+        } else {
+            fs::set_permissions(&socket, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let watch = run.watch("host", &[]);
+        let is_shown = || run.shown() == ["p1"];
+        assert!(wait_until(SOON, is_shown), "{problem}: {}", watch.log());
+        assert!(!watch.log().contains("does not answer"), "{}", watch.log());
+        run.herdr.set_snapshot(snapshot(&["p1", "p2"]));
+        let is_shown = || run.shown() == ["p1", "p2"];
+        assert!(wait_until(LATE, is_shown), "{problem}: {}", watch.log());
+    }
 }

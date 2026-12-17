@@ -58,6 +58,7 @@ const PANE_STATUS_SUBSCRIPTION: &str = "pane.agent_status_changed";
 pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub const OVERSIZED_LINE: &str = "oversized line";
+const NO_SOCKET_FILE: &str = "socket stat failed";
 pub const NO_ANSWER: &str = "timeout waiting for response";
 
 /// Where a [`SocketError`] occurred relative to the request write, so callers
@@ -137,7 +138,7 @@ pub fn socket_path_from_env() -> Option<String> {
 pub fn assert_socket_secure(path: &str) -> Result<()> {
     use rustix::fs::{lstat, FileType, Mode};
 
-    let st = lstat(path).map_err(|e| SocketError::new(format!("socket stat failed: {e}")))?;
+    let st = lstat(path).map_err(|e| SocketError::new(format!("{NO_SOCKET_FILE}: {e}")))?;
     let ftype = FileType::from_raw_mode(st.st_mode);
     if ftype == FileType::Symlink {
         return Err(SocketError::new("refusing symlink Herdr socket path"));
@@ -159,6 +160,14 @@ pub fn assert_socket_secure(path: &str) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// True when this program refuses a socket that is there, such as a symbolic link.
+/// The `herdr` command may still take it.
+pub fn is_refused(path: &str) -> bool {
+    // A file that goes or comes between two looks was not refused.
+    assert_socket_secure(path).is_err_and(|error| !error.message.starts_with(NO_SOCKET_FILE))
+        && Path::new(path).exists()
 }
 
 /// Ask once, on a connection of its own, and do not wait long.
@@ -496,6 +505,26 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let err = assert_socket_secure(link.to_str().unwrap()).unwrap_err();
         assert!(err.message.contains("symlink"), "{}", err.message);
+    }
+
+    #[test]
+    fn a_socket_that_comes_and_goes_is_not_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, away) = (dir.path().join("herdr.sock"), dir.path().join("away.sock"));
+        let _l = UnixListener::bind(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let end = std::time::Instant::now() + Duration::from_secs(1);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while std::time::Instant::now() < end {
+                    std::fs::rename(&path, &away).unwrap();
+                    std::fs::rename(&away, &path).unwrap();
+                }
+            });
+            while std::time::Instant::now() < end {
+                assert!(!is_refused(path.to_str().unwrap()));
+            }
+        });
     }
 
     #[test]

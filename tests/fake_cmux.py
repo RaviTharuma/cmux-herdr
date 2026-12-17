@@ -10,13 +10,18 @@ has no layout and it closes a surface without asking. "dock": true opens a Dock.
 in front, "slow": true serves the geometry from before a resize once more, as
 the real app does for up to some 100 ms. "down": true plays a closed app.
 "shell" of a surface is the pid of the process group leader in it, "ready":
-false says that it never started a process. Only tests call "fake-restart": the
-app ends and comes back with its session, like the real one after a quit.
+false says that it never started a process, "screen" is the text in it,
+"initial" and "resume" are what cmux itself starts there. "fail_times" counts how
+often a command still times out, "sleep" holds one up for some seconds, "late" is
+the time before which only the host tab is back. "other" is a second workspace.
+Only tests call "fake-restart": the app ends and comes back with its session, like
+the real one after a quit.
 """
 import fcntl
 import json
 import os
 import sys
+import time
 
 HELP = {
     "new-split": "Usage: cmux new-split <left|right|up|down> [--surface <id|ref>]",
@@ -122,7 +127,8 @@ class Cmux:
             "pane": list(self.state["panes"]),
             "surface": list(self.state["surfaces"]),
         }[kind]
-        for index, ref in enumerate(known):
+        first = self.state.get("index", 0) if kind == "workspace" else 0
+        for index, ref in enumerate(known, first):
             if raw in (ref, uuid(ref), str(index)):
                 return ref
         raise CmuxError("not_found: %s not found" % kind.capitalize())
@@ -291,8 +297,9 @@ class Cmux:
             self.options(args, ["--workspace"])
             surfaces = [
                 dict(id=uuid(ref), ref=ref, title=surface["title"], type="terminal", tmux_start_command=surface["command"],
-                     initial_command=surface.get("initial"), resume_binding=None)
+                     initial_command=surface.get("initial"), resume_binding=surface.get("resume"))
                 for ref, surface in s["surfaces"].items()
+                if self.is_back(ref)
             ]
             return dict(both("workspace", s["workspace"]), surfaces=surfaces)
         if command == "tree":
@@ -320,7 +327,7 @@ class Cmux:
                 params = json.loads(" ".join(args[1:]) or "{}")
             except ValueError as error:
                 raise CmuxError("rpc params must be valid JSON: %s" % error)
-            if args[0] in s.get("fail", []) or args[0] not in ("pane.resize", "debug.terminals", "agent.resolve_delivery_target"):
+            if args[0] in s.get("fail", []) or args[0] not in ("pane.resize", "debug.terminals", "agent.resolve_delivery_target", "surface.read_text"):
                 raise CmuxError("method_not_found: Unknown method")
             if args[0] == "pane.resize":
                 return self.resize(params)
@@ -330,6 +337,9 @@ class Cmux:
                          runtime_surface_ready=surface.get("ready", True), tmux_start_command=surface["command"])
                     for ref, surface in s["surfaces"].items()
                 ]}
+            if args[0] == "surface.read_text":
+                surface = self.resolve("surface", params["surface_id"])
+                return dict(both("surface", surface), text=s["surfaces"][surface].get("screen", "> "))
             if params.get("pid_resolution") != "controlling_tty":
                 raise CmuxError("invalid_params: pid_resolution")
             found = [ref for ref, surface in s["surfaces"].items() if surface.get("shell") == params["pid"]]
@@ -361,6 +371,9 @@ class Cmux:
             self.options(args, ["--workspace", "--level", "--source", "--label"])
             return None
         raise AssertionError(command)
+
+    def is_back(self, surface):
+        return time.time() >= self.state.get("late", 0) or surface == next(iter(self.state["surfaces"]))
 
     def select(self, surface):
         """Also in the background: the person finds the focus there on return."""
@@ -397,6 +410,7 @@ class Cmux:
                     dict(id=uuid(x), ref=x, title=s["surfaces"][x]["title"], type="terminal",
                          selected=x == pane["selected"], **both("pane", ref))
                     for x in pane["surfaces"]
+                    if self.is_back(x)
                 ],
             }
             for ref, pane in s["panes"].items()
@@ -431,9 +445,18 @@ class Cmux:
         return dict(both("pane", pane), old_divider_position=old, new_divider_position=split["split"])
 
 
+def swap(state):
+    """Put the second workspace in the place of the first one."""
+    other = state["other"]
+    for key in ("workspace", "index", "surfaces", "panes", "tree", "focused"):
+        state[key], other[key] = other[key], state.get(key, 0)
+
+
 def main(argv):
+    # An option of cmux itself can stand before the command; the log has it at the end.
+    is_first = argv[:1] == ["--id-format"]
     with open(os.environ["FAKE_CMUX_LOG"], "a") as log:
-        log.write(" ".join(argv) + "\n")
+        log.write(" ".join(argv[2:] + argv[:2] if is_first else argv) + "\n")
     mode, args = "refs", []
     index = 0
     while index < len(argv):
@@ -444,6 +467,9 @@ def main(argv):
             args.append(argv[index])
         index += 1
     path = os.environ["FAKE_CMUX_STATE"]
+    if os.path.exists(path):
+        with open(path) as file:
+            time.sleep(json.load(file).get("sleep", {}).get(args[0] if args else "", 0))
     with open(path + ".lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         state = new_state()
@@ -454,6 +480,13 @@ def main(argv):
         BOOT = state["boot"]
         UUIDS.update(state["uuids"])
         command = args[0] if args else ""
+        if state["old"] and "--id-format" in argv and not is_first:
+            # Before 0.64.5 the commands themselves did not know this option.
+            if command == "tree":
+                raise CmuxError("tree: unknown flag '--id-format'. Known flags: --all --workspace <id|ref|index> --json")
+            mode = "refs"
+        if state["old"] and command == "events":
+            command = "events of a later version"
         known = {"tree", "identify", "close-surface", "log", "set-status", "clear-status", "list-status",
                  "set-progress", "clear-progress", "reorder-surface", "focus-panel", "resize-pane",
                  "list-panes", "list-panels", "rpc", "ping", "events", "fake-restart"} | set(HELP)
@@ -464,10 +497,26 @@ def main(argv):
             return
         if state.get("down"):
             raise CmuxError("Failed to connect to socket at /tmp/cmux.sock (Connection refused, errno 61)")
-        result = restart(state) if command == "fake-restart" else Cmux(state).run(command, args[1:])
+        is_late = state.get("fail_times", {}).get(command, 0) > 0 and "FAKE_CMUX_NEVER_LATE" not in os.environ
+        wanted = args[args.index("--workspace") + 1] if "--workspace" in args else None
+        other = state.get("other")
+        is_other = other and wanted in (other["workspace"], uuid(other["workspace"]), str(other["index"]))
+        if is_late:
+            state["fail_times"][command] -= 1
+            result = None
+        elif command == "fake-restart":
+            result = restart(state)
+        else:
+            if is_other:
+                swap(state)
+            result = Cmux(state).run(command, args[1:])
+            if is_other:
+                swap(state)
         with open(path + ".new", "w") as file:
             json.dump(state, file, indent=1)
         os.replace(path + ".new", path)
+    if is_late:
+        raise CmuxError("Command timed out")
     if isinstance(result, dict):
         # rpc prints the reply of the app as it is.
         print(json.dumps(format_ids(result, "both" if command == "rpc" else mode)))

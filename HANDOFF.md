@@ -4,8 +4,8 @@ Last updated: 2026-12-17. Read docs/superpowers/specs/2026-12-16-native-sync-des
 
 ```toon
 work[6]{order,item,branch,state}:
-  1,Compatibility with Herdr 0.9.5 and cmux 0.65.2,fix/herdr-095-compat,in progress
-  2,Reconnect and restore,feat/reconnect,"steps 1 and 2 done and tested; review, pull request and merge open"
+  1,Compatibility with Herdr 0.9.5 and cmux 0.65.2,fix/herdr-095-compat,merged
+  2,Reconnect and restore,feat/reconnect,"done, rebased on main, the 20 review findings handled; push with force-with-lease, pull request and merge open"
   3,Divider resizing,feat/divider-resize,not started
   4,Two-way layout sync,feat/layout-sync,not started
   5,Multi-machine navigation,feat/multi-machine,not started
@@ -20,10 +20,14 @@ work[6]{order,item,branch,state}:
   same three were run with viewers in the isolated copy of cmux 0.65.2. A dead or
   silent forward and a replaced socket file were only tested with fakes, not over ssh.
 - Reconnect, cmux side: the failure cases are tests in `tests/cmux_restart.rs`, and
-  `e2e/live.sh` repeats three of them with real shells and a fake cmux. A quit and a new
+  `e2e/live.sh` repeats four of them with real shells and a fake cmux. A quit and a new
   start with session restore, a busy tab, `sh` and `zsh` prompts, two watches and a stopped
   watch were also run in the isolated copy of cmux 0.65.2. A real sleep, a crash of cmux
-  and the untouched app were not tested for this.
+  and the untouched app were not tested for this, and no real cmux older than 0.65.2.
+- The plugin must look at a socket file only once to call it refused (`is_refused`). Two
+  looks made a file that came or went between them look refused. The fake Herdr puts its
+  socket in place with the final mode for the same reason; whether the real one shows it
+  earlier for a moment was not checked.
 - macOS throttles a hidden cmux about 30 seconds after its start. Under heavy load its
   commands then time out. For tests of the copy set `NSAppSleepDisabled` in its own
   preferences. A `new-split` that timed out in a frozen cmux was not carried out later.

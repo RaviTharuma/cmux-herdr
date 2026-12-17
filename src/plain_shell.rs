@@ -2,7 +2,7 @@
 //!
 //! After a restart cmux shows a plain shell where a viewer was. A viewer may take
 //! the place of that shell only with proof that nothing runs there. Whatever
-//! cannot be proven counts as used. What cmux shows as the program or the
+//! cannot be proven leaves the tab alone. What cmux shows as the program or the
 //! terminal of a tab can be from before the restart, so the kernel is asked.
 
 use std::collections::HashMap;
@@ -16,6 +16,11 @@ use serde_json::{json, Value};
 use crate::bridge;
 use crate::mirror::{parse_cmux_json, CmuxRunner, MirrorError};
 
+/// While it starts, a shell may itself ask the terminal something.
+const START_SECONDS: i64 = 10;
+/// How the prompts of common shells end.
+const PROMPT_ENDS: [char; 8] = ['$', '%', '#', '>', '❯', '➜', 'λ', '»'];
+
 /// Shells with a line editor. `dash` has none, so its prompt looks like a program.
 const SHELLS: [&str; 8] = ["sh", "bash", "zsh", "fish", "ksh", "tcsh", "csh", "nu"];
 
@@ -27,6 +32,8 @@ struct Process {
     /// The process group that has the terminal.
     foreground: i64,
     terminal: String,
+    /// Seconds since it started.
+    age: i64,
     argv: Vec<String>,
 }
 
@@ -42,8 +49,34 @@ impl Process {
         SHELLS.contains(&self.name()) && self.argv.iter().skip(1).all(|arg| arg.starts_with('-'))
     }
 
+    /// False when nothing was typed since this shell started. True proves nothing:
+    /// macOS also notes a new window size as reading.
+    fn has_read_keys(&self) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let now = crate::handoff::now_ms() / 1000;
+        std::fs::metadata(Path::new("/dev").join(&self.terminal)).map_or(true, |terminal| {
+            now - terminal.atime() + START_SECONDS < self.age
+        })
+    }
+
     fn is_at(&self, terminal: &str) -> bool {
         terminal.trim_start_matches("/dev/") == self.terminal
+    }
+}
+
+/// Why a viewer may not have a tab.
+pub struct Refusal {
+    pub reason: String,
+    /// A program runs there. It may end soon, or it is what a person does now.
+    pub is_program: bool,
+}
+
+impl Refusal {
+    pub fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            is_program: false,
+        }
     }
 }
 
@@ -55,22 +88,25 @@ pub struct ShellFinder {
 
 impl ShellFinder {
     /// `Ok`: no process runs in this cmux tab, or only a shell that waits at its
-    /// prompt. `Err` says why the tab counts as used.
+    /// prompt. `keeps_typed`: not with an unfinished command at that prompt.
     pub fn check_is_free<R: CmuxRunner>(
         &mut self,
         runner: &mut R,
         surface: &str,
-    ) -> Result<(), String> {
-        let unknown = |error: MirrorError| format!("cmux does not say what runs there ({error})");
+        keeps_typed: bool,
+    ) -> Result<(), Refusal> {
+        let unknown = |error: MirrorError| {
+            Refusal::new(format!("cmux does not say what runs there ({error})"))
+        };
         let listing = call_cmux(runner, "debug.terminals", json!({})).map_err(unknown)?;
         let mut rows = listing["terminals"].as_array().into_iter().flatten();
         let row = rows
             .find(|row| is_same(&row["surface_id"], surface))
-            .ok_or("cmux does not list its terminal")?;
+            .ok_or_else(|| Refusal::new("cmux does not list its terminal"))?;
         if row["runtime_surface_ready"] == json!(false) {
             return Ok(());
         }
-        let processes = list_processes()?;
+        let processes = list_processes().map_err(Refusal::new)?;
         let mut shells: Vec<&Process> = processes
             .iter()
             .filter(|process| waits_at_prompt(process, &processes))
@@ -81,10 +117,22 @@ impl ShellFinder {
         for shell in shells {
             let owner = self.find_tab(runner, shell.pid).map_err(unknown)?;
             if owner.is_some_and(|owner| owner.eq_ignore_ascii_case(surface)) {
+                if keeps_typed && shell.has_read_keys() {
+                    let params = json!({"surface_id": surface});
+                    let screen = call_cmux(runner, "surface.read_text", params).map_err(unknown)?;
+                    if !ends_with_prompt(screen["text"].as_str().unwrap_or_default()) {
+                        return Err(Refusal::new(
+                            "a command may wait there for Enter; `cmux-herdr restore` drops it",
+                        ));
+                    }
+                }
                 return Ok(());
             }
         }
-        Err("something else than an idle shell runs there".into())
+        Err(Refusal {
+            reason: "something else than an idle shell runs there".into(),
+            is_program: true,
+        })
     }
 
     /// The cmux tab whose live terminal this process has.
@@ -133,7 +181,7 @@ fn call_cmux<R: CmuxRunner>(
 }
 
 fn list_processes() -> Result<Vec<Process>, String> {
-    let columns = "pid=,ppid=,pgid=,tpgid=,tty=,args=";
+    let columns = "pid=,ppid=,pgid=,tpgid=,tty=,etime=,args=";
     let output = bridge::run_cmd(&["ps", "-axo", columns], Duration::from_secs(10), None)
         .map_err(|error| format!("ps failed: {error}"))?;
     if output.returncode != 0 {
@@ -152,8 +200,23 @@ fn parse_process(line: &str) -> Option<Process> {
         group,
         foreground,
         terminal: words.next()?.to_string(),
+        age: parse_age(words.next()?)?,
         argv: words.map(str::to_string).collect(),
     })
+}
+
+/// Seconds in `[[days-]hours:]minutes:seconds`.
+fn parse_age(text: &str) -> Option<i64> {
+    let (days, clock) = text.split_once('-').unwrap_or(("0", text));
+    let seconds = clock
+        .split(':')
+        .try_fold(0, |sum, part| Some(sum * 60 + part.parse::<i64>().ok()?));
+    Some(days.parse::<i64>().ok()? * 86_400 + seconds?)
+}
+
+/// True when nothing stands behind the prompt in the last line on this screen.
+fn ends_with_prompt(screen: &str) -> bool {
+    screen.trim_end().ends_with(PROMPT_ENDS)
 }
 
 fn waits_at_prompt(shell: &Process, processes: &[Process]) -> bool {
