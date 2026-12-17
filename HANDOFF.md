@@ -37,6 +37,9 @@ work[6]{order,item,branch,state}:
   seconds. On a slow host `watch` was still busy with its first projection then, and the
   count was 0 (36 of 36 runs on one slow core). It now measures the least time that four
   openings take, so a slow host cannot fail it.
+- A test that starts a shell on a pseudo terminal must read it all the time, as cmux does.
+  On macOS the shell otherwise stops before its prompt, so it does not look idle, and it
+  never ends after a kill. That made the CI job on macOS hang.
 - The sample LaunchAgent still ends when the socket file is missing (`test -e`), although
   `watch` could wait by itself now.
 - A Herdr that shuts down still answers for a moment, with an error. Only

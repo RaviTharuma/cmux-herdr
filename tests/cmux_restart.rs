@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rustix::process::{kill_process, Pid, Signal};
@@ -25,6 +26,9 @@ const LATE: Duration = Duration::from_secs(25);
 struct Shell {
     child: Child,
     keyboard: File,
+    /// What it wrote. It is read all the time, as cmux does: on macOS a shell
+    /// otherwise stops before its prompt and before its end.
+    seen: Arc<Mutex<Vec<u8>>>,
     _terminal: File,
 }
 
@@ -37,21 +41,27 @@ impl Shell {
             .env("TERM", "xterm-256color")
             .env("PS1", "> ");
         let child = spawn_in_terminal(&mut command, &terminal);
-        let mut shell = Self {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (mut screen, text) = (keyboard.try_clone().unwrap(), Arc::clone(&seen));
+        std::thread::spawn(move || {
+            let mut chunk = [0; 1024];
+            while let Ok(size @ 1..) = screen.read(&mut chunk) {
+                text.lock().unwrap().extend_from_slice(&chunk[..size]);
+            }
+        });
+        let shell = Self {
             child,
             keyboard,
+            seen,
             _terminal: terminal,
         };
         shell.wait_for("> ");
         shell
     }
 
-    fn wait_for(&mut self, text: &str) {
-        let (mut seen, mut chunk) = (Vec::new(), [0; 1024]);
-        while !String::from_utf8_lossy(&seen).contains(text) {
-            let size = self.keyboard.read(&mut chunk).unwrap();
-            seen.extend_from_slice(&chunk[..size]);
-        }
+    fn wait_for(&self, text: &str) {
+        let read = || String::from_utf8_lossy(&self.seen.lock().unwrap()).into_owned();
+        assert!(wait_until(LATE, || read().contains(text)), "{}", read());
         // The line editor takes the terminal over right after it wrote the prompt.
         std::thread::sleep(Duration::from_millis(200));
     }
