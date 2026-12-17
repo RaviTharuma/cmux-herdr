@@ -612,11 +612,7 @@ class Check:
         return "the watch left the unfinished command alone and said so; restore in another tab brought the viewer back"
 
     def rereads_after_a_pause(self):
-        # Pause it while it waits, not while it still writes to cmux.
-        calls = -1
-        while calls != len(self.cmux_calls()):
-            calls = len(self.cmux_calls())
-            time.sleep(2)
+        time.sleep(2)
         self.watch.send_signal(signal.SIGSTOP)
         try:
             pane = self.herdr.call("pane.split", target_pane_id=self.pane, direction="down")["pane"]["pane_id"]
