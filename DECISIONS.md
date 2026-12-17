@@ -4,7 +4,7 @@ Locked choices for this repository, newest first.
 
 ```toon
 decisions[39]{date,choice,why}:
-  2026-12-17,"cmux restores its tabs and their UUIDs and we use that; we only start our viewers in them again","restore-session gives plain shells, session restore covers only its own agent sessions, surface resume set needs a click per command, and cmux pull request 20293 (not in 0.65.2) reattaches herdr clients but no viewers"
+  2026-12-17,"cmux restores its tabs and their UUIDs and we use that; we only start our viewers in them again","restore-session gives plain shells; session restore covers only its own agent sessions; surface resume set runs a command by itself only after the person approved it in a cmux dialog, for one folder; restore --surface replaces the program that calls it, so it reaches no other tab; cmux pull request 20293 (not in 0.65.2) reattaches programs named herdr, not our viewers"
   2026-12-17,A tab where cmux has an initial_command or resume_binding is never replaced,cmux or a person started that program on purpose
   2026-12-17,A run that cannot read the whole cmux workspace ends with an error,"The old fallback saw no tabs, took no lease and opened second viewers"
   2026-12-17,A missing answer about the start of cmux never counts as a restart,Only two different ids prove that nobody ended the viewer

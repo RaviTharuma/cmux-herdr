@@ -124,8 +124,10 @@ Herdr still empty.
 
 cmux restores the tabs; the plugin only puts its viewers back into them. `cmux
 restore-session` gives plain shells, `cmux session restore` knows only its own agent
-sessions, and `cmux surface resume set` needs a click of the person for each command. A
-later cmux reattaches `herdr` clients (cmux pull request 20293), but not viewers.
+sessions, `cmux surface resume set` runs a command by itself only after the person approved
+it in a cmux dialog, and `cmux restore --surface` replaces the program that calls it, so it
+reaches no other tab. A later cmux reattaches `herdr` clients (cmux pull request 20293), but
+not viewers.
 
 `Listing` in `src/viewers.rs` compares one `tree` and `list-panels` with the record of
 this host, and with the records of other cmux tabs for the same Herdr socket and workspace
