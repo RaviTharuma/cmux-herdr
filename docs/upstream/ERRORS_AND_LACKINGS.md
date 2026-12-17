@@ -93,7 +93,7 @@ From [OPEN.md](../../OPEN.md) + [TMUX_PARITY.md](./TMUX_PARITY.md):
 | L-SINGLE-WRITER | **watch** | Plugin must no-op when native attachment live (handoff/lease). Fork [#18](https://github.com/RaviTharuma/cmux/pull/18) / native handoff — keep verified under dogfood. |
 | L-TITLE-LOCK | **watch** | Native-title lock + heuristic-once must not thrash under dual plugin+native. Native writes plugin-format `associations-*.json` locks on title updates. |
 | L-ASSOC-KEY | **watch** | Plugin `pane_id:session_id` is cache only — never public nested ID |
-| L-SIZE-AUTHORITY | **watch** | Single size-claim writer (`size-authority` / claim) — dual writers thrash SIGWINCH. Native writes `native` sentinel on attach; the plugin claims no size and its viewers resize nothing. |
+| L-SIZE-AUTHORITY | **watch** | Single size-claim writer (`size-authority` / claim) — dual writers thrash SIGWINCH. Native writes `native` sentinel on attach; the plugin only notes the focused pane there, for `lease` and `doctor`, and its viewers resize nothing. |
 
 ---
 

@@ -43,7 +43,8 @@ modified, isolated copy of cmux 0.65.2, not with the untouched app.
   Herdr 0.9.5 expects.
 - `set-ratio --path` refuses a number other than 0 or 1. It used to take the
   second child.
-- `focus-pane` also works on a pane without an agent.
+- `focus-pane` also works on a pane without an agent. When the plugin refuses the socket
+  file and asks the `herdr` command, it still reaches agent panes only.
 - Viewers that `mirror` and `watch` open talk to the Herdr server they were opened
   for. They used to talk to the default server, so with a named Herdr session a
   viewer could show and type into the wrong pane. The next `mirror` starts the

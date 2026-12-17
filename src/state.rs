@@ -21,6 +21,10 @@ use serde_json::{json, Map, Value};
 
 use crate::model::{Pane, Snapshot, STATUS_PREFIX};
 
+/// When Herdr was first read without panes, in the association file. Every read
+/// that finds a pane removes it.
+pub const EMPTY_SINCE: &str = "empty_since";
+
 /// Host fingerprint fields (`collect_host_fingerprint`). Optional ints stay
 /// `Option<i64>`; missing/empty strings are `None`.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -706,6 +710,9 @@ pub fn update_association_map(
 
     let state_obj = state.as_object_mut().unwrap();
     state_obj.insert("panes".into(), Value::Object(live.clone()));
+    if !snapshot.panes.is_empty() {
+        state_obj.remove(EMPTY_SINCE);
+    }
     if !state_obj
         .get("mirrors")
         .map(Value::is_object)

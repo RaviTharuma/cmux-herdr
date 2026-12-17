@@ -50,11 +50,15 @@ impl Projection {
     }
 
     fn mirror_into(&self, workspace: &str, flags: &[&str]) -> Output {
+        let arguments = ["mirror", "--all", "--workspace", workspace, "--json"];
+        self.run(&[&arguments, flags].concat())
+    }
+
+    fn run(&self, arguments: &[&str]) -> Output {
         let root = self.temp.path();
         let path = std::env::var("PATH").unwrap_or_default();
         Command::new(env!("CARGO_BIN_EXE_cmux-herdr"))
-            .args(["mirror", "--all", "--workspace", workspace, "--json"])
-            .args(flags)
+            .args(arguments)
             .env("PATH", format!("{}:{path}", root.display()))
             .env("HOME", root)
             .env("XDG_STATE_HOME", root.join("state"))
@@ -793,6 +797,25 @@ fn the_viewers_of_an_empty_herdr_close_on_the_second_read() {
     let report = run.mirror_cleanly(&["--prune"]);
     assert_eq!(report["plan"]["pruned"], json!(["p1", "p2"]), "{report}");
     assert_eq!(run.shape(), "");
+}
+
+#[test]
+fn an_empty_herdr_counts_anew_after_its_panes_were_seen() {
+    let tree = json!(["down", 0.5, "p1", "p2"]);
+    let full = snapshot(&[("w1:t1", tree)]);
+    let run = Projection::start(full.clone());
+    run.mirror_cleanly(&["--prune"]);
+    run.herdr.set_snapshot(empty());
+    assert_eq!(run.mirror(&["--prune"]).status.code(), Some(1));
+    // Herdr is back, and only the pills are written meanwhile.
+    run.herdr.set_snapshot(full);
+    let output = run.run(&["sync", "--workspace", "workspace:1"]);
+    assert!(output.status.success(), "{output:?}");
+    thread::sleep(LATER);
+    run.herdr.set_snapshot(empty());
+    let output = run.mirror(&["--prune"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(run.shape(), "V0.50(p1,p2)");
 }
 
 #[test]

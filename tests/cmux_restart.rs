@@ -560,6 +560,7 @@ fn a_record_without_uuids_claims_no_foreign_tab() {
         let entry = entry.as_object_mut().unwrap();
         entry.remove("cmux_surface_uuid");
         entry.remove("cmux_boot_id");
+        entry.remove("herdr_socket");
     };
     let run = Run::start(&["p1", "p2"]);
     run.mirror(&[]);

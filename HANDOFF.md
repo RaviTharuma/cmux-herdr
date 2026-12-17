@@ -5,7 +5,7 @@ Last updated: 2026-12-17. Read docs/superpowers/specs/2026-12-16-native-sync-des
 ```toon
 work[6]{order,item,branch,state}:
   1,Compatibility with Herdr 0.9.5 and cmux 0.65.2,fix/herdr-095-compat,merged
-  2,Reconnect and restore,feat/reconnect,"done, rebased on main, the 20 review findings handled; push with force-with-lease, pull request and merge open"
+  2,Reconnect and restore,feat/reconnect,done
   3,Divider resizing,feat/divider-resize,not started
   4,Two-way layout sync,feat/layout-sync,not started
   5,Multi-machine navigation,feat/multi-machine,not started
@@ -33,10 +33,10 @@ work[6]{order,item,branch,state}:
   preferences. A `new-split` that timed out in a frozen cmux was not carried out later.
 - The event stream record that `doctor` reads has the modes `stream`, `polling`, `offline`
   and `cmux_away`, and `since_ms`.
-- `a_stream_that_always_ends_is_not_opened_in_a_hurry` failed twice on a busy Linux host
-  and then not in 31 runs. The cause is not known. If it fails again, read the number in
-  its message: 0 means that the host was too slow, more than 4 that something sets the
-  retry delay back too early (look at `EventStream::leave`).
+- `a_stream_that_always_ends_is_not_opened_in_a_hurry` used to count the openings in 5
+  seconds. On a slow host `watch` was still busy with its first projection then, and the
+  count was 0 (36 of 36 runs on one slow core). It now measures the least time that four
+  openings take, so a slow host cannot fail it.
 - The sample LaunchAgent still ends when the socket file is missing (`test -e`), although
   `watch` could wait by itself now.
 - A Herdr that shuts down still answers for a moment, with an error. Only
@@ -75,7 +75,7 @@ work[6]{order,item,branch,state}:
 - cmux has no event for a mouse divider drag. No automated test performs a real
   mouse drag; say so wherever the feature is described.
 - `empty_since` in the association file is the time of the first read of an empty
-  Herdr. Any projection that is saved removes it. A branch that skips pruning for
+  Herdr. Any projection that is saved, and any `sync` that sees a pane, removes it. A branch that skips pruning for
   an empty Herdr must keep this rule instead, or the viewers never close.
 - After a restart of cmux the viewers are plain shells: cmux does not run their
   command again. Pruning leaves such a tab open.

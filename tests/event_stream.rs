@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -311,16 +311,20 @@ fn a_flood_of_events_does_not_hold_back_the_screen() {
 
 #[test]
 fn a_stream_that_always_ends_is_not_opened_in_a_hurry() {
+    let started = Instant::now();
     let run = WatchRun::start(&[("w1:p1", Some("working"))], |_| {});
-    let opened = || run.herdr.requests("events.subscribe").len();
-    assert!(wait_until(EVENT_DELAY, || run.herdr.subscriber_count() >= 1));
-    let before = opened();
-    wait_until(Duration::from_secs(5), || {
+    let is_opened_again = || {
         run.herdr.disconnect();
-        false
-    });
-    let again = opened() - before;
-    assert!((1..=4).contains(&again), "opened {again} times in 5 s");
+        run.herdr.requests("events.subscribe").len() >= 4
+    };
+    assert!(wait_until(Duration::from_secs(120), is_opened_again));
+    // 1, 2 and 4 s of waiting, or a new start of that after a stream of 5 s. A slow
+    // host only adds to it.
+    let spent = started.elapsed();
+    assert!(
+        spent >= Duration::from_secs(7),
+        "opened 4 times in {spent:?}"
+    );
 }
 
 #[test]

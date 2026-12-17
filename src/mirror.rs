@@ -34,15 +34,13 @@ use crate::plain_shell::{Refusal, ShellFinder};
 use crate::socket::{
     is_refused, request_once, ErrorStage, SocketError, ANSWER_TIMEOUT, OVERSIZED_LINE,
 };
-use crate::state::{self, SystemEnv};
+use crate::state::{self, SystemEnv, EMPTY_SINCE};
 use crate::viewer_writer::{self, ViewerWriter};
 use crate::viewers::{self, shows_pane, viewer_surface};
 
 pub const ATTACH_ENV: &str = "CMUX_HERDR_ATTACH_PANE";
 pub const SIZE_AUTHORITY_ENV: &str = "CMUX_HERDR_SIZE_AUTHORITY";
 pub const MIRROR_KEY_PREFIX: &str = "herdr-mirror:";
-/// When Herdr was first read without panes, in the association file.
-const EMPTY_SINCE: &str = "empty_since";
 pub const DEFAULT_ATTACH_INTERVAL: f64 = 0.25;
 
 /// How often a viewer looks for a Herdr that does not answer.
