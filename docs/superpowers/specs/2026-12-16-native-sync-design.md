@@ -66,4 +66,7 @@ same divider moved on both sides · different dividers moved on both sides · st
 read directly after a write · workspace never shown (0×0 container) · Dock open
 (`layout` null) · zoomed tab · state from an older plugin version · pane ids reused
 after a crash · same pane id on two machines · cmux without `layout` or
-`pane.resize` · Herdr 0.8.x (empty error id, replayed events).
+`pane.resize` · Herdr 0.8.x (empty error id, replayed events) · a stopping Herdr that
+still answers, with an error · an empty pane list that looks like a lost session ·
+a frozen Herdr on which the `herdr` command hangs too · Ctrl-C during a pending
+read · keys typed while nothing answers.

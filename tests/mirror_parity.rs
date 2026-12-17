@@ -35,6 +35,8 @@ mod live;
 mod mirror;
 #[path = "../src/model.rs"]
 mod model;
+#[path = "../src/plain_shell.rs"]
+mod plain_shell;
 #[path = "../src/pump.rs"]
 mod pump;
 #[path = "../src/session.rs"]
@@ -45,6 +47,10 @@ mod socket;
 mod state;
 #[path = "../src/status.rs"]
 mod status;
+#[path = "../src/viewer_writer.rs"]
+mod viewer_writer;
+#[path = "../src/viewers.rs"]
+mod viewers;
 
 use mirror::{DesiredMirror, MirrorAction, MirrorPlan};
 

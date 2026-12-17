@@ -59,6 +59,7 @@ Runtime modules live in `src/*.rs`; `bin/*` only resolves and execs the binary.
 | `src/session.rs`, `src/control.rs`, `src/lifecycle.rs` | Session, focus, attach/detach/restore |
 | `src/api.rs`, `src/socket.rs`, `src/pump.rs` | Allowlisted RPC and event pump |
 | `src/state.rs`, `src/handoff.rs` | State store and writer lease |
+| `src/viewers.rs`, `src/plain_shell.rs`, `src/viewer_writer.rs` | Viewers after a cmux restart, proof of an idle shell, one writer per workspace |
 | `src/update.rs` | Opt-in `update-service` and platform registration |
 
 Version comes from the `VERSION` file at the repo root.
@@ -87,6 +88,93 @@ sends such a request again. The `herdr` command line is a fallback only while th
 socket gives no connection, and a key goes out as a terminal sequence only after
 Herdr refused its name.
 
+### When Herdr does not answer
+
+`watch` sends one `ping` with a limit of 5 seconds before each turn. Without an answer
+it skips the turn, keeps its writer lease alive and tries again after 0.5 to 5 seconds.
+The return always means a new subscription, then a snapshot, then a reconcile. It also
+leaves a stream whose socket file was replaced (device, inode and time).
+
+A socket file that the plugin refuses (`assert_socket_secure`: a symbolic link, or open to
+others) is not an outage. The `herdr` command asks the server then, for `watch` and for
+the viewers.
+
+A viewer (`attach_pane_loop` in `src/mirror.rs`) uses only the server it was given. It
+first throws away what waits in its terminal: that was typed for the shell before it. Each
+answer about a pane is one of three:
+
+- **Here**, with the `terminal_id`. It is checked again before every send, because Herdr
+  restarts faster than the viewer polls and can give a pane id to another program.
+- **Gone**: `pane_not_found`, and `pane.list` names other panes but not this one.
+- **No proof**: everything else, also an empty list. The viewer waits. A thread asks
+  Herdr, so the viewer can read and drop keys all the time.
+
+`bridge::fetch_snapshot` refuses a snapshot without its panes or their tabs. An empty
+pane list is valid there; `confirm_empty_herdr` closes viewers only when a later run finds
+Herdr still empty.
+
+### When cmux restarts
+
+| | After a quit and a new start with its session |
+|---|---|
+| Workspace and surface UUID | the same |
+| Short refs, pane ids | new, and an old ref can name something else |
+| Programs and status pills | gone; a surface shows a plain shell, or nothing before it was shown |
+| `boot_id` (`cmux events --snapshot`) | new |
+
+cmux restores the tabs; the plugin only puts its viewers back into them. `cmux
+restore-session` gives plain shells, `cmux session restore` knows only its own agent
+sessions, `cmux surface resume set` runs a command by itself only after the person approved
+it in a cmux dialog, and `cmux restore --surface` replaces the program that calls it, so it
+reaches no other tab. A later cmux reattaches `herdr` clients (cmux pull request 20293), but
+not viewers.
+
+`Listing` in `src/viewers.rs` compares one `tree` and `list-panels` with the record of
+this host, and with the records of other cmux tabs for the same Herdr socket and workspace
+(`state::load_other_mirrors`). When one of the two calls fails, the run ends with an error
+and changes nothing. A recorded tab that does not run its viewer gets `is_left`: it is kept
+in the record, but not renamed, resized, sorted, focused or closed.
+
+A viewer starts there again when the noted `boot_id` is another one than now. The same one
+means that a person ended the viewer. When one of the two is not known, only `restore` goes
+on. A tab with `initial_command` or `resume_binding` belongs to cmux. For the rest
+`ShellFinder` in `src/plain_shell.rs` asks for proof, and what cannot be proven stays:
+
+1. `debug.terminals` says that the surface never started a process: free.
+2. The process table shows a shell that leads the foreground group of its terminal,
+   with nothing else on it, and the terminal is in line-editor mode.
+3. `agent.resolve_delivery_target` with `controlling_tty` says that this shell has the
+   live terminal of this very surface. The `tty` that cmux prints is no proof: it can be
+   from before the restart.
+4. Nothing was typed there: the terminal was not read since 10 seconds after the shell
+   started, or the last line on the screen (`surface.read_text`) ends like a prompt. macOS
+   also notes a new window size as reading, so the time alone is not enough. `restore`
+   skips this step.
+
+Each look that finds a program adds the time since the last one, at most 10 seconds, to
+`refused.watched_ms`. From two minutes on only `restore` takes the tab back. Other
+refusals do not count. `restore` next to a running `watch` writes
+`restore-request-<hash>.json`, and the `watch` of that workspace acts on it at its next
+turn.
+
+Between the proof and `respawn-pane` a moment is left in which somebody could start
+something.
+
+### Two writers, pause and sleep
+
+`ViewerWriter` in `src/viewer_writer.rs` holds a lease for one Herdr endpoint and one cmux
+workspace, beside the lease of the host. It is renewed before every cmux command, so a
+process that hung does not go on next to the one that took over.
+
+`writer.guard` protects the lease files for milliseconds. A process that keeps it for 5
+seconds stands still; the next one puts a new guard file in its place, and the old holder
+finds out before it writes a lease (`StateLock::is_held`).
+
+`watch` asks cmux with `ping` only after a turn failed. While cmux is away it keeps its
+leases and tries again after 0.5 to 5 seconds. A steady and a wall clock that drift apart
+by more than 5 seconds mean sleep; a wait that took 5 seconds too long means that the
+process stood still. Both lead to a new subscription and one full read.
+
 ## Runtime data (stays on your machine)
 
 Default directory: `$XDG_STATE_HOME/cmux-herdr/`
@@ -101,6 +189,8 @@ do not overwrite each other.
 | `parent-<fp>.json` | Which outer cmux workspace this host writes to |
 | `associations-<fp>.json` | Pane → status / mirror / title-lock map |
 | `writer-<fp>.json` | One-writer lease (`owner`, `pid`, heartbeat) |
+| `writer-view-<hash>-<workspace uuid>.json` | The same for the viewers of one Herdr in one cmux workspace |
+| `restore-request-<hash>.json` | When `restore` last asked a running `watch`, and for which cmux workspace |
 | `rail-<fingerprint>.json` | Right-rail agent snapshot for sessions/feed/dock |
 | `restore-<hash>.json` | Last attach, `mode: reattach` only |
 

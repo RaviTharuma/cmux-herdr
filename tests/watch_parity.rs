@@ -119,7 +119,7 @@ esac
 
     assert!(
         wait_until(Duration::from_secs(3), || {
-            find_state_file(&state_dir, "writer-").is_some()
+            find_state_file(&state_dir, "writer-surface-cli").is_some()
                 && find_state_file(&state_dir, "restore-").is_some()
                 && socket.requests("pane.read").len() >= 2
         }),
@@ -131,7 +131,7 @@ esac
         "watch should retain its initial events.subscribe stream"
     );
 
-    let writer = find_state_file(&state_dir, "writer-").unwrap();
+    let writer = find_state_file(&state_dir, "writer-surface-cli").unwrap();
     let first_heartbeat = heartbeat(&writer);
     assert!(
         wait_until(Duration::from_secs(2), || heartbeat(&writer)
@@ -167,13 +167,13 @@ esac
     fs::remove_file(native_lease).unwrap();
     assert!(
         wait_until(Duration::from_secs(3), || {
-            find_state_file(&state_dir, "writer-").is_some()
+            find_state_file(&state_dir, "writer-surface-cli").is_some()
                 && socket.requests("pane.read").len() > reads_after_yield
         }),
         "watch did not resume plugin ownership after native lease removal"
     );
 
-    let resumed_writer = find_state_file(&state_dir, "writer-").unwrap();
+    let resumed_writer = find_state_file(&state_dir, "writer-surface-cli").unwrap();
     let native_lease = write_native_lease(&state_dir, &resumed_writer);
     assert!(
         wait_until(Duration::from_secs(2), || {

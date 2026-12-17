@@ -3,7 +3,25 @@
 Locked choices for this repository, newest first.
 
 ```toon
-decisions[21]{date,choice,why}:
+decisions[39]{date,choice,why}:
+  2026-12-17,"cmux restores its tabs and their UUIDs and we use that; we only start our viewers in them again","restore-session gives plain shells; session restore covers only its own agent sessions; surface resume set runs a command by itself only after the person approved it in a cmux dialog, for one folder; restore --surface replaces the program that calls it, so it reaches no other tab; cmux pull request 20293 (not in 0.65.2) reattaches programs named herdr, not our viewers"
+  2026-12-17,A tab where cmux has an initial_command or resume_binding is never replaced,cmux or a person started that program on purpose
+  2026-12-17,A run that cannot read the whole cmux workspace ends with an error,"The old fallback saw no tabs, took no lease and opened second viewers"
+  2026-12-17,A missing answer about the start of cmux never counts as a restart,Only two different ids prove that nobody ended the viewer
+  2026-12-17,The two minutes count only looks that found a program,Sleep or a closed cmux or a cmux without an answer says nothing about a person
+  2026-12-17,"Records of other cmux tabs for the same Herdr socket and workspace are read, not merged into one file",Old records stay valid and no run has to migrate them
+  2026-12-17,restore asks a running watch through a file instead of writing next to it,One writer stays one writer
+  2026-12-17,A state guard held for 5 seconds is replaced,A stopped process kept every other one waiting for good
+  2026-12-16,A viewer replaces a shell after a cmux restart only with proof that it idles,What cannot be proven may be the work of a person
+  2026-12-16,The tty that cmux prints is only a first guess; controlling_tty decides,cmux shows the one from before the restart until a shell reports again
+  2026-12-16,watch stops trying for a used tab after it watched a program there for two minutes; restore always tries,After that a person has made the tab theirs
+  2026-12-16,Address cmux workspaces and tabs by UUID and keep the short refs beside them,Refs change with every start of cmux; older state files have only refs
+  2026-12-16,"One lease per Herdr endpoint and cmux workspace, beside the lease of the host",Two watches in different cmux tabs have different hosts and still write to the same place
+  2026-12-16,A pill counts as unchanged only while cmux still shows it,cmux forgets its pills in a restart
+  2026-12-16,A viewer ends only when Herdr lists other panes but not its own,cmux closes the tab of a viewer that ends; a lost link proves nothing about the pane
+  2026-12-16,Keys typed while Herdr is away are dropped and never kept for later,A command that was typed blind can hit a new program
+  2026-12-16,A viewer looks up terminal_id before every send,"Herdr restarts in about 0.1 s, between two polls, and reuses pane ids after a crash; the price is a second round trip per send"
+  2026-12-16,watch asks with ping before each turn instead of handling every failed call,One place decides that Herdr is away and nothing is projected from half an answer
   2026-12-16,"Viewers close after a read without panes only when Herdr also lists no tabs and no workspaces, and a later run finds the same","Every Herdr tab has a pane, so tabs without panes are a failed read; one wrong read would close every viewer"
   2026-12-16,No fallback for pane.focus and key arrays and format ansi,The API schemas of Herdr 0.8.0 and 0.8.2 have all three and every method the plugin may call
   2026-12-16,No extra probe for resize-pane and reorder-surface and focus-panel and list-panels,All checked cmux releases from 0.62.0 to 0.65.2 have them and older ones already fail the existing probe

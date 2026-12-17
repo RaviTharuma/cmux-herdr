@@ -43,7 +43,8 @@ modified, isolated copy of cmux 0.65.2, not with the untouched app.
   Herdr 0.9.5 expects.
 - `set-ratio --path` refuses a number other than 0 or 1. It used to take the
   second child.
-- `focus-pane` also works on a pane without an agent.
+- `focus-pane` also works on a pane without an agent. When the plugin refuses the socket
+  file and asks the `herdr` command, it still reaches agent panes only.
 - Viewers that `mirror` and `watch` open talk to the Herdr server they were opened
   for. They used to talk to the default server, so with a named Herdr session a
   viewer could show and type into the wrong pane. The next `mirror` starts the
@@ -61,9 +62,48 @@ modified, isolated copy of cmux 0.65.2, not with the untouched app.
   `detach`, `sessions` and `observe`. A wrong `--socket` no longer falls back to
   another server.
 - The Dock actions of `rail` run as they are written.
+- `sync` and `watch` write the pills again that cmux forgot in a restart, and find the
+  workspace again although its short id changed. When cmux does not know your tab, they
+  no longer take the workspace you happen to look at.
+- Two `watch` or `mirror` runs for the same Herdr and cmux workspace open no second
+  viewer for a pane, also from different cmux tabs. One writes. A second `watch` waits and
+  takes over, a second `mirror` prints `SKIPPED` and ends with success.
+- A cmux that answers only in part no longer leads to second viewers. `mirror` ends with
+  an error then.
+- `mirror` and `watch` ask cmux for its long ids in the way that also cmux before 0.64.5
+  understands. This follows its source code; only a fake of such a version was run.
+- Text that goes through the `herdr` command, because the plugin refuses the socket file,
+  keeps its Enter and its spaces at the end.
+
+### Changed
+
+- A viewer no longer ends when Herdr stops, crashes or hangs, so cmux keeps the tab.
+  It says once that it is offline, throws away everything typed until Herdr is back,
+  and goes on with the same pane. It says so when a new program runs there. It ends
+  only when Herdr lists other panes but not this one, or when you leave.
+- `watch` waits for Herdr in the same way, with one line for each outage, and can be
+  started before Herdr. It notices a Herdr that hangs and one that was replaced at
+  the same socket path.
+- `watch` and `attach-pane` also wait when the socket you named does not exist, where
+  they used to exit at once. Check the path when one keeps saying that Herdr does not
+  answer. `doctor` shows the event stream as waiting for Herdr.
+- A request to Herdr has a limit of 8 seconds instead of 15, and a read that got no
+  answer in time is not sent again. A viewer no longer tries the `herdr` command when
+  its socket does not answer. It still does when the plugin refuses the socket file, for
+  example a symbolic link.
+- A snapshot that failed or lacks the tabs of its panes closes no tab and clears no pill.
 
 ### Added
 
+- After a restart of cmux, `watch`, `mirror` and `restore` start the viewers again in
+  the tabs they had, from any tab of the same workspace. They replace only a shell that
+  waits at an empty prompt. A tab with anything else in it is left alone and reported,
+  also by `watch`. `restore` takes back what `watch` gave up and asks a running `watch`
+  to do it. cmux itself brings its tabs back, but not the viewers in them. This needs
+  calls that cmux 0.65.2 has.
+- `watch` waits for a closed cmux with one line for each outage, can be started before
+  cmux, and reads everything again after the computer or the process slept.
+- `doctor` says since when `watch` is connected or waits.
 - `doctor` shows whether `watch` receives Herdr events or polls, the last refusal
   and the last refresh.
 - `release-agent --source` and `--agent`.

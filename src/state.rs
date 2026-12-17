@@ -21,6 +21,10 @@ use serde_json::{json, Map, Value};
 
 use crate::model::{Pane, Snapshot, STATUS_PREFIX};
 
+/// When Herdr was first read without panes, in the association file. Every read
+/// that finds a pane removes it.
+pub const EMPTY_SINCE: &str = "empty_since";
+
 /// Host fingerprint fields (`collect_host_fingerprint`). Optional ints stay
 /// `Option<i64>`; missing/empty strings are `None`.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -262,21 +266,24 @@ pub fn load_parent_binding(env: &dyn HostEnv, fp: &Fingerprint) -> Option<String
     if !binding_matches_fingerprint(&data, fp) {
         return None;
     }
-    match data.get("workspace_ref") {
-        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
-        _ => None,
-    }
+    // A ref names another workspace after a restart of cmux, the UUID does not.
+    ["workspace_uuid", "workspace_ref"]
+        .iter()
+        .find_map(|key| data.get(key)?.as_str().filter(|id| !id.is_empty()))
+        .map(str::to_string)
 }
 
 /// Persist the parent-binding workspace ref (`_save_parent_binding`).
 pub fn save_parent_binding(
     env: &dyn HostEnv,
     workspace: &str,
+    uuid: Option<&str>,
     fp: &Fingerprint,
 ) -> std::io::Result<()> {
     let dir = state_dir(env);
     let mut payload = Map::new();
     payload.insert("workspace_ref".into(), Value::String(workspace.to_string()));
+    payload.insert("workspace_uuid".into(), json!(uuid));
     for (k, v) in fp.as_json_fields() {
         payload.insert(k.into(), v);
     }
@@ -311,6 +318,43 @@ pub fn load_association_map(env: &dyn HostEnv, fp: &Fingerprint) -> Value {
         }
     }
     default_association_map(fp)
+}
+
+/// What runs of the plugin in other cmux tabs noted about the viewers of this Herdr
+/// server, in this cmux workspace or in any; the newest record first. The process
+/// id of the server is a part of the file name too, so a restart of Herdr can leave
+/// such a record for the same tab.
+pub fn load_other_mirrors(
+    env: &dyn HostEnv,
+    fp: &Fingerprint,
+    workspace: Option<&str>,
+) -> Vec<Value> {
+    let own = association_path(env, fp);
+    let files = std::fs::read_dir(state_dir(env));
+    let mut records: Vec<Value> = files
+        .into_iter()
+        .flatten()
+        .filter_map(|file| Some(file.ok()?.path()))
+        .filter(|path| {
+            let name = path.file_name().and_then(|name| name.to_str());
+            *path != own && name.is_some_and(|name| name.starts_with("associations-"))
+        })
+        .filter_map(|path| serde_json::from_str(&env.read_file(path.to_str()?)?).ok())
+        .filter(|record: &Value| {
+            record["version"] == 1
+                && record["herdr_socket_path"] == opt_str_json(&fp.herdr_socket_path)
+                && workspace.is_none_or(|uuid| record["cmux_workspace_uuid"] == uuid)
+                && record["mirrors"]
+                    .as_object()
+                    .is_some_and(|mirrors| !mirrors.is_empty())
+        })
+        .collect();
+    let updated_at = |record: &Value| record["updated_at"].as_f64().unwrap_or(0.0);
+    records.sort_by(|one, other| updated_at(other).total_cmp(&updated_at(one)));
+    records
+        .into_iter()
+        .map(|mut record| record["mirrors"].take())
+        .collect()
 }
 
 fn default_association_map(fp: &Fingerprint) -> Value {
@@ -648,6 +692,11 @@ pub fn update_association_map(
         live.insert(pane.pane_id.clone(), record);
     }
 
+    // A Herdr without any pane may have lost its session, or not loaded it yet.
+    if let Some(known) = previous.as_object().filter(|_| snapshot.panes.is_empty()) {
+        live = known.clone();
+    }
+
     // pruned = sorted(set(previous) - set(live))
     let prev_keys: BTreeSet<String> = previous
         .as_object()
@@ -661,6 +710,9 @@ pub fn update_association_map(
 
     let state_obj = state.as_object_mut().unwrap();
     state_obj.insert("panes".into(), Value::Object(live.clone()));
+    if !snapshot.panes.is_empty() {
+        state_obj.remove(EMPTY_SINCE);
+    }
     if !state_obj
         .get("mirrors")
         .map(Value::is_object)

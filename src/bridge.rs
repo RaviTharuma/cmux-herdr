@@ -42,7 +42,7 @@ type Result<T> = std::result::Result<T, BridgeError>;
 
 /// Default subprocess timeout Python passes to `run_cmd` (`timeout=15.0`).
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
-/// Limit for one command of the user.
+/// Limit for one answer of Herdr.
 pub const API_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Runs the `herdr` command line when the socket gives no connection.
@@ -83,6 +83,7 @@ impl CliRunner for ProcessCliRunner {
             return Err(ApiError {
                 message: detail.to_string(),
                 is_uncertain: !is_refusal,
+                is_timeout: false,
             });
         }
         let text = proc.stdout.trim();
@@ -436,28 +437,32 @@ pub fn fetch_layouts_raw() -> Value {
 ///
 /// `api` is the process-wide [`HerdrApi`] used for the socket-first path.
 pub fn fetch_snapshot(api: &mut HerdrApi) -> Result<Snapshot> {
-    if let Some(snap) = fetch_snapshot_via_socket(api) {
-        return Ok(snap);
+    match api.call("session.snapshot", json!({}), true) {
+        Ok(outcome) => {
+            if let Some(snapshot) = read_whole_snapshot(&outcome.result) {
+                return Ok(snapshot);
+            }
+        }
+        // The command line would wait for the same silent server.
+        Err(error) if error.is_timeout => return Err(BridgeError(error.message)),
+        Err(_) => {}
     }
-    let panes = fetch_panes(None)?;
-    let tabs = fetch_tabs().unwrap_or_default();
-    let workspaces = fetch_workspaces().unwrap_or_default();
-    let layouts = fetch_layouts_raw();
+    // A part that cannot be read must not look like closed panes.
     Ok(Snapshot {
-        panes,
-        tabs,
-        workspaces,
-        layouts,
+        panes: fetch_panes(None)?,
+        tabs: fetch_tabs()?,
+        workspaces: fetch_workspaces()?,
+        layouts: fetch_layouts_raw(),
     })
 }
 
-/// Return a snapshot from `session.snapshot` over the socket, or `None`
-/// (`fetch_snapshot_via_socket`). Never raises for transport failures.
-pub fn fetch_snapshot_via_socket(api: &mut HerdrApi) -> Option<Snapshot> {
-    match api.call("session.snapshot", Value::Object(Default::default()), true) {
-        Ok(outcome) => snapshot_from_session_payload(&outcome.result),
-        Err(_) => None,
-    }
+/// The snapshot, unless panes or their tabs are missing from it.
+fn read_whole_snapshot(result: &Value) -> Option<Snapshot> {
+    let body = result.get("snapshot").filter(|value| value.is_object());
+    let listed = body.unwrap_or(result)["panes"].as_array()?.len();
+    let snapshot = snapshot_from_session_payload(result)?;
+    let has_tab = |pane: &Pane| snapshot.tabs.iter().any(|tab| tab.tab_id == pane.tab_id);
+    (snapshot.panes.len() == listed && snapshot.panes.iter().all(has_tab)).then_some(snapshot)
 }
 
 /// Build the process-wide topology `HerdrApi` (`_herdr_api`).
@@ -465,7 +470,7 @@ pub fn herdr_api<'r>() -> HerdrApi<'r> {
     let socket_path = std::env::var("HERDR_SOCKET_PATH")
         .ok()
         .filter(|s| !s.is_empty());
-    HerdrApi::new(socket_path, DEFAULT_TIMEOUT)
+    HerdrApi::new(socket_path, API_TIMEOUT)
 }
 
 /// Socket-first RPC returning the bare `result`, wrapping `ApiError`

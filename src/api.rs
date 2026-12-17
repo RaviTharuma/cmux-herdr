@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::socket::{socket_path_from_env, ErrorStage, SocketClient, SocketError};
+use crate::socket::{socket_path_from_env, ErrorStage, SocketClient, SocketError, NO_ANSWER};
 
 /// User-facing Herdr API failure (allowlist, transport, or CLI) (`ApiError`).
 #[derive(Debug)]
@@ -31,6 +31,8 @@ pub struct ApiError {
     pub message: String,
     /// Herdr may have carried the request out, so nothing may send it again.
     pub is_uncertain: bool,
+    /// Herdr took the request and did not answer in time.
+    pub is_timeout: bool,
 }
 
 impl std::fmt::Display for ApiError {
@@ -46,6 +48,7 @@ impl ApiError {
         ApiError {
             message: msg.into(),
             is_uncertain: false,
+            is_timeout: false,
         }
     }
 
@@ -53,6 +56,7 @@ impl ApiError {
         ApiError {
             message: msg.into(),
             is_uncertain: true,
+            is_timeout: false,
         }
     }
 }
@@ -484,8 +488,10 @@ pub fn build_cli_argv(method: &str, params: &Value) -> Option<Vec<String>> {
         }
         return Some(argv);
     }
-    if method == "pane.send_text" && !pane.is_empty() && !text.is_empty() {
-        return Some(vec!["pane".into(), "send-text".into(), pane, text]);
+    // Not trimmed: an Enter or a space at the end is a key that was pressed.
+    let typed = params["text"].as_str().unwrap_or(&text);
+    if method == "pane.send_text" && !pane.is_empty() && !typed.is_empty() {
+        return Some(vec!["pane".into(), "send-text".into(), pane, typed.into()]);
     }
     if method == "pane.send_keys" && !pane.is_empty() {
         let keys = keys_param(params, &text);
@@ -1004,6 +1010,7 @@ impl<'r> HerdrApi<'r> {
         // If request bytes may have reached the wire and the method is not
         // replay-safe, the outcome is indeterminate. Do not resend, do not CLI.
         let bytes_maybe_sent = socket_error.stage == ErrorStage::AfterSend;
+        let mut is_timeout = socket_error.message == NO_ANSWER;
         let mut socket_error_msg = socket_error.message;
 
         if bytes_maybe_sent && !replay_safe {
@@ -1013,8 +1020,9 @@ impl<'r> HerdrApi<'r> {
         }
 
         // Only a replay-safe read gets here with `bytes_maybe_sent`. Ask once
-        // more. An injected client is never reconnected.
-        if bytes_maybe_sent && self.client.is_none() {
+        // more, but not a Herdr that is silent. An injected client is never
+        // reconnected.
+        if bytes_maybe_sent && !is_timeout && self.client.is_none() {
             match self.request_socket(&name, &payload) {
                 Ok(result) => {
                     return Ok(ApiOutcome {
@@ -1026,23 +1034,30 @@ impl<'r> HerdrApi<'r> {
                     })
                 }
                 Err(e) if e.stage == ErrorStage::Remote => return Err(ApiError::new(e.message)),
-                Err(e) => socket_error_msg = e.message,
+                Err(e) => {
+                    is_timeout = e.message == NO_ANSWER;
+                    socket_error_msg = e.message;
+                }
             }
         }
 
         if socket_only {
-            return Err(ApiError::new(if socket_error_msg.is_empty() {
+            let mut error = ApiError::new(if socket_error_msg.is_empty() {
                 format!("{name} socket request failed")
             } else {
                 socket_error_msg
-            }));
+            });
+            error.is_timeout = is_timeout;
+            return Err(error);
         }
 
         // CLI fallback is only safe when no socket byte was written.
         if bytes_maybe_sent {
-            return Err(ApiError::new(format!(
+            let mut error = ApiError::new(format!(
                 "{name} outcome indeterminate: request may have been delivered; no CLI fallback ({socket_error_msg})"
-            )));
+            ));
+            error.is_timeout = is_timeout;
+            return Err(error);
         }
 
         let argv = build_cli_argv(&name, &payload).ok_or_else(|| {

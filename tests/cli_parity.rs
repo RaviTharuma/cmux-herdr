@@ -510,7 +510,7 @@ fn mirror_executes_supported_surface_creation_launch_and_rename() {
     let calls = fs::read_to_string(temp.path().join("cmux.log")).unwrap();
     assert_eq!(
         calls.lines().find(|line| line.starts_with("set-status ")),
-        Some("set-status herdr:p1 pi/working · Bot --icon hammer --priority 80 --workspace workspace:1"),
+        Some("set-status herdr:p1 pi/working · Bot --icon hammer --priority 80 --workspace 10000000-0000-4000-8000-000000000001"),
         "native mirror must leave status color to cmux: {calls}"
     );
     let state = temp.path().join("state/cmux-herdr");

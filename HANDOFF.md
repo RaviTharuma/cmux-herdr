@@ -1,11 +1,11 @@
 # Handoff
 
-Last updated: 2026-12-16. Read docs/superpowers/specs/2026-12-16-native-sync-design.md first.
+Last updated: 2026-12-17. Read docs/superpowers/specs/2026-12-16-native-sync-design.md first.
 
 ```toon
 work[6]{order,item,branch,state}:
-  1,Compatibility with Herdr 0.9.5 and cmux 0.65.2,fix/herdr-095-compat,in progress
-  2,Reconnect and restore,feat/reconnect,not started
+  1,Compatibility with Herdr 0.9.5 and cmux 0.65.2,fix/herdr-095-compat,merged
+  2,Reconnect and restore,feat/reconnect,done
   3,Divider resizing,feat/divider-resize,not started
   4,Two-way layout sync,feat/layout-sync,not started
   5,Multi-machine navigation,feat/multi-machine,not started
@@ -14,6 +14,40 @@ work[6]{order,item,branch,state}:
 
 ## Gotchas
 
+- Reconnect, Herdr side: the failure cases are tests in `tests/viewer_terminal.rs` and
+  `tests/event_stream.rs`, and `e2e/live.sh` repeats a stop, a kill -9 and a freeze with
+  a real Herdr. It passed with 0.9.5 on Linux and macOS and with 0.8.2 on Linux. The
+  same three were run with viewers in the isolated copy of cmux 0.65.2. A dead or
+  silent forward and a replaced socket file were only tested with fakes, not over ssh.
+- Reconnect, cmux side: the failure cases are tests in `tests/cmux_restart.rs`, and
+  `e2e/live.sh` repeats four of them with real shells and a fake cmux. A quit and a new
+  start with session restore, a busy tab, `sh` and `zsh` prompts, two watches and a stopped
+  watch were also run in the isolated copy of cmux 0.65.2. A real sleep, a crash of cmux
+  and the untouched app were not tested for this, and no real cmux older than 0.65.2.
+- The plugin must look at a socket file only once to call it refused (`is_refused`). Two
+  looks made a file that came or went between them look refused. The fake Herdr puts its
+  socket in place with the final mode for the same reason; whether the real one shows it
+  earlier for a moment was not checked.
+- macOS throttles a hidden cmux about 30 seconds after its start. Under heavy load its
+  commands then time out. For tests of the copy set `NSAppSleepDisabled` in its own
+  preferences. A `new-split` that timed out in a frozen cmux was not carried out later.
+- The event stream record that `doctor` reads has the modes `stream`, `polling`, `offline`
+  and `cmux_away`, and `since_ms`.
+- `a_stream_that_always_ends_is_not_opened_in_a_hurry` used to count the openings in 5
+  seconds. On a slow host `watch` was still busy with its first projection then, and the
+  count was 0 (36 of 36 runs on one slow core). It now measures the least time that four
+  openings take, so a slow host cannot fail it.
+- A test that starts a shell on a pseudo terminal must read it all the time, as cmux does.
+  On macOS the shell otherwise stops before its prompt, so it does not look idle, and it
+  never ends after a kill. That made the CI job on macOS hang.
+- The sample LaunchAgent still ends when the socket file is missing (`test -e`), although
+  `watch` could wait by itself now.
+- A Herdr that shuts down still answers for a moment, with an error. Only
+  `pane_not_found` counts as an answer about a pane.
+- `herdr pane list` against a frozen server waits for more than a minute. Do not fall
+  back to the command line after a socket timeout (`ApiError::is_timeout`).
+- A socket read timeout can end a few milliseconds early, and Ctrl-C interrupts the
+  read. Recognise a timeout by its error, not by the time that passed.
 - Compatibility part 2 (one named server, no second send, viewer terminal,
   `e2e/live.sh`) is committed on the same branch. The live check passed on Linux and
   macOS with Herdr 0.9.5 and the fake cmux. Viewers, focus, pruning and ratios also
@@ -44,7 +78,7 @@ work[6]{order,item,branch,state}:
 - cmux has no event for a mouse divider drag. No automated test performs a real
   mouse drag; say so wherever the feature is described.
 - `empty_since` in the association file is the time of the first read of an empty
-  Herdr. Any projection that is saved removes it. A branch that skips pruning for
+  Herdr. Any projection that is saved, and any `sync` that sees a pane, removes it. A branch that skips pruning for
   an empty Herdr must keep this rule instead, or the viewers never close.
 - After a restart of cmux the viewers are plain shells: cmux does not run their
   command again. Pruning leaves such a tab open.

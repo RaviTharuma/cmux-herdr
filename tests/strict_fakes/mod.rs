@@ -9,11 +9,13 @@
 #![allow(dead_code)]
 
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -56,10 +58,9 @@ pub struct FakeHerdr {
 }
 
 impl FakeHerdr {
+    /// Start at `path`, also when a killed server left its socket file there.
     pub fn start(path: &Path, snapshot: Value) -> Self {
-        let listener = UnixListener::bind(path).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
-        listener.set_nonblocking(true).unwrap();
+        let listener = listen(path);
         let state = Arc::new(Mutex::new(HerdrState {
             snapshot,
             requests: Vec::new(),
@@ -92,6 +93,15 @@ impl FakeHerdr {
             stop,
             thread: Some(thread),
         }
+    }
+
+    /// End like a killed Herdr: every stream ends and the socket file stays.
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        self.disconnect();
     }
 
     fn state(&self) -> MutexGuard<'_, HerdrState> {
@@ -196,7 +206,10 @@ impl FakeHerdr {
             if !wants(subscriber) {
                 return true;
             }
-            let delivered = writeln!(subscriber.stream, "{frame}").is_ok();
+            // One write for each frame. A write for each piece of it fills the socket
+            // after a few events, and this thread then holds the lock for seconds.
+            let line = format!("{frame}\n");
+            let delivered = subscriber.stream.write_all(line.as_bytes()).is_ok();
             sent += usize::from(delivered);
             delivered
         });
@@ -221,6 +234,52 @@ impl FakeHerdr {
 }
 
 impl Drop for FakeHerdr {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Listen at `path`. The file appears there with its final mode: the plugin refuses a
+/// socket that others can open, and would ask the `herdr` command in between.
+fn listen(path: &Path) -> UnixListener {
+    let new = path.with_extension("new");
+    let listener = UnixListener::bind(&new).unwrap();
+    fs::set_permissions(&new, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::rename(&new, path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    listener
+}
+
+/// A forwarded socket whose server is gone: it accepts a connection and then
+/// closes it without a word, or never says anything.
+pub struct DeadForward {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl DeadForward {
+    pub fn start(path: &Path, is_silent: bool) -> Self {
+        let listener = listen(path);
+        let stop = Arc::new(AtomicBool::new(false));
+        let is_stopped = Arc::clone(&stop);
+        let thread = thread::spawn(move || {
+            let mut held = Vec::new();
+            while !is_stopped.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) if is_silent => held.push(stream),
+                    Ok(_) => {}
+                    Err(_) => thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+        Self {
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for DeadForward {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(thread) = self.thread.take() {
@@ -496,6 +555,44 @@ pub fn write_executable(path: &Path, body: &str) {
 /// the files named by `FAKE_CMUX_STATE` and `FAKE_CMUX_LOG`.
 pub fn install_fake_cmux(directory: &Path) {
     write_executable(&directory.join("cmux"), include_str!("../fake_cmux.py"));
+}
+
+/// Put a `herdr` command in `directory` that asks the fake server behind the socket.
+pub fn install_fake_herdr(directory: &Path) {
+    write_executable(&directory.join("herdr"), include_str!("../fake_herdr.py"));
+}
+
+/// The two ends of a pseudo terminal: where a person types, and where a program runs.
+pub fn open_terminal() -> (File, File) {
+    use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
+    let keyboard = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+    grantpt(&keyboard).unwrap();
+    unlockpt(&keyboard).unwrap();
+    let name = ptsname(&keyboard, Vec::new()).unwrap();
+    let terminal = rustix::fs::open(
+        Path::new(name.to_str().unwrap()),
+        rustix::fs::OFlags::RDWR | rustix::fs::OFlags::NOCTTY,
+        rustix::fs::Mode::empty(),
+    )
+    .unwrap();
+    (File::from(keyboard), File::from(terminal))
+}
+
+/// Start a program as the first one in this terminal.
+pub fn spawn_in_terminal(command: &mut Command, terminal: &File) -> Child {
+    command
+        .stdin(Stdio::from(terminal.try_clone().unwrap()))
+        .stdout(Stdio::from(terminal.try_clone().unwrap()))
+        .stderr(Stdio::from(terminal.try_clone().unwrap()));
+    // SAFETY: both calls are plain system calls on the child's own descriptors.
+    unsafe {
+        command.pre_exec(|| {
+            rustix::process::setsid()?;
+            rustix::process::ioctl_tiocsctty(std::io::stdin())?;
+            Ok(())
+        });
+    }
+    command.spawn().unwrap()
 }
 
 pub fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {

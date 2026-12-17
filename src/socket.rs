@@ -54,8 +54,12 @@ pub const DEFAULT_SUBSCRIPTIONS: &[&str] = &[
 /// The subscription that Herdr accepts only together with a `pane_id`.
 const PANE_STATUS_SUBSCRIPTION: &str = "pane.agent_status_changed";
 
-/// How long a subscription may take until Herdr confirms it.
-const SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long Herdr may take for an answer that somebody waits for.
+pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub const OVERSIZED_LINE: &str = "oversized line";
+const NO_SOCKET_FILE: &str = "socket stat failed";
+pub const NO_ANSWER: &str = "timeout waiting for response";
 
 /// Where a [`SocketError`] occurred relative to the request write, so callers
 /// can decide replay safety (oracle decision_2: never replay a mutation once
@@ -134,7 +138,7 @@ pub fn socket_path_from_env() -> Option<String> {
 pub fn assert_socket_secure(path: &str) -> Result<()> {
     use rustix::fs::{lstat, FileType, Mode};
 
-    let st = lstat(path).map_err(|e| SocketError::new(format!("socket stat failed: {e}")))?;
+    let st = lstat(path).map_err(|e| SocketError::new(format!("{NO_SOCKET_FILE}: {e}")))?;
     let ftype = FileType::from_raw_mode(st.st_mode);
     if ftype == FileType::Symlink {
         return Err(SocketError::new("refusing symlink Herdr socket path"));
@@ -156,6 +160,21 @@ pub fn assert_socket_secure(path: &str) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// True when this program refuses a socket that is there, such as a symbolic link.
+/// The `herdr` command may still take it.
+pub fn is_refused(path: &str) -> bool {
+    // A file that goes or comes between two looks was not refused.
+    assert_socket_secure(path).is_err_and(|error| !error.message.starts_with(NO_SOCKET_FILE))
+        && Path::new(path).exists()
+}
+
+/// Ask once, on a connection of its own, and do not wait long.
+pub fn request_once(path: &str, method: &str, params: Value) -> Result<Value> {
+    let mut client = SocketClient::new(path, ANSWER_TIMEOUT);
+    client.connect()?;
+    client.request(method, params)
 }
 
 /// One connected NDJSON session (request/response + optional subscribe).
@@ -277,7 +296,7 @@ impl SocketClient {
     fn read_response(&mut self, timeout: Duration) -> Result<Value> {
         let line = self
             .read_line(timeout, true)?
-            .ok_or_else(|| SocketError::new("timeout waiting for response"))?;
+            .ok_or_else(|| SocketError::new(NO_ANSWER))?;
         let obj: Value = serde_json::from_str(&line)
             .map_err(|e| SocketError::new(format!("malformed JSON: {e}")))?;
         if !obj.is_object() {
@@ -356,7 +375,7 @@ impl SocketClient {
                 Ok(None)
             };
         }
-        let read_timeout = timeout.max(Duration::from_millis(50));
+        let deadline = Instant::now() + timeout.max(Duration::from_millis(50));
         loop {
             if let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
                 let rest = self.buf.split_off(pos + 1);
@@ -365,7 +384,10 @@ impl SocketClient {
                 return Ok(Some(String::from_utf8_lossy(&line).into_owned()));
             }
             let sock = self.sock.as_mut().expect("checked above");
-            sock.set_read_timeout(Some(read_timeout)).ok();
+            // At least a millisecond: zero would mean no limit.
+            let rest = deadline.saturating_duration_since(Instant::now());
+            sock.set_read_timeout(Some(rest.max(Duration::from_millis(1))))
+                .ok();
             let mut chunk = [0u8; 64 * 1024];
             match sock.read(&mut chunk) {
                 Ok(0) => {
@@ -380,7 +402,13 @@ impl SocketClient {
                     self.buf.extend_from_slice(&chunk[..n]);
                     if self.buf.len() > MAX_LINE_BYTES {
                         self.close();
-                        return Err(SocketError::new("oversized line"));
+                        return Err(SocketError::new(OVERSIZED_LINE));
+                    }
+                }
+                // Ctrl-C while somebody waits for an answer: the limit still holds.
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                    if !required {
+                        return Ok(None);
                     }
                 }
                 Err(e)
@@ -390,7 +418,7 @@ impl SocketClient {
                     ) =>
                 {
                     return if required {
-                        Err(SocketError::new("timeout waiting for response"))
+                        Err(SocketError::new(NO_ANSWER))
                     } else {
                         Ok(None)
                     };
@@ -424,7 +452,7 @@ impl EventSession {
         let path = path
             .or_else(socket_path_from_env)
             .ok_or_else(|| SocketError::before_send("Herdr socket not available"))?;
-        let mut client = SocketClient::new(path, SUBSCRIBE_TIMEOUT);
+        let mut client = SocketClient::new(path, ANSWER_TIMEOUT);
         client.connect()?;
         match client.subscribe(&pane_ids) {
             Ok(_) => Ok(EventSession { client, pane_ids }),
@@ -477,6 +505,26 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let err = assert_socket_secure(link.to_str().unwrap()).unwrap_err();
         assert!(err.message.contains("symlink"), "{}", err.message);
+    }
+
+    #[test]
+    fn a_socket_that_comes_and_goes_is_not_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, away) = (dir.path().join("herdr.sock"), dir.path().join("away.sock"));
+        let _l = UnixListener::bind(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let end = std::time::Instant::now() + Duration::from_secs(1);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while std::time::Instant::now() < end {
+                    std::fs::rename(&path, &away).unwrap();
+                    std::fs::rename(&away, &path).unwrap();
+                }
+            });
+            while std::time::Instant::now() < end {
+                assert!(!is_refused(path.to_str().unwrap()));
+            }
+        });
     }
 
     #[test]
