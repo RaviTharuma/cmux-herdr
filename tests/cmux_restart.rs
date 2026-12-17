@@ -764,7 +764,7 @@ fn a_pause_of_the_process_leads_to_one_full_resync() {
     let streams = run.herdr.requests("events.subscribe").len();
     watch.signal(Signal::CONT);
     assert!(
-        wait_until(Duration::from_secs(5), || run.shown() == ["p1", "p2"]),
+        wait_until(SOON, || run.shown() == ["p1", "p2"]),
         "{}",
         watch.log()
     );
