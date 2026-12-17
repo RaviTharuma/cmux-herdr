@@ -3,7 +3,8 @@
 Locked choices for this repository, newest first.
 
 ```toon
-decisions[53]{date,choice,why}:
+decisions[54]{date,choice,why}:
+  2026-12-17,Group viewers wait for an exact machine profile id and session at startup,A missing catalog or reassigned session must neither end the cmux workspace nor send keys to a different session
   2026-12-17,"Other machines use the workspace groups of cmux (create, icon, ungroup) and its workspaces, pills and workspace.select; we build only the part that knows Herdr","cmux ssh opens one workspace with one remote shell, installs its own daemon there, forwards no Unix socket and keeps typed keys for later; cmux cloud is for rented machines of cmux; cmux remotes lists paired iOS devices; none of them lists Herdr workspaces, panes or agents"
   2026-12-17,The offline state of a machine is the icon of its group and a pill; not workspace.remote.status,That one and workspace.remote.reconnect act only on workspaces that cmux ssh made
   2026-12-17,A machine group has the profile id and the session of the machine in external_id,Names change and two machines have the same pane ids

@@ -434,6 +434,9 @@ impl MachineGroup {
         if let Some(socket) = &self.socket {
             argv.push(format!("HERDR_SOCKET_PATH={socket}"));
         }
+        if let Some(session) = &self.session {
+            argv.push(format!("CMUX_HERDR_MACHINE_SESSION={session}"));
+        }
         argv.push(find_executable());
         if let Some(id) = &self.machine_id {
             argv.extend(["--machine".into(), id.clone()]);

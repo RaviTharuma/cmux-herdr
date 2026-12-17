@@ -171,7 +171,10 @@ focus in Herdr when it was opened, not the splits. `machines watch` adds new wor
 follows renames, removes closed ones and shows the agent status. When a machine is away,
 its group gets another icon and its workspaces say `offline`, `sign-in needed` or
 `server stopped`. Nothing closes, the viewers connect again by themselves, and what you
-type meanwhile is dropped.
+type meanwhile is dropped. If the pane being shown closes but its Herdr workspace
+remains open, watch switches the viewer to a remaining pane without closing the cmux
+workspace. A viewer waits for its original machine profile and session, even if the
+machine list is temporarily unavailable when it starts.
 
 `machines close` removes only what the plugin made. Workspaces that you closed, renamed
 or added stay as you left them; `machines open` brings a closed one back. Nothing of

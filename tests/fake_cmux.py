@@ -328,7 +328,10 @@ class Cmux:
                 swap(self.state, space)
                 nodes.append(self.workspace_node())
                 swap(self.state, space)
-            return {"active": active, "caller": None, "windows": [{"id": uuid("window:1"), "ref": "window:1", "workspaces": nodes}]}
+            windows = [{"id": uuid("window:1"), "ref": "window:1", "workspaces": nodes}]
+            if s.get("second_window"):
+                windows.append({"id": uuid("window:2"), "ref": "window:2", "workspaces": []})
+            return {"active": active, "caller": None, "windows": windows}
         if command == "list-panes":
             self.options(args, ["--workspace"])
             frames = self.frames(self.visible_tree("list-panes"))
@@ -407,10 +410,16 @@ class Cmux:
         unknown = set(params) - GROUP_METHODS[method]
         if unknown:
             raise CmuxError("fake: %s would ignore %s" % (method, sorted(unknown)))
+        if method == "workspace.group.list":
+            active = uuid("window:2") if s.get("second_window") else uuid("window:1")
+            window = params.get("window_id", active)
+            if window == uuid("window:1"):
+                return {"window_id": window, "groups": [self.group_node(group) for group in s["groups"]]}
+            if s.get("second_window") and window == uuid("window:2"):
+                return {"window_id": window, "groups": []}
+            raise CmuxError("unavailable: TabManager not available")
         if params.get("window_id", uuid("window:1")) != uuid("window:1"):
             raise CmuxError("unavailable: TabManager not available")
-        if method == "workspace.group.list":
-            return {"window_id": uuid("window:1"), "groups": [self.group_node(group) for group in s["groups"]]}
         if method == "workspace.group.create":
             for group in s["groups"]:
                 if group["external_id"] == params["external_id"]:
@@ -438,7 +447,8 @@ class Cmux:
                 raise CmuxError("fake: this would take the focus")
             if not any(group["id"] == params["group_id"] for group in s["groups"]):
                 raise CmuxError("not_found: Group not found")
-            space = self.add_space(params["title"], params["group_id"])
+            group = None if s.get("create_outside_group") else params["group_id"]
+            space = self.add_space(params["title"], group)
             surface = next(iter(space["surfaces"]))
             return dict(both("workspace", space["workspace"]), **both("surface", surface), group_id=space["group"], window_id=uuid("window:1"))
         known = {uuid(space["workspace"]): space for space in [s, *s["extra"]]}
@@ -458,7 +468,9 @@ class Cmux:
             # cmux takes the untouched header away with the last member.
             group = next((g for g in s["groups"] if g["id"] == space["group"]), None)
             if group and self.members(group["id"]) == [group["anchor"]]:
-                self.remove_group(group)
+                anchor = known[group["anchor"]]
+                if not any(surface["command"] for surface in anchor["surfaces"].values()):
+                    self.remove_group(group)
         return {"workspace_id": params["workspace_id"], "window_id": uuid("window:1")}
 
     def add_space(self, title, group):

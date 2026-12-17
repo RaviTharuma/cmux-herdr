@@ -918,13 +918,28 @@ fn use_named_machine(
     if let Some(reason) = find_machine_refusal(command, m) {
         return Err(format!("{command} does not work with --machine: {reason}"));
     }
-    let machine = crate::machine::find_machine(name)?;
-    // A viewer waits for a machine that is away. Every other command says so.
-    let link = match command {
-        "attach-pane" => MachineLink::start(&machine),
-        _ => MachineLink::open(&machine),
-    }
-    .map_err(|failure| format!("machine {name:?}: {failure}. Nothing was sent."))?;
+    let is_group_viewer =
+        command == "attach-pane" && std::env::var("CMUX_HERDR_KEEP_VIEWER").as_deref() == Ok("1");
+    let connect = || {
+        let machine = match std::env::var("CMUX_HERDR_MACHINE_SESSION") {
+            Ok(session) if is_group_viewer => crate::machine::find_machine_session(name, &session)?,
+            _ => crate::machine::find_machine(name)?,
+        };
+        // A viewer waits for a machine that is away. Every other command says so.
+        match command {
+            "attach-pane" => MachineLink::start(&machine),
+            _ => MachineLink::open(&machine),
+        }
+        .map_err(|failure| format!("machine {name:?}: {failure}. Nothing was sent."))
+    };
+    let link = if is_group_viewer {
+        let Some(link) = crate::mirror::wait_for_machine(connect)? else {
+            return Ok(None);
+        };
+        link
+    } else {
+        connect()?
+    };
     use_socket(link.socket().to_string_lossy().into_owned());
     Ok(Some(link))
 }
@@ -1019,6 +1034,7 @@ where
                 return die(error);
             }
             let _link = match use_named_machine(&matches, name, sub) {
+                Ok(None) if s(&matches, "machine").is_some() => return 0,
                 Ok(link) => link,
                 Err(error) => return die(error),
             };

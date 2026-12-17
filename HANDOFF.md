@@ -1,6 +1,6 @@
 # Handoff
 
-Last updated: 2026-12-17 (machine review worker). Read docs/superpowers/specs/2026-12-16-native-sync-design.md first.
+Last updated: 2026-12-17 (W63). Read docs/superpowers/specs/2026-12-16-native-sync-design.md first.
 
 ```toon
 work[6]{order,item,branch,state}:
@@ -25,9 +25,11 @@ they were made. The screen of a viewer shows one pane, not the splits of the wor
 
 The viewer now keeps its terminal open and drops input after the shown pane closes.
 Otherwise cmux closes the last terminal's workspace before `machines watch` can
-retarget it. The PTY regression and the two affected suites passed on Linux. Repeat
-the pane-close scenario in the isolated cmux app on the final commit; the Linux
-tests do not exercise cmux's actual child-exit behavior.
+retarget it. Startup also retries an unavailable catalog without accepting a different
+session for the same profile. The PTY regressions and both machine suites passed on
+Linux. Repeat pane close, offline startup and typing, and focus restoration in the
+isolated cmux app on the final commit; these tests do not exercise actual cmux
+child-exit or focus behavior.
 
 ## Gotchas
 

@@ -115,8 +115,9 @@ modified, isolated copy of cmux 0.65.2, not with the untouched app.
 - `machines open` shows a machine as a group of cmux workspaces, one for each Herdr
   workspace, with the focused pane in it. `machines watch` keeps the groups current and
   shows an offline machine, `machines go` selects a workspace and `machines close`
-  removes what the plugin made. A lost connection closes nothing. Needs cmux 0.64.23
-  or newer; nothing of it happens without these commands.
+  removes what the plugin made. Losing the connection or the pane being shown does not
+  close the cmux workspace while the Herdr workspace remains. Needs cmux 0.64.23 or
+  newer; nothing of it happens without these commands.
 - `e2e/live.sh` checks the plugin against a real Herdr server of its own.
 
 ### Changed

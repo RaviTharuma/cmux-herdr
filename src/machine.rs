@@ -106,9 +106,20 @@ pub fn list_machines() -> Result<Vec<Machine>, String> {
 
 /// The one machine with this name or id. Never a guess.
 pub fn find_machine(name: &str) -> Result<Machine, String> {
+    find_matching_machine(name, |machine| machine.id == name || machine.name == name)
+}
+
+/// Viewers must not resolve to a reused label or another session of a profile.
+pub fn find_machine_session(id: &str, session: &str) -> Result<Machine, String> {
+    find_matching_machine(id, |machine| machine.id == id && machine.session == session)
+}
+
+fn find_matching_machine(
+    name: &str,
+    matches: impl Fn(&Machine) -> bool,
+) -> Result<Machine, String> {
     let mut matched = list_machines()?;
-    matched
-        .retain(|machine| !name.is_empty() && [&machine.id, &machine.name].contains(&&name.into()));
+    matched.retain(|machine| !name.is_empty() && matches(machine));
     let machine = match matched.len() {
         0 => {
             return Err(format!(

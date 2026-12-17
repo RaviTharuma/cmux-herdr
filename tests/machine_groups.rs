@@ -716,6 +716,32 @@ fn close_removes_only_what_the_plugin_made() {
 }
 
 #[test]
+fn close_leaves_programs_in_restored_workspaces_and_group_headers() {
+    let mut network = Network::start();
+    let _alpha = network.add_with_server("alpha", &["api"]);
+    let _beta = network.add_with_server("beta", &["web"]);
+    network.machines(&["open", "alpha", "beta"]);
+    network.ask_cmux(&["fake-restart"]);
+    let api = network.find_uuid("api");
+    let header = network.find_uuid("beta");
+    network.change_cmux(|cmux| {
+        for space in cmux["extra"].as_array_mut().unwrap() {
+            if matches!(space["title"].as_str(), Some("api" | "beta")) {
+                for surface in space["surfaces"].as_object_mut().unwrap().values_mut() {
+                    surface["command"] = json!("vim notes.txt");
+                    surface["ready"] = json!(true);
+                }
+            }
+        }
+    });
+    network.machines(&["close", "alpha", "beta"]);
+    assert_eq!(network.find_uuid("api"), api);
+    assert_eq!(network.find_uuid("beta"), header);
+    assert!(network.titles("beta").is_empty());
+    assert_eq!(network.rows("alpha")[0].command, "vim notes.txt");
+}
+
+#[test]
 fn local_sessions_can_be_selected_by_id_when_their_labels_match() {
     let network = Network::start();
     let socket = network.path("other.sock");
@@ -820,6 +846,71 @@ fn an_offline_machine_gets_its_viewers_back_after_cmux_restarts() {
 }
 
 #[test]
+fn a_remote_viewer_waits_for_its_catalog_and_link_at_startup() {
+    let mut network = Network::start();
+    let alpha = network.add_with_server("alpha", &["api"]);
+    network.machines(&["open", "alpha"]);
+    let catalog = network.path("bin/herdr.machines");
+    let saved = catalog.with_extension("saved");
+    fs::rename(&catalog, &saved).unwrap();
+    network.set_mode("alpha", "offline");
+    let log = network.path("bin/herdr.log");
+    let lookups = || {
+        fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.ends_with("machine list --json"))
+            .count()
+    };
+    let before = lookups();
+    let mut viewer = network.view("alpha", "api");
+    assert!(wait_until(SOON, || lookups() > before));
+    assert!(
+        viewer.is_running(),
+        "viewer exited when the catalog was unavailable"
+    );
+    viewer.type_text("discard before catalog recovery\r");
+    let attempts = network.ssh_calls().len();
+    fs::rename(saved, catalog).unwrap();
+    assert!(wait_until(SOON, || network.ssh_calls().len() > attempts));
+    assert!(
+        viewer.is_running(),
+        "viewer exited while the link was unavailable"
+    );
+    viewer.type_text("discard before link recovery\r");
+    network.set_mode("alpha", "online");
+    wait_for_viewer(&alpha);
+    viewer.type_text("after reconnect\r");
+    assert!(wait_until(SOON, || typed(&alpha) == "after reconnect\r"));
+    assert!(typed(&network.default).is_empty());
+}
+
+#[test]
+fn a_viewer_never_follows_its_machine_profile_into_another_session() {
+    let mut network = Network::start();
+    let original = network.add_with_server("alpha", &["api"]);
+    network.machines(&["open", "alpha"]);
+    let home = network.path("ssh/alpha");
+    let replacement = FakeHerdr::start(&home.join("herdr.sock"), snapshot(&["replacement"]));
+    network.saved[0]["session"] = json!("default");
+    network.save(&[]);
+    let mut viewer = network.view("alpha", "api");
+    let was_read = || !replacement.requests("pane.get").is_empty();
+    assert!(
+        !wait_until(Duration::from_secs(3), was_read),
+        "viewer read the replacement session"
+    );
+    assert!(viewer.is_running());
+    viewer.type_text("discard under wrong session\r");
+    network.saved[0]["session"] = json!("work");
+    network.save(&[]);
+    wait_for_viewer(&original);
+    viewer.type_text("original session only\r");
+    assert!(wait_until(SOON, || typed(&original) == "original session only\r"));
+    assert!(typed(&replacement).is_empty());
+}
+
+#[test]
 fn viewers_return_after_a_restart_of_cmux() {
     let mut network = Network::start();
     let _alpha = network.add_with_server("alpha", &["api", "docs"]);
@@ -865,6 +956,10 @@ fn a_plain_mirror_does_not_take_the_viewer_of_a_machine() {
     let _alpha = network.add_with_server("alpha", &["api"]);
     network.machines(&["open", "alpha"]);
     let before = network.rows("alpha");
+    assert!(!cmux_herdr::viewers::shows_pane(
+        &before[0].command,
+        "w1:p1"
+    ));
     let workspace = network.find_uuid("api");
     let mut mirror = network.plugin(&["mirror", "--all", "--workspace", &workspace]);
     let socket = network.path("config/herdr/herdr.sock");
@@ -881,6 +976,85 @@ fn a_plain_mirror_does_not_take_the_viewer_of_a_machine() {
     let shown = network.read_cmux()["extra"].to_string();
     assert_eq!(shown.matches("attach-pane").count(), 1, "{shown}");
     assert!(!shown.contains("--machine"), "{shown}");
+}
+
+#[test]
+fn opening_again_adopts_a_viewer_in_a_pinned_workspace() {
+    let network = Network::start();
+    network.default.set_snapshot(snapshot(&["api"]));
+    network.machines(&["open", THIS_COMPUTER]);
+    let original = network.find_uuid("api");
+    network.change_cmux(|cmux| {
+        let spaces = cmux["extra"].as_array_mut().unwrap();
+        spaces
+            .iter_mut()
+            .find(|space| space["title"] == "api")
+            .unwrap()["pinned"] = json!(true);
+    });
+    network.machines(&["close", THIS_COMPUTER]);
+    network.machines(&["open", THIS_COMPUTER]);
+    assert_eq!(network.titles(THIS_COMPUTER), ["api"]);
+    assert_eq!(network.find_uuid("api"), original);
+}
+
+#[test]
+fn a_profile_with_two_sessions_gets_distinct_groups() {
+    let mut network = Network::start();
+    let _original = network.add_with_server("alpha", &["api"]);
+    network.machines(&["open", "alpha"]);
+    let original = network.find_uuid("api");
+    let _other = FakeHerdr::start(&network.path("ssh/alpha/herdr.sock"), snapshot(&["docs"]));
+    // A name change makes the groups easy for a person to distinguish, but only
+    // the session makes the identity distinct: the profile id stays the same.
+    network.saved[0]["session"] = json!("default");
+    network.saved[0]["label"] = json!("beta");
+    network.save(&[]);
+    network.machines(&["open", "beta"]);
+    assert_eq!(network.find_uuid("api"), original);
+    assert_eq!(network.titles("alpha"), ["api"]);
+    assert_eq!(network.titles("beta"), ["docs"]);
+}
+
+#[test]
+fn watch_updates_the_group_in_an_inactive_window() {
+    let mut network = Network::start();
+    network.default.set_snapshot(snapshot(&["api"]));
+    network.machines(&["open", THIS_COMPUTER]);
+    network.change_cmux(|cmux| cmux["second_window"] = json!(true));
+    let _watch = network.watch();
+    network.default.stop();
+    network.wait_for_state(THIS_COMPUTER, "wifi.slash", "server stopped");
+}
+
+#[test]
+fn a_misplaced_workspace_never_runs_a_viewer() {
+    let network = Network::start();
+    network.default.set_snapshot(snapshot(&["api"]));
+    network.change_cmux(|cmux| cmux["create_outside_group"] = json!(true));
+    network.refuse(&["open", THIS_COMPUTER], "outside of its group");
+    assert!(!network.read_cmux()["extra"].to_string().contains("api"));
+    assert!(!network
+        .changes()
+        .iter()
+        .any(|call| call.starts_with("respawn-pane")));
+}
+
+#[test]
+fn watch_reads_the_new_address_of_a_machine() {
+    let mut network = Network::start();
+    let _original = network.add_with_server("alpha", &["api"]);
+    let _replacement = network.add_with_server("beta", &["docs"]);
+    network.machines(&["open", "alpha"]);
+    let original = network.find_uuid("api");
+    let _watch = network.watch();
+    let log = network.path("bin/herdr.log");
+    let lookups = || fs::read_to_string(&log).unwrap_or_default().lines().count();
+    let before = lookups();
+    assert!(wait_until(SOON, || lookups() > before));
+    network.saved[0]["target"] = json!("beta");
+    network.save(&[]);
+    assert!(wait_until(3 * SOON, || network.titles("alpha") == ["docs"]));
+    assert_eq!(network.find_uuid("docs"), original);
 }
 
 /// The reason reaches every process, not only the one that started the ssh.

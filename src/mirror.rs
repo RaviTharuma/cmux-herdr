@@ -3304,6 +3304,39 @@ fn wait_for_pane(
     }
 }
 
+/// A workspace must not lose its last terminal if the viewer cannot start yet.
+pub(crate) fn wait_for_machine<T>(
+    mut connect: impl FnMut() -> Result<T, String>,
+) -> Result<Option<T>, String> {
+    use std::io::IsTerminal;
+    let reads_keys = io::stdin().is_terminal();
+    let _mode = reads_keys
+        .then(KeyMode::enter)
+        .transpose()
+        .map_err(|error| error.to_string())?;
+    let mut last = None;
+    loop {
+        match connect() {
+            Ok(link) => return Ok(Some(link)),
+            Err(reason) if last.as_ref() != Some(&reason) => {
+                eprintln!("cmux-herdr: {reason} Typing is ignored. Trying again.");
+                last = Some(reason);
+            }
+            Err(_) => {}
+        }
+        let until = Instant::now() + Duration::from_secs(1);
+        if !reads_keys {
+            std::thread::sleep(Duration::from_secs(1));
+            continue;
+        }
+        while Instant::now() < until {
+            if !read_typed_bytes(&mut Vec::new(), KEY_PAUSE).map_err(|error| error.to_string())? {
+                return Ok(None);
+            }
+        }
+    }
+}
+
 /// Show one pane and send it what the user types, until Herdr says that the pane
 /// is gone or the user leaves. A Herdr that does not answer is waited for.
 pub fn attach_pane_loop(
