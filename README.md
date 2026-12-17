@@ -322,7 +322,9 @@ the cmux surface is narrower.
 While `watch` runs, a divider has the same place in Herdr and in cmux, whichever side you
 move it on. A drag in Herdr follows while it lasts. cmux tells nobody about a drag, so
 `watch` looks at its layout: every second while the workspace is selected, every 3 seconds
-after a quiet minute, and every 5 seconds while it is not. Herdr follows with the next look.
+after a quiet minute, and every 5 seconds while it is not. Herdr follows with the next look,
+which took 1 to 4 seconds in the checks. A divider that goes back to exactly where it was
+before Herdr moved it can take 10 seconds, because cmux also shows old positions for a while.
 
 - When both sides move the same divider, Herdr wins. After a restart of either side the
   sizes of Herdr count too.

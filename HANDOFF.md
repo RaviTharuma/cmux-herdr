@@ -18,6 +18,11 @@ work[6]{order,item,branch,state}:
   failure cases are tests in `tests/divider_sync.rs`. `tree` in cmux shows an old position
   for a while after a resize, so a position only counts as a change when it is neither the
   one from before our move nor younger than a second.
+- Dividers in the isolated copy of cmux 0.65.2 with a real Herdr: both directions, a drag in
+  a Herdr window, a move on both sides, a hidden workspace and a cmux restart, each followed
+  by 10 seconds without a write. The move in cmux was `workspace.equalize_splits`, which
+  sends no event either. Nobody dragged with a real mouse, and the untouched app, an older
+  cmux and several watches on real cmux were not tested for this.
 - The fake Herdr now really carries out `layout.set_split_ratio` and refuses a split it
   does not have, and `fake_cmux.py` has `fake-drag` for a move without an event.
 - Reconnect, Herdr side: the failure cases are tests in `tests/viewer_terminal.rs` and

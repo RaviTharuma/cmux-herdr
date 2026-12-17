@@ -97,7 +97,7 @@ modified, isolated copy of cmux 0.65.2, not with the untouched app.
 
 - `watch` also takes a divider that you move in cmux over to Herdr, so split sizes stay
   the same on both sides. `--no-cmux-ratios` turns that off. cmux has no event for a
-  drag, so Herdr follows with the next look, mostly within a second or two. `doctor` has
+  drag, so Herdr follows with the next look, mostly within 1 to 4 seconds. `doctor` has
   a `dividers` line.
 - After a restart of cmux, `watch`, `mirror` and `restore` start the viewers again in
   the tabs they had, from any tab of the same workspace. They replace only a shell that

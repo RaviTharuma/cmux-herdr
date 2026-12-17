@@ -281,10 +281,10 @@ class Check:
         self.viewers.append(viewer)
         return viewer
 
-    def stream(self):
+    def stream(self, name="event_stream"):
         output = self.plugin("doctor", "--json", HERDR_SOCKET_PATH=self.herdr.socket).stdout
         checks = json.loads(output[output.index("{\n"):])["checks"]
-        return next(check for check in checks if check["name"] == "event_stream")
+        return next(check for check in checks if check["name"] == name)
 
     # --- checks, in this order ---
     def refuses_unknown_session(self):
@@ -546,6 +546,8 @@ class Check:
         calls = resizes()
         events = self.count_layout_events(10)
         expect((events, resizes()) == (0, calls), "still writing: %d events, %d calls" % (events, resizes() - calls))
+        doctor = self.stream("dividers")
+        expect((doctor["state"], doctor.get("both_ways")) == ("both_ways", 1), "doctor: %s" % doctor)
         expect(abs(split() - ratio()) < 0.002 and abs(ratio() - moved) < 0.001, "cmux has %s, Herdr %s" % (split(), ratio()))
         return "cmux to Herdr after %.1f s; a drag of %d steps in Herdr: %d cmux call(s), same end; then 10 s without a write" % (delay, steps, calls - before)
 
