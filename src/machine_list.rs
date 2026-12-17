@@ -12,7 +12,7 @@ use crate::socket::SocketClient;
 
 const ANSWER_LIMIT: Duration = Duration::from_secs(3);
 
-const THIS_COMPUTER: &str = if cfg!(target_os = "macos") {
+pub const THIS_COMPUTER: &str = if cfg!(target_os = "macos") {
     "This Mac"
 } else {
     "This computer"

@@ -1,0 +1,639 @@
+//! One machine as a group of cmux workspaces, one for each Herdr workspace.
+//!
+//! Each workspace shows the focused pane through the `attach-pane` viewer. What a
+//! person closed, renamed or added stays as it is, and a machine that is away
+//! loses nothing.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::bridge;
+use crate::cmux_listing::CmuxListing;
+use crate::machine::{Machine, MachineState};
+use crate::machine_server::MachineAnswer;
+use crate::mirror::{cmux_json_with, launch_surface_with, CmuxRunner, MirrorError};
+use crate::model::{Snapshot, Workspace};
+use crate::plain_shell::{call_cmux, ShellFinder};
+use crate::status::map_status_to_style;
+use crate::viewers::{is_given_up, is_not_found, note_refusal, shows_pane};
+
+/// The key of the status pill in cmux.
+const PILL: &str = "herdr";
+const ONLINE_ICON: &str = "server.rack";
+const AWAY_ICON: &str = "wifi.slash";
+/// What ssh and Herdr need to find the same machine. cmux starts a viewer without
+/// the environment of the terminal where the group was opened.
+const VARIABLES: [&str; 6] = [
+    "PATH",
+    "XDG_CONFIG_HOME",
+    "XDG_STATE_HOME",
+    "XDG_RUNTIME_DIR",
+    "TMPDIR",
+    "SSH_AUTH_SOCK",
+];
+
+/// The cmux workspace of one Herdr workspace.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MachineWorkspace {
+    pub workspace_id: String,
+    surface_id: String,
+    /// The Herdr pane in it.
+    pane_id: String,
+    /// The last title that the plugin set. Another one is from a person.
+    pub title: String,
+    #[serde(default)]
+    status: String,
+    /// The start of cmux in which the viewer ran. Empty: it never did.
+    #[serde(default)]
+    boot_id: String,
+    /// How long another program was seen in its place.
+    #[serde(default)]
+    refused: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MachineGroup {
+    pub name: String,
+    /// The machine in Herdr's list. `None`: this computer.
+    pub machine_id: Option<String>,
+    pub session: Option<String>,
+    /// The server on this computer.
+    pub socket: Option<String>,
+    group_id: Option<String>,
+    #[serde(default)]
+    icon: String,
+    #[serde(default)]
+    boot_id: String,
+    /// By the id of the Herdr workspace.
+    pub workspaces: BTreeMap<String, MachineWorkspace>,
+}
+
+/// What Herdr shows of one workspace.
+struct Wanted {
+    id: String,
+    title: String,
+    status: String,
+    /// The focused pane.
+    pane_id: String,
+    panes: Vec<String>,
+}
+
+type Save<'a> = &'a mut dyn FnMut(&MachineGroup) -> Result<(), String>;
+
+impl MachineGroup {
+    pub fn of_machine(machine: &Machine) -> Self {
+        let id = Some(machine.id.clone());
+        Self::new(
+            machine.name.clone(),
+            id,
+            Some(machine.session.clone()),
+            None,
+        )
+    }
+
+    pub fn of_this_computer(name: &str, socket: String) -> Self {
+        Self::new(name.into(), None, None, Some(socket))
+    }
+
+    fn new(
+        name: String,
+        machine_id: Option<String>,
+        session: Option<String>,
+        socket: Option<String>,
+    ) -> Self {
+        Self {
+            name,
+            machine_id,
+            session,
+            socket,
+            group_id: None,
+            icon: String::new(),
+            boot_id: String::new(),
+            workspaces: BTreeMap::new(),
+        }
+    }
+
+    /// A name can change. Two machines never have the same key.
+    pub fn key(&self) -> String {
+        match (&self.machine_id, &self.session) {
+            (Some(id), Some(session)) => format!("{id}:{session}"),
+            _ => {
+                let socket = self.socket.as_deref().unwrap_or_default();
+                format!("local-{}", crate::lifecycle::endpoint_hash(socket))
+            }
+        }
+    }
+
+    pub fn is_of(&self, machine: &Machine) -> bool {
+        self.machine_id.as_ref() == Some(&machine.id)
+            && self.session.as_ref() == Some(&machine.session)
+    }
+
+    fn external_id(&self) -> String {
+        format!("cmux-herdr:machine:{}", self.key())
+    }
+
+    /// Bring cmux up to date with what the machine said. `is_asked`: a person asked
+    /// for it just now, so what they closed comes back too.
+    pub fn update<R: CmuxRunner>(
+        &mut self,
+        runner: &mut R,
+        listing: &CmuxListing,
+        answer: &MachineAnswer,
+        is_asked: bool,
+        save: Save,
+    ) -> Result<(), MirrorError> {
+        let boot_id = listing.boot_id.clone().unwrap_or("unknown".into());
+        if self.boot_id != boot_id {
+            // cmux forgets the pills when it restarts.
+            let rows = self.workspaces.values_mut();
+            rows.for_each(|row| row.status.clear());
+            self.boot_id = boot_id;
+        }
+        let state = match answer {
+            Ok(_) => MachineState::Online,
+            Err(failure) => failure.state,
+        };
+        let snapshot = answer.as_ref().ok().and_then(Option::as_ref);
+        let wanted = snapshot.map(list_wanted).unwrap_or_default();
+        if is_asked {
+            self.workspaces.retain(|_, row| {
+                let found = listing.find_workspace(&row.workspace_id, &row.surface_id);
+                found.is_some()
+            });
+        }
+        let has_new = wanted
+            .iter()
+            .any(|item| !self.workspaces.contains_key(&item.id));
+        let mut is_there = listing.find_group(&self.external_id()).is_some();
+        // A group that a person took away comes back only when they ask for it.
+        if is_asked || has_new && self.group_id.is_none() {
+            if !is_there || self.group_id.is_none() {
+                self.create_group(runner)?;
+                store(self, save)?;
+            }
+            is_there = true;
+        }
+        let mut errors = Vec::new();
+        if is_there {
+            errors.extend(self.show_state(runner, state).err());
+        }
+        for item in &wanted {
+            let result = if self.workspaces.contains_key(&item.id) {
+                self.update_workspace(runner, listing, item)
+            } else if is_there {
+                self.create_workspace(runner, listing, item, save)
+            } else {
+                Ok(())
+            };
+            errors.extend(result.err());
+        }
+        if let Some(snapshot) = snapshot {
+            errors.extend(self.drop_closed(runner, listing, snapshot).err());
+        }
+        if state != MachineState::Online {
+            for row in self.workspaces.values_mut() {
+                let found = listing.find_workspace(&row.workspace_id, &row.surface_id);
+                if found.is_some() {
+                    errors.extend(row.show_status(runner, &state.to_string(), AWAY_ICON).err());
+                }
+            }
+        }
+        store(self, save)?;
+        // A workspace that a person closed just now is not an error.
+        errors.retain(|error| !is_not_found(error));
+        errors.into_iter().next().map_or(Ok(()), Err)
+    }
+
+    fn create_group<R: CmuxRunner>(&mut self, runner: &mut R) -> Result<(), MirrorError> {
+        // cmux gives back the group that already has this identity.
+        let params = json!({"name": self.name, "external_id": self.external_id()});
+        let answer = call_cmux(runner, "workspace.group.create", params)?;
+        let id = answer["group"]["id"].as_str();
+        let id = id.ok_or_else(|| MirrorError("cmux created no group".into()))?;
+        self.group_id = Some(id.to_string());
+        self.icon.clear();
+        Ok(())
+    }
+
+    fn show_state<R: CmuxRunner>(
+        &mut self,
+        runner: &mut R,
+        state: MachineState,
+    ) -> Result<(), MirrorError> {
+        let icon = match state {
+            MachineState::Online => ONLINE_ICON,
+            _ => AWAY_ICON,
+        };
+        if self.icon != icon {
+            let params = json!({"group_id": self.group_id, "symbol": icon});
+            call_cmux(runner, "workspace.group.set_icon", params)?;
+            self.icon = icon.into();
+        }
+        Ok(())
+    }
+
+    fn create_workspace<R: CmuxRunner>(
+        &mut self,
+        runner: &mut R,
+        listing: &CmuxListing,
+        item: &Wanted,
+        save: Save,
+    ) -> Result<(), MirrorError> {
+        if let Some(row) = self.find_lost_viewer(listing, item) {
+            self.workspaces.insert(item.id.clone(), row);
+            store(self, save)?;
+            return self.update_workspace(runner, listing, item);
+        }
+        let params = json!({
+            "title": item.title,
+            "group_id": self.group_id,
+            "group_placement": "end",
+            "focus": false,
+            "eager_load_terminal": true,
+        });
+        let made = call_cmux(runner, "workspace.create", params)?;
+        let (Some(workspace), Some(surface)) =
+            (made["workspace_id"].as_str(), made["surface_id"].as_str())
+        else {
+            return Err(MirrorError("cmux created no workspace".into()));
+        };
+        // Noted before anything runs in it, so it is never made twice.
+        let mut row = MachineWorkspace {
+            workspace_id: workspace.into(),
+            surface_id: surface.into(),
+            pane_id: item.pane_id.clone(),
+            title: item.title.clone(),
+            status: String::new(),
+            boot_id: String::new(),
+            refused: Value::Null,
+        };
+        self.workspaces.insert(item.id.clone(), row.clone());
+        store(self, save)?;
+        let is_in_group = made["group_id"].as_str() == self.group_id.as_deref();
+        let started = if is_in_group {
+            self.start_viewer(runner, &mut row, item)
+        } else {
+            Err(MirrorError(
+                "cmux put a workspace outside of its group".into(),
+            ))
+        };
+        if let Err(error) = started {
+            let params = json!({"workspace_id": workspace, "force": true});
+            call_cmux(runner, "workspace.close", params)?;
+            self.workspaces.remove(&item.id);
+            return Err(error);
+        }
+        let shown = row.show_agent(runner, &item.status);
+        self.workspaces.insert(item.id.clone(), row);
+        store(self, save)?;
+        shown
+    }
+
+    /// A viewer in the group that is not in the record, such as a pinned workspace
+    /// that stayed after `close`.
+    fn find_lost_viewer(&self, listing: &CmuxListing, item: &Wanted) -> Option<MachineWorkspace> {
+        let group = listing.find_group(&self.external_id())?;
+        let members = group["member_workspace_ids"].as_array()?;
+        members.iter().filter_map(Value::as_str).find_map(|id| {
+            let workspace = listing.workspaces.get(id)?;
+            let mut surfaces = workspace.surfaces.iter();
+            let surface = surfaces.find(|surface| {
+                let command = listing.find_command(surface).flatten();
+                command.is_some_and(|command| self.is_viewer(command, &item.pane_id))
+            })?;
+            Some(MachineWorkspace {
+                workspace_id: id.into(),
+                surface_id: surface.clone(),
+                pane_id: item.pane_id.clone(),
+                title: item.title.clone(),
+                status: String::new(),
+                boot_id: self.boot_id.clone(),
+                refused: Value::Null,
+            })
+        })
+    }
+
+    fn update_workspace<R: CmuxRunner>(
+        &mut self,
+        runner: &mut R,
+        listing: &CmuxListing,
+        item: &Wanted,
+    ) -> Result<(), MirrorError> {
+        let mut row = self.workspaces[&item.id].clone();
+        // Not there: a person closed it.
+        let Some(shown) = listing.find_workspace(&row.workspace_id, &row.surface_id) else {
+            return Ok(());
+        };
+        let result = self.update_row(runner, listing, item, &shown.title, &mut row);
+        self.workspaces.insert(item.id.clone(), row);
+        result
+    }
+
+    fn update_row<R: CmuxRunner>(
+        &self,
+        runner: &mut R,
+        listing: &CmuxListing,
+        item: &Wanted,
+        title: &str,
+        row: &mut MachineWorkspace,
+    ) -> Result<(), MirrorError> {
+        if item.title != row.title && title == row.title {
+            let params = json!({"workspace_id": row.workspace_id, "title": item.title});
+            call_cmux(runner, "workspace.rename", params)?;
+            row.title = item.title.clone();
+        }
+        let is_pane_gone = !item.panes.contains(&row.pane_id);
+        match listing.find_command(&row.surface_id) {
+            Some(Some(command)) if self.is_viewer(command, &row.pane_id) => {
+                row.boot_id = self.boot_id.clone();
+                if is_pane_gone {
+                    row.pane_id = item.pane_id.clone();
+                    self.start_viewer(runner, row, item)?;
+                }
+            }
+            // cmux was restarted and shows a shell in its place.
+            Some(None) if row.boot_id != self.boot_id => {
+                if !row.is_free(runner, &self.boot_id) {
+                    return Ok(());
+                }
+                if is_pane_gone {
+                    row.pane_id = item.pane_id.clone();
+                }
+                self.start_viewer(runner, row, item)?;
+            }
+            _ => {}
+        }
+        row.show_agent(runner, &item.status)
+    }
+
+    fn start_viewer<R: CmuxRunner>(
+        &self,
+        runner: &mut R,
+        row: &mut MachineWorkspace,
+        item: &Wanted,
+    ) -> Result<(), MirrorError> {
+        let command = self.make_command(&row.pane_id);
+        let workspace = Some(row.workspace_id.as_str());
+        launch_surface_with(runner, &row.surface_id, &item.title, &command, workspace)?;
+        row.boot_id = self.boot_id.clone();
+        row.refused = Value::Null;
+        Ok(())
+    }
+
+    fn make_command(&self, pane_id: &str) -> String {
+        let mut argv = vec!["/usr/bin/env".to_string()];
+        let set = |name: &&str| Some(format!("{name}={}", std::env::var(name).ok()?));
+        argv.extend(VARIABLES.iter().filter_map(set));
+        if let Some(socket) = &self.socket {
+            argv.push(format!("HERDR_SOCKET_PATH={socket}"));
+        }
+        argv.push(find_executable());
+        if let Some(id) = &self.machine_id {
+            argv.extend(["--machine".into(), id.clone()]);
+        }
+        argv.extend(["attach-pane".into(), pane_id.into()]);
+        let quoted: Vec<_> = argv.iter().map(|arg| bridge::shell_quote(arg)).collect();
+        quoted.join(" ")
+    }
+
+    /// Does this command show that pane of this machine?
+    fn is_viewer(&self, command: &str, pane_id: &str) -> bool {
+        let plain = command.replace('\'', "");
+        match (&self.machine_id, &self.socket) {
+            (Some(id), _) => plain.ends_with(&format!(" --machine {id} attach-pane {pane_id}")),
+            (None, Some(socket)) => {
+                shows_pane(command, pane_id)
+                    && plain.contains(&format!(" HERDR_SOCKET_PATH={socket} "))
+            }
+            (None, None) => false,
+        }
+    }
+
+    /// Close what belongs to Herdr workspaces that are gone.
+    fn drop_closed<R: CmuxRunner>(
+        &mut self,
+        runner: &mut R,
+        listing: &CmuxListing,
+        snapshot: &Snapshot,
+    ) -> Result<(), MirrorError> {
+        let is_gone = |id: &&String| {
+            let mut rows = snapshot.workspaces.iter();
+            rows.all(|row| row.workspace_id != **id)
+        };
+        let gone: Vec<String> = self.workspaces.keys().filter(is_gone).cloned().collect();
+        for id in &gone {
+            self.close_workspace(runner, id)?;
+            self.workspaces.remove(id);
+        }
+        let mut rows = self.workspaces.values();
+        let is_shown = |row: &MachineWorkspace| {
+            let found = listing.find_workspace(&row.workspace_id, &row.surface_id);
+            found.is_some()
+        };
+        if !gone.is_empty() && !rows.any(is_shown) {
+            // cmux takes an empty group away. The next workspace makes a new one.
+            self.group_id = None;
+        }
+        Ok(())
+    }
+
+    /// Close everything that the plugin made, and say what stays and why.
+    pub fn close<R: CmuxRunner>(
+        &mut self,
+        runner: &mut R,
+        save: Save,
+    ) -> Result<Vec<String>, MirrorError> {
+        let mut notes = Vec::new();
+        let ids: Vec<String> = self.workspaces.keys().cloned().collect();
+        for id in ids {
+            if let Some(reason) = self.close_workspace(runner, &id)? {
+                notes.push(format!("{} stays: {reason}", self.workspaces[&id].title));
+            }
+            self.workspaces.remove(&id);
+            store(self, save)?;
+        }
+        let listing = CmuxListing::read(runner)?;
+        let Some(group) = listing.find_group(&self.external_id()) else {
+            return Ok(notes);
+        };
+        let header = &group["anchor_workspace_id"];
+        let is_empty = group["member_workspace_ids"] == json!([header])
+            && group["anchor_workspace_is_generated"] == true;
+        if !is_empty || !is_unused(runner, &listing, header) {
+            notes.push("the group stays: it has workspaces that the plugin did not make".into());
+            return Ok(notes);
+        }
+        let params = json!({"group_id": group["id"], "remove_generated_anchor": true});
+        match call_cmux(runner, "workspace.group.ungroup", params) {
+            Err(error) if error.0.contains("invalid_") => {
+                notes.push(format!("the group stays: {error}"));
+            }
+            Err(error) if !is_not_found(&error) => return Err(error),
+            _ => {}
+        }
+        Ok(notes)
+    }
+
+    /// Close one workspace. A reason when something of a person is in it.
+    fn close_workspace<R: CmuxRunner>(
+        &self,
+        runner: &mut R,
+        id: &str,
+    ) -> Result<Option<String>, MirrorError> {
+        let row = &self.workspaces[id];
+        // Look right before it, since cmux is told not to ask.
+        let listing = CmuxListing::read(runner)?;
+        let Some(shown) = listing.find_workspace(&row.workspace_id, &row.surface_id) else {
+            return Ok(None);
+        };
+        let is_ours = match listing.find_command(&row.surface_id) {
+            Some(Some(command)) => self.is_viewer(command, &row.pane_id),
+            Some(None) => is_free_shell(runner, &row.surface_id),
+            None => false,
+        };
+        if !is_ours {
+            return Ok(Some("another program runs in it".into()));
+        }
+        let mut reason = None;
+        let result = if shown.surfaces.len() > 1 {
+            reason = Some("it has other tabs".to_string());
+            let args = ["close-surface", "--surface", &row.surface_id, "--force"];
+            let args = args.map(str::to_string);
+            cmux_json_with(runner, &args, Some(&row.workspace_id))
+        } else {
+            let params = json!({"workspace_id": row.workspace_id, "force": true});
+            call_cmux(runner, "workspace.close", params)
+        };
+        match result {
+            Err(error) if error.0.contains("protected") => reason = Some("it is pinned".into()),
+            Err(error) if !is_not_found(&error) => return Err(error),
+            _ => {}
+        }
+        if reason.is_some() {
+            let _ = runner.run(
+                &["clear-status".into(), PILL.into()],
+                Some(&row.workspace_id),
+            );
+        }
+        Ok(reason)
+    }
+}
+
+impl MachineWorkspace {
+    fn show_agent<R: CmuxRunner>(
+        &mut self,
+        runner: &mut R,
+        status: &str,
+    ) -> Result<(), MirrorError> {
+        self.show_status(runner, status, map_status_to_style(Some(status)).icon)
+    }
+
+    fn show_status<R: CmuxRunner>(
+        &mut self,
+        runner: &mut R,
+        status: &str,
+        icon: &str,
+    ) -> Result<(), MirrorError> {
+        if self.status == status {
+            return Ok(());
+        }
+        // Herdr says "unknown" where no agent runs.
+        let args = match status {
+            "unknown" | "" => vec!["clear-status", PILL],
+            _ => vec!["set-status", PILL, status, "--icon", icon],
+        };
+        let args: Vec<String> = args.into_iter().map(str::to_string).collect();
+        let output = runner.run(&args, Some(&self.workspace_id))?;
+        if output.returncode != 0 {
+            return Err(MirrorError(output.stderr.trim().to_string()));
+        }
+        self.status = status.into();
+        Ok(())
+    }
+
+    /// Does only an idle shell run where the viewer was? After two minutes with
+    /// another program the tab belongs to the person who runs it.
+    fn is_free<R: CmuxRunner>(&mut self, runner: &mut R, boot_id: &str) -> bool {
+        let mut note = json!({"refused": self.refused});
+        if is_given_up(&note, boot_id) {
+            return false;
+        }
+        match ShellFinder::default().check_is_free(runner, &self.surface_id, true) {
+            Ok(()) => true,
+            Err(refusal) => {
+                if refusal.is_program {
+                    note_refusal(&mut note, boot_id, crate::handoff::now_ms());
+                    self.refused = note["refused"].take();
+                }
+                false
+            }
+        }
+    }
+}
+
+fn store(group: &MachineGroup, save: Save) -> Result<(), MirrorError> {
+    save(group).map_err(MirrorError)
+}
+
+fn is_free_shell<R: CmuxRunner>(runner: &mut R, surface: &str) -> bool {
+    let mut finder = ShellFinder::default();
+    finder.check_is_free(runner, surface, true).is_ok()
+}
+
+/// True when nobody used this workspace: one terminal with an idle shell.
+fn is_unused<R: CmuxRunner>(runner: &mut R, listing: &CmuxListing, workspace: &Value) -> bool {
+    let workspace = workspace.as_str().and_then(|id| listing.workspaces.get(id));
+    let surfaces = workspace.map(|workspace| workspace.surfaces.as_slice());
+    let Some([surface]) = surfaces else {
+        return false;
+    };
+    listing.find_command(surface) == Some(None) && is_free_shell(runner, surface)
+}
+
+/// This program by an absolute path. The one on PATH stays the same after an
+/// update, but it can be another version.
+fn find_executable() -> String {
+    let current = std::env::current_exe().unwrap_or("cmux-herdr".into());
+    let resolved = current.canonicalize().ok();
+    bridge::which("cmux-herdr")
+        .filter(|path| std::fs::canonicalize(path).ok() == resolved)
+        .unwrap_or_else(|| current.to_string_lossy().into_owned())
+}
+
+fn list_wanted(snapshot: &Snapshot) -> Vec<Wanted> {
+    let wanted = snapshot.workspaces.iter().filter_map(|workspace| {
+        let label = workspace.label.clone().filter(|label| !label.is_empty());
+        Some(Wanted {
+            id: workspace.workspace_id.clone(),
+            title: label.unwrap_or_else(|| workspace.workspace_id.clone()),
+            status: workspace.agent_status.clone(),
+            pane_id: find_focused_pane(snapshot, workspace)?,
+            panes: list_panes(snapshot, workspace),
+        })
+    });
+    wanted.collect()
+}
+
+fn list_panes(snapshot: &Snapshot, workspace: &Workspace) -> Vec<String> {
+    let panes = snapshot.panes.iter();
+    panes
+        .filter(|pane| pane.workspace_id == workspace.workspace_id)
+        .map(|pane| pane.pane_id.clone())
+        .collect()
+}
+
+/// The focused pane in the active tab. Without that in the answer: the first one.
+fn find_focused_pane(snapshot: &Snapshot, workspace: &Workspace) -> Option<String> {
+    let panes = list_panes(snapshot, workspace);
+    let tab = workspace.raw["active_tab_id"].as_str();
+    let mut layouts = snapshot.layouts.as_array().into_iter().flatten();
+    let layout = layouts.find(|row| tab.is_some() && row["tab_id"].as_str() == tab);
+    let focused = layout.and_then(|row| row["focused_pane_id"].as_str());
+    let focused = focused.filter(|id| panes.iter().any(|pane| pane == id));
+    focused
+        .map(str::to_string)
+        .or_else(|| panes.first().cloned())
+}

@@ -1,0 +1,663 @@
+//! `cmux-herdr machines open|watch|close|go`: each machine as a group of cmux workspaces.
+//!
+//! See `tests/network` for the machines. Pane `w1:p1` exists on every one of them.
+
+use std::fs::{self, File};
+use std::io::Write;
+use std::process::{Child, Command, Output};
+use std::time::Duration;
+
+use rustix::fs::{flock, FlockOperation};
+use rustix::process::{kill_process, Signal};
+use serde_json::{json, Value};
+
+mod network;
+mod strict_fakes;
+use network::{is_running, snapshot, text, Network, Running, SOON};
+use strict_fakes::{open_terminal, spawn_in_terminal, wait_until, FakeHerdr};
+
+const THIS_COMPUTER: &str = if cfg!(target_os = "macos") {
+    "This Mac"
+} else {
+    "This computer"
+};
+
+/// What cmux shows of one Herdr workspace.
+#[derive(Debug, Clone, PartialEq)]
+struct Row {
+    title: String,
+    status: String,
+    command: String,
+}
+
+/// cmux as a person and the plugin left it.
+impl Network {
+    fn read_cmux(&self) -> Value {
+        let state = fs::read_to_string(self.path("cmux.json")).unwrap_or("{}".into());
+        serde_json::from_str(&state).unwrap()
+    }
+
+    fn change_cmux(&self, change: impl FnOnce(&mut Value)) {
+        let path = self.path("cmux.json");
+        let lock = File::create(path.with_extension("json.lock")).unwrap();
+        flock(&lock, FlockOperation::LockExclusive).unwrap();
+        let mut state = self.read_cmux();
+        change(&mut state);
+        fs::write(path.with_extension("test"), state.to_string()).unwrap();
+        fs::rename(path.with_extension("test"), path).unwrap();
+    }
+
+    /// Use cmux like a person, without a trace in the log.
+    fn ask_cmux(&self, args: &[&str]) -> Value {
+        let output = Command::new(self.path("bin/cmux"))
+            .args(args)
+            .env("FAKE_CMUX_STATE", self.path("cmux.json"))
+            .env("FAKE_CMUX_LOG", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        serde_json::from_slice(&output.stdout).unwrap_or(Value::Null)
+    }
+
+    /// UUID of the cmux workspace with this title.
+    #[track_caller]
+    fn find_uuid(&self, title: &str) -> String {
+        let tree = self.ask_cmux(&["--id-format", "both", "tree", "--all"]);
+        let rows = tree["windows"][0]["workspaces"].as_array().unwrap();
+        let row = rows.iter().find(|row| row["title"] == title);
+        text(&row.unwrap_or_else(|| panic!("no {title}: {tree:#}"))["id"])
+    }
+
+    fn close_by_hand(&self, title: &str) {
+        let params = json!({"workspace_id": self.find_uuid(title), "force": true});
+        self.ask_cmux(&["rpc", "workspace.close", &params.to_string()]);
+    }
+
+    fn find_group(&self, machine: &str) -> Option<Value> {
+        let cmux = self.read_cmux();
+        let mut groups = cmux["groups"].as_array().into_iter().flatten();
+        groups.find(|group| group["name"] == machine).cloned()
+    }
+
+    fn icon(&self, machine: &str) -> String {
+        self.find_group(machine)
+            .map(|group| text(&group["icon"]))
+            .unwrap_or_default()
+    }
+
+    /// The workspaces in the group of this machine, without its header.
+    fn rows(&self, machine: &str) -> Vec<Row> {
+        let Some(group) = self.find_group(machine) else {
+            return Vec::new();
+        };
+        let cmux = self.read_cmux();
+        let spaces = cmux["extra"].as_array().unwrap().iter();
+        spaces
+            .filter(|space| space["group"] == group["id"] && space["title"] != machine)
+            .map(|space| Row {
+                title: text(&space["title"]),
+                status: text(&space["status"]["herdr"]),
+                command: space["surfaces"]
+                    .as_object()
+                    .unwrap()
+                    .values()
+                    .find_map(|surface| surface["command"].as_str())
+                    .unwrap_or_default()
+                    .replace('\'', ""),
+            })
+            .collect()
+    }
+
+    fn titles(&self, machine: &str) -> Vec<String> {
+        self.rows(machine)
+            .into_iter()
+            .map(|row| row.title)
+            .collect()
+    }
+
+    #[track_caller]
+    fn wait_for_state(&self, machine: &str, icon: &str, status: &str) {
+        let is_shown = || {
+            let rows = self.rows(machine);
+            self.icon(machine) == icon
+                && !rows.is_empty()
+                && rows.iter().all(|row| row.status == status)
+        };
+        assert!(
+            wait_until(3 * SOON, is_shown),
+            "{machine} is not {status}: {} {:?}",
+            self.icon(machine),
+            self.rows(machine)
+        );
+    }
+
+    fn calls(&self) -> Vec<String> {
+        let log = fs::read_to_string(self.path("cmux.log")).unwrap_or_default();
+        log.lines().map(str::to_string).collect()
+    }
+
+    /// Calls that change something in cmux.
+    fn changes(&self) -> Vec<String> {
+        let reads = ["tree", "capabilities", "events", "ping", "--id-format"];
+        let is_read = |call: &String| {
+            reads.iter().any(|name| call.starts_with(name))
+                || call.starts_with("rpc workspace.group.list")
+                || call.starts_with("rpc debug.terminals")
+        };
+        self.calls()
+            .into_iter()
+            .filter(|call| !is_read(call))
+            .collect()
+    }
+
+    #[track_caller]
+    fn machines(&self, args: &[&str]) -> Output {
+        let output = self.run(&[&["machines"], args].concat());
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        output
+    }
+
+    #[track_caller]
+    fn refuse(&self, args: &[&str], reason: &str) {
+        let output = self.run(&[&["machines"], args].concat());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        assert!(error.contains(reason), "{args:?}: {error}");
+        assert_eq!(error.trim().lines().count(), 1, "{args:?}: {error}");
+    }
+
+    fn watch(&self) -> Running {
+        self.spawn(&["machines", "watch", "--interval", "0.5"])
+    }
+
+    /// Run what cmux runs in the tab of this workspace.
+    fn view(&self, machine: &str, title: &str) -> Viewer {
+        let cmux = self.read_cmux();
+        let group = self.find_group(machine).unwrap();
+        let spaces = cmux["extra"].as_array().unwrap();
+        let space = spaces
+            .iter()
+            .find(|space| space["group"] == group["id"] && space["title"] == title);
+        let surfaces = space.expect(title)["surfaces"].as_object().unwrap();
+        let line = text(&surfaces.values().next().unwrap()["command"]);
+        let (keyboard, terminal) = open_terminal();
+        let mut command = Command::new("/bin/sh");
+        // cmux starts it with an environment of its own.
+        command
+            .args(["-c", &line])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", self.temp.path())
+            .env("FAKE_SSH_ROOT", self.path("ssh"));
+        let child = spawn_in_terminal(&mut command, &terminal);
+        let mut output = keyboard.try_clone().unwrap();
+        std::thread::spawn(move || std::io::copy(&mut output, &mut std::io::sink()));
+        Viewer {
+            child,
+            keyboard,
+            _terminal: terminal,
+        }
+    }
+}
+
+struct Viewer {
+    child: Child,
+    keyboard: File,
+    _terminal: File,
+}
+
+impl Viewer {
+    fn type_text(&mut self, text: &str) {
+        self.keyboard.write_all(text.as_bytes()).unwrap();
+    }
+
+    fn is_running(&mut self) -> bool {
+        self.child.try_wait().unwrap().is_none()
+    }
+}
+
+impl Drop for Viewer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Everything that was typed into this Herdr server.
+fn typed(server: &FakeHerdr) -> String {
+    let requests = server.requests("pane.send_text");
+    requests
+        .iter()
+        .map(|params| text(&params["text"]))
+        .collect()
+}
+
+/// Wait until a viewer reads from this server again and takes keys.
+#[track_caller]
+fn wait_for_viewer(server: &FakeHerdr) {
+    let before = server.requests("pane.read").len();
+    assert!(
+        wait_until(4 * SOON, || server.requests("pane.read").len() > before + 2),
+        "the viewer does not read"
+    );
+    // After an outage it drops keys until nobody typed for a moment.
+    std::thread::sleep(Duration::from_secs(1));
+}
+
+#[test]
+fn each_machine_becomes_a_group_with_its_workspaces() {
+    let mut network = Network::start();
+    let alpha = network.add_with_server("alpha", &["api", "docs"]);
+    let _beta = network.add_with_server("beta", &["shop"]);
+    // The focused pane of its active tab, not the first pane.
+    let mut split = snapshot(&["api", "docs"]);
+    let mut second = split["panes"][0].clone();
+    second["pane_id"] = json!("w1:p2");
+    second["agent_status"] = json!("working");
+    split["panes"].as_array_mut().unwrap().push(second);
+    split["workspaces"][0]["active_tab_id"] = json!("w1:t1");
+    split["workspaces"][0]["agent_status"] = json!("working");
+    split["layouts"] =
+        json!([{"tab_id": "w1:t1", "workspace_id": "w1", "focused_pane_id": "w1:p2"}]);
+    alpha.set_snapshot(split);
+    network.change_cmux(|cmux| *cmux = json!({}));
+
+    let output = network.machines(&["open", "--all"]);
+    let shown = String::from_utf8_lossy(&output.stdout);
+    assert!(shown.contains("alpha: online"), "{shown}");
+    assert_eq!(network.titles("alpha"), ["api", "docs"]);
+    assert_eq!(network.titles("beta"), ["shop"]);
+    assert_eq!(network.titles(THIS_COMPUTER), ["home"]);
+    for machine in ["alpha", "beta", THIS_COMPUTER] {
+        assert_eq!(network.icon(machine), "server.rack");
+    }
+    let alpha_rows = network.rows("alpha");
+    assert!(alpha_rows[0]
+        .command
+        .ends_with("--machine id-alpha attach-pane w1:p2"));
+    assert!(alpha_rows[1]
+        .command
+        .ends_with("--machine id-alpha attach-pane w2:p1"));
+    let statuses: Vec<_> = alpha_rows.iter().map(|row| row.status.as_str()).collect();
+    assert_eq!(statuses, ["working", "idle"]);
+    assert!(network.rows("beta")[0]
+        .command
+        .ends_with("--machine id-beta attach-pane w1:p1"));
+
+    // Nothing is added a second time, and the person keeps looking where they were.
+    let before = network.read_cmux();
+    let count = network.changes().len();
+    network.machines(&["open", "--all"]);
+    assert_eq!(network.changes()[count..], [""; 0]);
+    assert_eq!(network.read_cmux(), before);
+    assert_eq!(before["selected"], Value::Null);
+    let methods = network.default.methods();
+    assert!(
+        methods.iter().all(|method| method == "session.snapshot"),
+        "{methods:?}"
+    );
+}
+
+#[test]
+fn a_watch_follows_herdr_and_leaves_alone_what_a_person_changed() {
+    let mut network = Network::start();
+    let alpha = network.add_with_server("alpha", &["api", "docs", "shop"]);
+    network.refuse(&["watch"], "machines open");
+    network.machines(&["open", "alpha"]);
+    let _watch = network.watch();
+
+    // New, renamed and busy.
+    let mut changed = snapshot(&["api-2", "docs", "shop", "blog"]);
+    changed["workspaces"][1]["agent_status"] = json!("blocked");
+    alpha.set_snapshot(changed.clone());
+    let follows = || network.titles("alpha") == ["api-2", "docs", "shop", "blog"];
+    assert!(wait_until(SOON, follows), "{:?}", network.rows("alpha"));
+    assert!(wait_until(SOON, || network.rows("alpha")[1].status == "blocked"));
+
+    // A name and a closed workspace of the person stay.
+    let params = json!({"workspace_id": network.find_uuid("docs"), "title": "my docs"});
+    network.ask_cmux(&["rpc", "workspace.rename", &params.to_string()]);
+    network.close_by_hand("shop");
+    changed["workspaces"][1]["label"] = json!("docs-2");
+    changed["workspaces"][3]["label"] = json!("blog-2");
+    alpha.set_snapshot(changed.clone());
+    let follows = || network.titles("alpha") == ["api-2", "my docs", "blog-2"];
+    assert!(wait_until(SOON, follows), "{:?}", network.rows("alpha"));
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(follows(), "{:?}", network.rows("alpha"));
+
+    // A tab that the person opened next to a viewer outlives the Herdr workspace.
+    let blog = network.find_uuid("blog-2");
+    network.ask_cmux(&["new-surface", "--workspace", &blog]);
+    for name in ["workspaces", "tabs", "panes"] {
+        let rows = changed[name].as_array_mut().unwrap();
+        rows.remove(3);
+        rows.remove(0);
+    }
+    alpha.set_snapshot(changed);
+    let follows = || network.titles("alpha") == ["my docs", "blog-2"];
+    assert!(wait_until(SOON, follows), "{:?}", network.rows("alpha"));
+    assert!(wait_until(SOON, || network.rows("alpha")[1]
+        .command
+        .is_empty()));
+
+    // An empty answer is no proof that everything was closed.
+    alpha.set_snapshot(json!({"workspaces": [], "tabs": [], "panes": [], "layouts": []}));
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(follows(), "{:?}", network.rows("alpha"));
+    alpha.set_snapshot(snapshot(&["api", "docs", "shop"]));
+    let is_back = || network.titles("alpha").contains(&"api".to_string());
+    assert!(wait_until(SOON, is_back), "{:?}", network.rows("alpha"));
+    assert!(!network.titles("alpha").contains(&"shop".to_string()));
+    network.machines(&["open", "alpha"]);
+    assert!(network.titles("alpha").contains(&"shop".to_string()));
+}
+
+#[test]
+fn a_viewer_moves_on_when_its_pane_is_closed() {
+    let mut network = Network::start();
+    let alpha = network.add_with_server("alpha", &["api"]);
+    network.machines(&["open", "alpha"]);
+    let _watch = network.watch();
+    let mut other = snapshot(&["api"]);
+    other["panes"][0]["pane_id"] = json!("w1:p7");
+    alpha.set_snapshot(other);
+    let has_moved = || {
+        network.rows("alpha")[0]
+            .command
+            .ends_with("attach-pane w1:p7")
+    };
+    assert!(wait_until(SOON, has_moved), "{:?}", network.rows("alpha"));
+    assert_eq!(network.titles("alpha"), ["api"]);
+    let created = |call: &&String| call.starts_with("rpc workspace.create");
+    assert_eq!(network.changes().iter().filter(created).count(), 1);
+}
+
+#[test]
+fn a_lost_machine_keeps_its_group_and_says_why() {
+    let mut network = Network::start();
+    let mut alpha = network.add_with_server("alpha", &["api", "docs"]);
+    let _beta = network.add_with_server("beta", &["shop"]);
+    network.machines(&["open", "alpha", "beta"]);
+    let _watch = network.watch();
+    // The viewers use the same ssh, and one of them may be the one that started it.
+    let mut viewer = network.view("alpha", "api");
+    wait_for_viewer(&alpha);
+    let kept = |cmux: Value| {
+        let spaces = cmux["extra"].as_array().unwrap().iter();
+        let names = spaces.map(|space| (space["workspace"].clone(), space["surfaces"].clone()));
+        names.collect::<Vec<_>>()
+    };
+    let before = kept(network.read_cmux());
+    for (mode, status) in [
+        ("offline", "offline"),
+        ("auth", "sign-in needed"),
+        ("frozen", "offline"),
+    ] {
+        network.set_mode("alpha", mode);
+        network.wait_for_state("alpha", "wifi.slash", status);
+        network.wait_for_state("beta", "server.rack", "idle");
+        network.set_mode("alpha", "online");
+        network.wait_for_state("alpha", "server.rack", "idle");
+    }
+    alpha.stop();
+    network.wait_for_state("alpha", "wifi.slash", "server stopped");
+    let socket = network.path("ssh/alpha/work/herdr.sock");
+    alpha = FakeHerdr::start(&socket, snapshot(&["api", "docs"]));
+    network.wait_for_state("alpha", "server.rack", "idle");
+    wait_for_viewer(&alpha);
+
+    network.saved[0]["enabled"] = json!(false);
+    network.save(&[]);
+    network.wait_for_state("alpha", "wifi.slash", "turned off");
+    assert_eq!(kept(network.read_cmux()), before);
+    assert!(viewer.is_running());
+}
+
+#[test]
+fn keys_typed_into_a_lost_machine_never_run() {
+    let mut network = Network::start();
+    let alpha = network.add_with_server("alpha", &["api"]);
+    let beta = network.add_with_server("beta", &["shop"]);
+    network.machines(&["open", "alpha", "beta"]);
+    let mut on_alpha = network.view("alpha", "api");
+    let mut on_beta = network.view("beta", "shop");
+    wait_for_viewer(&alpha);
+    wait_for_viewer(&beta);
+    on_alpha.type_text("one\r");
+    on_beta.type_text("two\r");
+    assert!(wait_until(SOON, || typed(&alpha) == "one\r"));
+    assert!(wait_until(SOON, || typed(&beta) == "two\r"));
+
+    // The link freezes in the middle of typing, holds what it got, and thaws
+    // before ssh gives up.
+    network.set_mode("alpha", "frozen");
+    for _ in 0..20 {
+        on_alpha.type_text("rm -rf x\r");
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    network.set_mode("alpha", "online");
+    wait_for_viewer(&alpha);
+    assert_eq!(typed(&alpha), "one\r");
+
+    // The link breaks off, and everybody needs a new ssh.
+    let links = network.links().len();
+    network.set_mode("alpha", "offline");
+    let count = || network.links().iter().filter(|pid| is_running(pid)).count();
+    assert!(wait_until(SOON, || count() == 1));
+    for _ in 0..20 {
+        on_alpha.type_text("rm -rf y\r");
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    network.set_mode("alpha", "online");
+    wait_for_viewer(&alpha);
+    assert!(network.links().len() > links);
+    on_alpha.type_text("three\r");
+    assert!(wait_until(SOON, || typed(&alpha).ends_with("three\r")));
+    assert_eq!(typed(&alpha), "one\rthree\r");
+
+    // The other machine has the same pane ids and never lost anything.
+    assert_eq!(typed(&beta), "two\r");
+    network.assert_local_server_untouched();
+}
+
+#[test]
+fn a_machine_that_is_away_can_be_opened_and_fills_up_later() {
+    let mut network = Network::start();
+    let _alpha = network.add_with_server("alpha", &["api"]);
+    network.set_mode("alpha", "auth");
+    let output = network.run(&["machines", "open", "alpha"]);
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(said.contains("alpha: sign-in needed"), "{output:?}");
+    assert_eq!(network.icon("alpha"), "wifi.slash");
+    assert_eq!(network.titles("alpha"), [""; 0]);
+    let _watch = network.watch();
+    network.set_mode("alpha", "online");
+    network.wait_for_state("alpha", "server.rack", "idle");
+    assert_eq!(network.titles("alpha"), ["api"]);
+}
+
+#[test]
+fn a_cmux_without_group_identities_is_left_alone() {
+    for lack in ["layout", "method"] {
+        let mut network = Network::start();
+        let _alpha = network.add_with_server("alpha", &["api"]);
+        network.change_cmux(|cmux| {
+            *cmux = match lack {
+                "layout" => json!({"old": true}),
+                _ => json!({"fail": ["workspace.group.create"]}),
+            }
+        });
+        for args in [&["open", "--all"][..], &["open", "alpha"], &["watch"]] {
+            network.refuse(args, "0.64.23");
+        }
+        assert_eq!(network.changes(), [""; 0], "{lack}");
+        assert_eq!(network.ssh_calls(), [Value::Null; 0]);
+        assert!(!network.path("state/cmux-herdr/machines.json").exists());
+    }
+}
+
+#[test]
+fn names_that_are_not_certain_are_refused_before_anything_is_created() {
+    let mut network = Network::start();
+    let _alpha = network.add_with_server("alpha", &["api"]);
+    let mut twins = [
+        network::machine("twin", "one"),
+        network::machine("twin", "two"),
+    ];
+    twins[1]["id"] = json!("id-other");
+    let mut off = network::machine("off", "off");
+    off["enabled"] = json!(false);
+    network.save(&twins);
+    network.save(&[off]);
+    network.refuse(&["open", "alpha", "nowhere"], "unknown machine");
+    network.refuse(&["open", "alpha", "twin"], "ambiguous");
+    network.refuse(&["open", "alpha", "off"], "turned off");
+    network.refuse(&["open"], "--all");
+    network.refuse(&["close"], "--all");
+    network.refuse(&["close", "alpha"], "not open");
+    assert_eq!(network.changes(), [""; 0]);
+}
+
+#[test]
+fn close_removes_only_what_the_plugin_made() {
+    let mut network = Network::start();
+    let _alpha = network.add_with_server("alpha", &["api", "docs", "shop"]);
+    let _beta = network.add_with_server("beta", &["web"]);
+    network.machines(&["open", "--all"]);
+    let watch = network.watch();
+    // The person opened a tab in one workspace and pinned another one.
+    network.ask_cmux(&["new-surface", "--workspace", &network.find_uuid("docs")]);
+    network.change_cmux(|cmux| {
+        let spaces = cmux["extra"].as_array_mut().unwrap();
+        let shop = spaces.iter_mut().find(|space| space["title"] == "shop");
+        shop.unwrap()["pinned"] = json!(true);
+    });
+    // Also while the machine is away.
+    network.set_mode("alpha", "offline");
+    network.wait_for_state("alpha", "wifi.slash", "offline");
+    let output = network.machines(&["close", "alpha"]);
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(said.contains("shop") && said.contains("docs"), "{said}");
+    assert_eq!(network.titles("alpha"), ["docs", "shop"]);
+    assert!(network.rows("alpha")[0].command.is_empty());
+    // The watch does not bring it back.
+    network.set_mode("alpha", "online");
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(network.titles("alpha"), ["docs", "shop"]);
+    assert_eq!(network.titles("beta"), ["web"]);
+    drop(watch);
+
+    network.machines(&["close", "--all"]);
+    assert_eq!(network.find_group("beta"), None);
+    assert_eq!(network.find_group(THIS_COMPUTER), None);
+    let cmux = network.read_cmux();
+    let left = cmux["extra"].as_array().unwrap();
+    assert_eq!(left.len(), 3, "{left:#?}");
+    assert!(cmux["surfaces"]["surface:1"].is_object());
+}
+
+#[test]
+fn go_shows_the_workspace_of_the_named_machine() {
+    let mut network = Network::start();
+    let _alpha = network.add_with_server("alpha", &["api", "twin", "twin"]);
+    let _beta = network.add_with_server("beta", &["api-b"]);
+    network.refuse(&["go", "alpha", "api"], "not open");
+    network.machines(&["open", "--all"]);
+    for (machine, workspace, title) in [
+        ("beta", "w1", "api-b"),
+        ("alpha", "w1", "api"),
+        ("id-beta", "api-b", "api-b"),
+        ("alpha", "api", "api"),
+    ] {
+        network.machines(&["go", machine, workspace]);
+        assert_eq!(network.read_cmux()["selected"], network.find_uuid(title));
+    }
+    network.refuse(&["go", "alpha", "twin"], "ambiguous");
+    network.refuse(&["go", "alpha", "shop"], "no workspace");
+    network.refuse(&["go", "gamma", "api"], "not open");
+    network.close_by_hand("api");
+    network.refuse(&["go", "alpha", "api"], "closed");
+}
+
+#[test]
+fn viewers_return_after_a_restart_of_cmux() {
+    let mut network = Network::start();
+    let _alpha = network.add_with_server("alpha", &["api", "docs"]);
+    network.machines(&["open", "alpha"]);
+    let before = network.rows("alpha");
+    let mut watch = network.watch();
+    network.wait_for_state("alpha", "server.rack", "idle");
+    network.change_cmux(|cmux| cmux["down"] = json!(true));
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(watch.0.try_wait().unwrap().is_none());
+    network.change_cmux(|cmux| cmux["down"] = json!(false));
+    network.ask_cmux(&["fake-restart"]);
+    assert!(network
+        .rows("alpha")
+        .iter()
+        .all(|row| row.command.is_empty()));
+    let is_back = || network.rows("alpha") == before;
+    assert!(wait_until(2 * SOON, is_back), "{:?}", network.rows("alpha"));
+    let created = |call: &&String| call.starts_with("rpc workspace.create");
+    assert_eq!(network.changes().iter().filter(created).count(), 2);
+
+    // A program that a person started there is theirs.
+    network.ask_cmux(&["fake-restart"]);
+    network.change_cmux(|cmux| {
+        for space in cmux["extra"].as_array_mut().unwrap() {
+            for surface in space["surfaces"].as_object_mut().unwrap().values_mut() {
+                // No process of this id has a terminal, so cmux cannot say it is free.
+                surface["ready"] = json!(true);
+            }
+        }
+    });
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(network
+        .rows("alpha")
+        .iter()
+        .all(|row| row.command.is_empty()));
+}
+
+/// Both servers have a pane w1:p1, and both viewers could stand in one workspace.
+#[test]
+fn a_plain_mirror_does_not_take_the_viewer_of_a_machine() {
+    let mut network = Network::start();
+    let _alpha = network.add_with_server("alpha", &["api"]);
+    network.machines(&["open", "alpha"]);
+    let before = network.rows("alpha");
+    let workspace = network.find_uuid("api");
+    let mut mirror = network.plugin(&["mirror", "--all", "--workspace", &workspace]);
+    let socket = network.path("config/herdr/herdr.sock");
+    let output = mirror.env("HERDR_SOCKET_PATH", socket).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let shown = network.read_cmux()["extra"].to_string();
+    assert!(
+        shown.contains(&before[0].command.replace('"', "\\\""))
+            || network.rows("alpha")[0] == before[0]
+    );
+    assert_eq!(shown.matches("attach-pane").count(), 2, "{shown}");
+    // And the watch of the machines leaves the local viewer alone.
+    network.machines(&["close", "alpha"]);
+    let shown = network.read_cmux()["extra"].to_string();
+    assert_eq!(shown.matches("attach-pane").count(), 1, "{shown}");
+    assert!(!shown.contains("--machine"), "{shown}");
+}
+
+/// The reason reaches every process, not only the one that started the ssh.
+#[test]
+fn a_killed_ssh_is_replaced_for_everybody() {
+    let mut network = Network::start();
+    let alpha = network.add_with_server("alpha", &["api"]);
+    network.machines(&["open", "alpha"]);
+    let _viewer = network.view("alpha", "api");
+    wait_for_viewer(&alpha);
+    let _watch = network.watch();
+    network.wait_for_state("alpha", "server.rack", "idle");
+    let links = network.links();
+    kill_process(*links.last().unwrap(), Signal::KILL).unwrap();
+    assert!(wait_until(SOON, || network.links().len() > links.len()));
+    wait_for_viewer(&alpha);
+    network.wait_for_state("alpha", "server.rack", "idle");
+}

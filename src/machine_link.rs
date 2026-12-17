@@ -4,7 +4,8 @@
 //! only on the machine, so it stays the same after a reconnect and for every
 //! command. The first process starts the ssh and locks the directory with it. Others
 //! use its sockets. The ssh ends with the last of them, and when it breaks off, one
-//! of them starts the next.
+//! of them starts the next. Why there is no connection is in a file next to the
+//! sockets, so every process can say it.
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -30,10 +31,14 @@ const PING_LIMIT: Duration = Duration::from_secs(2);
 const FIRST_PAUSE: Duration = Duration::from_secs(1);
 const LONGEST_PAUSE: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(50);
+/// Somebody tries again before that, so an older reason is from another day.
+const REASON_LIMIT: Duration = Duration::from_secs(45);
 
 /// `herdr terminal attach` looks for the second one next to the first.
 const API_SOCKET: &str = "herdr.sock";
 const CLIENT_SOCKET: &str = "herdr-client.sock";
+/// Why there is no connection now. Gone while there is one.
+const FAILURE: &str = "failure";
 /// macOS takes 103 bytes, Linux 107.
 const LONGEST_SOCKET_PATH: usize = 103;
 
@@ -51,21 +56,40 @@ pub struct MachineLink {
 impl MachineLink {
     /// Connect, and return once the Herdr server there answers.
     pub fn open(machine: &Machine) -> Result<Self, MachineFailure> {
-        let offline = |reason| MachineFailure::new(MachineState::Offline, reason);
-        if let Some(flaw) = machine.find_flaw() {
-            return Err(offline(flaw));
-        }
-        let route = Route {
-            machine: machine.clone(),
-            directory: create_directory(machine).map_err(offline)?,
-            stop: Arc::new(AtomicBool::new(false)),
-        };
+        let route = Route::new(machine)?;
         let hold = route.join()?;
-        Ok(Self {
+        Ok(Self::hold(route, Some(hold)))
+    }
+
+    /// Connect in the background, also when the machine is away now.
+    pub fn start(machine: &Machine) -> Result<Self, MachineFailure> {
+        Ok(Self::hold(Route::new(machine)?, None))
+    }
+
+    fn hold(route: Route, hold: Option<Hold>) -> Self {
+        Self {
             socket: route.directory.join(API_SOCKET),
             stop: Arc::clone(&route.stop),
             keeper: Some(thread::spawn(move || route.keep(hold))),
-        })
+        }
+    }
+
+    /// Why Herdr gave no answer through this link just now.
+    pub fn explain_failure(&self) -> MachineFailure {
+        let directory = self.socket.parent().expect("a socket in a directory");
+        let mut closed = 0;
+        while closed < 3 && matches!(ask_herdr(directory), Answer::Closed) {
+            closed += 1;
+            thread::sleep(2 * POLL);
+        }
+        // Whoever has the ssh sees a moment later that it ended.
+        thread::sleep(4 * POLL);
+        read_failure(directory)
+            .map(|(failure, _)| failure)
+            .or_else(|| check_answers(closed).err())
+            .unwrap_or_else(|| {
+                MachineFailure::new(MachineState::Offline, "the connection does not answer")
+            })
     }
 
     pub fn socket(&self) -> &Path {
@@ -95,6 +119,18 @@ struct Route {
 }
 
 impl Route {
+    fn new(machine: &Machine) -> Result<Self, MachineFailure> {
+        let offline = |reason| MachineFailure::new(MachineState::Offline, reason);
+        if let Some(flaw) = machine.find_flaw() {
+            return Err(offline(flaw));
+        }
+        Ok(Self {
+            machine: machine.clone(),
+            directory: create_directory(machine).map_err(offline)?,
+            stop: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
     /// Use the ssh that another process started, or else start one.
     fn join(&self) -> Result<Hold, MachineFailure> {
         let deadline = Instant::now() + CONNECT_LIMIT;
@@ -124,6 +160,24 @@ impl Route {
     /// Start the ssh of this machine. The lock goes with it: it is free only when
     /// the old ssh and its sockets are gone.
     fn connect(&self, lock: File, deadline: Instant) -> Result<GuardedSsh, MachineFailure> {
+        let result = self.try_to_connect(lock, deadline);
+        match &result {
+            Ok(_) => {
+                let _ = fs::remove_file(self.directory.join(FAILURE));
+            }
+            Err(failure) => self.note_failure(failure),
+        }
+        result
+    }
+
+    fn note_failure(&self, failure: &MachineFailure) {
+        if !self.stop.load(Ordering::Relaxed) {
+            let path = self.directory.join(FAILURE);
+            let _ = crate::handoff::atomic_write(&path, &json!(failure));
+        }
+    }
+
+    fn try_to_connect(&self, lock: File, deadline: Instant) -> Result<GuardedSsh, MachineFailure> {
         let remote = self.find_remote_socket(deadline)?;
         let mut options = vec!["-N".to_string()];
         for option in [
@@ -239,9 +293,9 @@ impl Route {
     }
 
     /// Connect again after every loss, with growing pauses.
-    fn keep(&self, hold: Hold) {
-        let mut hold = Some(hold);
+    fn keep(&self, mut hold: Option<Hold>) {
         let mut pause = FIRST_PAUSE;
+        let mut waited = FIRST_PAUSE;
         let mut connected = Instant::now();
         while !self.stop.load(Ordering::Relaxed) {
             if let Some(Hold::Started(ssh)) = hold.as_mut() {
@@ -249,6 +303,7 @@ impl Route {
                     self.pause(2 * POLL);
                     continue;
                 }
+                self.note_failure(&explain_ssh(&ssh.read_errors()));
                 hold = None;
                 if connected.elapsed() > LONGEST_PAUSE {
                     pause = FIRST_PAUSE;
@@ -261,13 +316,17 @@ impl Route {
                     continue;
                 };
                 hold = None;
-                if let Ok(ssh) = self.connect(lock, Instant::now() + CONNECT_LIMIT) {
+                // Many viewers of one machine try no more often than one of them.
+                if read_failure(&self.directory).is_some_and(|(_, age)| age < waited) {
+                    drop(lock);
+                } else if let Ok(ssh) = self.connect(lock, Instant::now() + CONNECT_LIMIT) {
                     hold = Some(Hold::Started(ssh));
                     connected = Instant::now();
                     continue;
                 }
             }
             self.pause(pause);
+            waited = pause;
             pause = (2 * pause).min(LONGEST_PAUSE);
         }
     }
@@ -306,6 +365,15 @@ enum Answer {
     /// ssh took the connection, but no server is behind it.
     Closed,
     Nothing,
+}
+
+/// The last reason and how long ago it was.
+fn read_failure(directory: &Path) -> Option<(MachineFailure, Duration)> {
+    let path = directory.join(FAILURE);
+    let age = fs::metadata(&path).ok()?.modified().ok()?.elapsed();
+    let age = age.unwrap_or_default();
+    let failure = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+    (age < REASON_LIMIT).then_some((failure, age))
 }
 
 fn ask_herdr(directory: &Path) -> Answer {

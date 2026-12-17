@@ -13,7 +13,9 @@ the real app does for up to some 100 ms. "down": true plays a closed app.
 false says that it never started a process, "screen" is the text in it,
 "initial" and "resume" are what cmux itself starts there. "fail_times" counts how
 often a command still times out, "sleep" holds one up for some seconds, "late" is
-the time before which only the host tab is back. "other" is a second workspace.
+the time before which only the host tab is back. "other" is a second workspace,
+"extra" are those made over rpc, "groups" their groups, "selected" is the last one
+that a program selected.
 Only tests call "fake-restart": the app ends and comes back with its session, like
 the real one after a quit.
 """
@@ -51,6 +53,9 @@ def new_state():
         "status": {},
         "boot": 0,
         "uuids": {},
+        "extra": [],
+        "groups": [],
+        "selected": None,
     }
 
 
@@ -63,7 +68,7 @@ def uuid(ref):
     if ref in UUIDS:
         return UUIDS[ref]
     kind, number = ref.split(":")
-    prefix = {"window": "0", "workspace": "1", "pane": "2", "surface": "3"}[kind]
+    prefix = {"window": "0", "workspace": "1", "pane": "2", "surface": "3", "workspace_group": "4"}[kind]
     return "%s0000000-0000-4000-8%03d-%012d" % (prefix, BOOT, int(number))
 
 
@@ -79,6 +84,20 @@ def restart(state):
     def rename(node):
         return new[node] if isinstance(node, str) else dict(node, children=[rename(child) for child in node["children"]])
 
+    for space in state["extra"]:
+        later = {ref: "%s:%d" % (ref.split(":")[0], int(ref.split(":")[1]) + 1000)
+                 for ref in [space["workspace"], *space["surfaces"], *space["panes"]]}
+        uuids.update({new: uuid(old) for old, new in later.items() if not old.startswith("pane")})
+        space.update(
+            workspace=later[space["workspace"]],
+            focused=later[space["focused"]],
+            tree=later[space["tree"]],
+            status={},
+            panes={later[ref]: {"surfaces": [later[x] for x in pane["surfaces"]], "selected": later[pane["selected"]]}
+                   for ref, pane in space["panes"].items()},
+            surfaces={later[ref]: {"title": surface["title"], "command": None, "ready": False}
+                      for ref, surface in space["surfaces"].items()},
+        )
     state.update(
         boot=state["boot"] + 1,
         uuids=uuids,
@@ -303,8 +322,13 @@ class Cmux:
             ]
             return dict(both("workspace", s["workspace"]), surfaces=surfaces)
         if command == "tree":
-            self.options(args, ["--workspace", "--window"], ["--all"])
-            return {"active": self.focus_path(), "caller": None, "windows": [{"id": uuid("window:1"), "ref": "window:1", "workspaces": [self.workspace_node()]}]}
+            opts, _ = self.options(args, ["--workspace", "--window"], ["--all"])
+            active, nodes = self.focus_path(), [self.workspace_node()]
+            for space in self.state["extra"] if "--all" in opts else []:
+                swap(self.state, space)
+                nodes.append(self.workspace_node())
+                swap(self.state, space)
+            return {"active": active, "caller": None, "windows": [{"id": uuid("window:1"), "ref": "window:1", "workspaces": nodes}]}
         if command == "list-panes":
             self.options(args, ["--workspace"])
             frames = self.frames(self.visible_tree("list-panes"))
@@ -327,15 +351,18 @@ class Cmux:
                 params = json.loads(" ".join(args[1:]) or "{}")
             except ValueError as error:
                 raise CmuxError("rpc params must be valid JSON: %s" % error)
+            if args[0] in GROUP_METHODS and args[0] not in s.get("fail", []):
+                return self.run_group_method(args[0], params)
             if args[0] in s.get("fail", []) or args[0] not in ("pane.resize", "debug.terminals", "agent.resolve_delivery_target", "surface.read_text"):
                 raise CmuxError("method_not_found: Unknown method")
             if args[0] == "pane.resize":
                 return self.resize(params)
             if args[0] == "debug.terminals":
                 return {"terminals": [
-                    dict(both("surface", ref), **both("workspace", s["workspace"]), tty=surface.get("tty"),
+                    dict(both("surface", ref), **both("workspace", space["workspace"]), tty=surface.get("tty"),
                          runtime_surface_ready=surface.get("ready", True), tmux_start_command=surface["command"])
-                    for ref, surface in s["surfaces"].items()
+                    for space in [s, *s["extra"]]
+                    for ref, surface in space["surfaces"].items()
                 ]}
             if args[0] == "surface.read_text":
                 surface = self.resolve("surface", params["surface_id"])
@@ -346,6 +373,8 @@ class Cmux:
             if not found:
                 raise CmuxError("not_found: No live delivery target")
             return dict(both("surface", found[0]), **both("workspace", s["workspace"]), source="pid")
+        if command == "capabilities":
+            return {"protocol": "cmux-socket", "version": 2, "methods": sorted(set(GROUP_METHODS) - set(s.get("fail", [])))}
         if command == "ping":
             return "PONG"
         if command == "events":
@@ -371,6 +400,89 @@ class Cmux:
             self.options(args, ["--workspace", "--level", "--source", "--label"])
             return None
         raise AssertionError(command)
+
+    # --- workspaces and their groups, as of 0.64.23 ---
+    def run_group_method(self, method, params):
+        s = self.state
+        unknown = set(params) - GROUP_METHODS[method]
+        if unknown:
+            raise CmuxError("fake: %s would ignore %s" % (method, sorted(unknown)))
+        if params.get("window_id", uuid("window:1")) != uuid("window:1"):
+            raise CmuxError("unavailable: TabManager not available")
+        if method == "workspace.group.list":
+            return {"window_id": uuid("window:1"), "groups": [self.group_node(group) for group in s["groups"]]}
+        if method == "workspace.group.create":
+            for group in s["groups"]:
+                if group["external_id"] == params["external_id"]:
+                    return {"group": self.group_node(group), "created": False}
+            ref = "workspace_group:%d" % s["next"]
+            anchor = self.add_space(params["name"], uuid(ref))
+            s["groups"].append({"id": uuid(ref), "external_id": params["external_id"], "name": params["name"], "icon": None,
+                                "anchor": uuid(anchor["workspace"]), "pinned": False})
+            return {"group": self.group_node(s["groups"][-1]), "created": True}
+        if method.startswith("workspace.group."):
+            group = next((g for g in s["groups"] if g["id"] == params["group_id"]), None)
+            if not group:
+                raise CmuxError("not_found: Group not found")
+            if method == "workspace.group.set_icon":
+                group["icon"] = params["symbol"]
+                return {"group_id": group["id"], "icon_symbol": group["icon"]}
+            if not params.get("remove_generated_anchor"):
+                raise CmuxError("fake: this would leave the header workspace behind")
+            if len(self.members(group["id"])) > 1:
+                raise CmuxError("invalid_state: Generated-anchor cleanup requires an anchor-only group")
+            self.remove_group(group)
+            return {"group_id": group["id"], "operation": "dissolved", "kept_workspace_count": 0, "removed_anchor_workspace_id": group["anchor"]}
+        if method == "workspace.create":
+            if params.get("focus") is not False:
+                raise CmuxError("fake: this would take the focus")
+            if not any(group["id"] == params["group_id"] for group in s["groups"]):
+                raise CmuxError("not_found: Group not found")
+            space = self.add_space(params["title"], params["group_id"])
+            surface = next(iter(space["surfaces"]))
+            return dict(both("workspace", space["workspace"]), **both("surface", surface), group_id=space["group"], window_id=uuid("window:1"))
+        known = {uuid(space["workspace"]): space for space in [s, *s["extra"]]}
+        space = known.get(params["workspace_id"])
+        if not space:
+            raise CmuxError("not_found: Workspace not found")
+        if method == "workspace.select":
+            s["selected"] = params["workspace_id"]
+        elif method == "workspace.rename":
+            space["title"] = params["title"]
+        else:
+            if space.get("pinned"):
+                raise CmuxError("protected: Pinned workspace")
+            if any(surface["command"] for surface in space["surfaces"].values()) and not params.get("force"):
+                raise CmuxError("confirmation_required: Workspace has a running process; retry with --force")
+            s["extra"].remove(space)
+            # cmux takes the untouched header away with the last member.
+            group = next((g for g in s["groups"] if g["id"] == space["group"]), None)
+            if group and self.members(group["id"]) == [group["anchor"]]:
+                self.remove_group(group)
+        return {"workspace_id": params["workspace_id"], "window_id": uuid("window:1")}
+
+    def add_space(self, title, group):
+        s = self.state
+        number = s["next"]
+        s["next"] += 1
+        surface, pane = "surface:%d" % number, "pane:%d" % number
+        space = {"workspace": "workspace:%d" % (number + 100), "index": number + 100, "title": title, "group": group, "status": {},
+                 "surfaces": {surface: {"title": "Terminal", "command": None}},
+                 "panes": {pane: {"surfaces": [surface], "selected": surface}}, "tree": pane, "focused": surface}
+        s["extra"].append(space)
+        return space
+
+    def members(self, group):
+        return [uuid(space["workspace"]) for space in self.state["extra"] if space["group"] == group]
+
+    def remove_group(self, group):
+        self.state["groups"].remove(group)
+        self.state["extra"] = [space for space in self.state["extra"] if uuid(space["workspace"]) != group["anchor"]]
+
+    def group_node(self, group):
+        return {"id": group["id"], "name": group["name"], "external_id": group["external_id"], "icon_symbol": group["icon"],
+                "anchor_workspace_id": group["anchor"], "anchor_workspace_is_generated": True, "is_pinned": group["pinned"],
+                "member_workspace_ids": self.members(group["id"])}
 
     def is_back(self, surface):
         return time.time() >= self.state.get("late", 0) or surface == next(iter(self.state["surfaces"]))
@@ -399,7 +511,7 @@ class Cmux:
 
     def workspace_node(self):
         s = self.state
-        node = {"id": uuid(s["workspace"]), "ref": s["workspace"], "title": "test"}
+        node = {"id": uuid(s["workspace"]), "ref": s["workspace"], "title": s.get("title", "test")}
         if not s["old"]:
             node["layout"] = None if s.get("dock") else self.layout(self.visible_tree("tree"))
         node["panes"] = [
@@ -445,11 +557,23 @@ class Cmux:
         return dict(both("pane", pane), old_divider_position=old, new_divider_position=split["split"])
 
 
-def swap(state):
-    """Put the second workspace in the place of the first one."""
-    other = state["other"]
-    for key in ("workspace", "index", "surfaces", "panes", "tree", "focused"):
-        state[key], other[key] = other[key], state.get(key, 0)
+GROUP_METHODS = {
+    "workspace.group.list": {"window_id"},
+    "workspace.group.create": {"name", "external_id", "window_id"},
+    "workspace.group.set_icon": {"group_id", "symbol"},
+    "workspace.group.ungroup": {"group_id", "remove_generated_anchor"},
+    "workspace.create": {"title", "group_id", "group_placement", "focus", "eager_load_terminal"},
+    "workspace.select": {"workspace_id"},
+    "workspace.rename": {"workspace_id", "title"},
+    "workspace.close": {"workspace_id", "force"},
+}
+
+
+def swap(state, other):
+    """Put another workspace in the place of the first one, or back."""
+    own = [key for key in ("title", "status", "group") if key in other]
+    for key in ["workspace", "index", "surfaces", "panes", "tree", "focused", *own]:
+        state[key], other[key] = other[key], state.get(key, {"title": "test"}.get(key, 0))
 
 
 def main(argv):
@@ -489,7 +613,7 @@ def main(argv):
             command = "events of a later version"
         known = {"tree", "identify", "close-surface", "log", "set-status", "clear-status", "list-status",
                  "set-progress", "clear-progress", "reorder-surface", "focus-panel", "resize-pane",
-                 "list-panes", "list-panels", "rpc", "ping", "events", "fake-restart"} | set(HELP)
+                 "list-panes", "list-panels", "rpc", "ping", "capabilities", "events", "fake-restart"} | set(HELP)
         if command not in known:
             raise CmuxError("Unknown command '%s'. Run 'cmux --help' for the full command list." % command, 2)
         if "--help" in args:
@@ -499,19 +623,19 @@ def main(argv):
             raise CmuxError("Failed to connect to socket at /tmp/cmux.sock (Connection refused, errno 61)")
         is_late = state.get("fail_times", {}).get(command, 0) > 0 and "FAKE_CMUX_NEVER_LATE" not in os.environ
         wanted = args[args.index("--workspace") + 1] if "--workspace" in args else None
-        other = state.get("other")
-        is_other = other and wanted in (other["workspace"], uuid(other["workspace"]), str(other["index"]))
+        spaces = ([state["other"]] if state.get("other") else []) + state["extra"]
+        other = next((space for space in spaces if wanted in (space["workspace"], uuid(space["workspace"]), str(space["index"]))), None)
         if is_late:
             state["fail_times"][command] -= 1
             result = None
         elif command == "fake-restart":
             result = restart(state)
         else:
-            if is_other:
-                swap(state)
+            if other:
+                swap(state, other)
             result = Cmux(state).run(command, args[1:])
-            if is_other:
-                swap(state)
+            if other:
+                swap(state, other)
         with open(path + ".new", "w") as file:
             json.dump(state, file, indent=1)
         os.replace(path + ".new", path)

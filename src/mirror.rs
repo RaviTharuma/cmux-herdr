@@ -48,6 +48,9 @@ const FIRST_RETRY: Duration = Duration::from_millis(250);
 const LAST_RETRY: Duration = Duration::from_secs(5);
 /// After a pause this long, the user has stopped the typing that went nowhere.
 const KEY_PAUSE: Duration = Duration::from_millis(300);
+/// What was typed while Herdr took longer for one answer was typed blind.
+const LATE_ANSWER: Duration = Duration::from_secs(2);
+const LATE_NOTICE: &str = "! Herdr answered late. What was typed meanwhile was not sent.\n";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MirrorError(pub String);
@@ -1307,7 +1310,7 @@ fn create_terminal_with<R: CmuxRunner>(
     }))
 }
 
-fn launch_surface_with<R: CmuxRunner>(
+pub(crate) fn launch_surface_with<R: CmuxRunner>(
     runner: &mut R,
     surface: &str,
     name: &str,
@@ -3374,9 +3377,16 @@ pub fn attach_pane_loop(
         if !text.is_empty() {
             // Herdr restarts faster than this loop turns, and gives the id of a
             // lost pane to another one.
-            match find_terminal(socket, pane_id) {
-                Ok(Some(found)) if found == terminal_id => {}
+            let asked = std::time::Instant::now();
+            let found = find_terminal(socket, pane_id);
+            let is_late = asked.elapsed() >= LATE_ANSWER;
+            match found {
+                Ok(Some(found)) if found == terminal_id && !is_late => {}
                 found => {
+                    if is_late {
+                        notice = LATE_NOTICE.to_string();
+                        last = None;
+                    }
                     typed.clear();
                     if found.is_ok() && !discard_typed_bytes().map_err(failed)? {
                         return Ok(0);
@@ -3404,6 +3414,7 @@ pub fn attach_pane_loop(
                 last = None;
             }
         }
+        let asked = std::time::Instant::now();
         answer = match read_pane_text(socket, pane_id, lines, ansi) {
             Ok(text) => Ok(Some(PaneView {
                 terminal_id: terminal_id.clone(),
@@ -3414,6 +3425,14 @@ pub fn attach_pane_loop(
             }
             Err(error) => Err(error.message),
         };
+        if reads_keys && answer.is_ok() && asked.elapsed() >= LATE_ANSWER {
+            typed.clear();
+            if !discard_typed_bytes().map_err(failed)? {
+                return Ok(0);
+            }
+            notice = LATE_NOTICE.to_string();
+            last = None;
+        }
     }
 }
 

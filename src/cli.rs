@@ -73,6 +73,17 @@ fn bool_opt(name: &'static str) -> Arg {
 fn direction_arg(name: &'static str) -> Arg {
     Arg::new(name).value_parser(["right", "left", "up", "down"])
 }
+fn machine_names(command: Command) -> Command {
+    command
+        .arg(
+            str_arg("names")
+                .value_name("NAME")
+                .num_args(0..)
+                .conflicts_with("all")
+                .help("Name or id of a machine in Herdr; this computer is \"This Mac\" on a Mac, else \"This computer\""),
+        )
+        .arg(bool_opt("all").help("This computer and every machine that is turned on in Herdr"))
+}
 fn timeout_args(command: Command) -> Command {
     command
         .arg(opt("timeout").value_parser(clap::value_parser!(i64)))
@@ -530,8 +541,35 @@ pub fn build_parser() -> Command {
         .arg_required_else_help(true)
         .subcommands([update_install, update_uninstall, update_run, update_status]);
     let machines = Command::new("machines")
-        .about("List this computer and the machines saved in Herdr, with state and workspaces")
-        .arg(json_flag());
+        .about("List this computer and the machines saved in Herdr, with state and workspaces, or show them in cmux")
+        .arg(json_flag())
+        .args_conflicts_with_subcommands(true)
+        .subcommands([
+            machine_names(Command::new("open").about(
+                "Show each machine as a group of cmux workspaces, one for each Herdr workspace",
+            )),
+            Command::new("watch")
+                .about("Keep the opened machines current until it is stopped")
+                .arg(
+                    opt("interval")
+                        .value_name("SECONDS")
+                        .value_parser(clap::value_parser!(f64))
+                        .default_value("3"),
+                ),
+            machine_names(
+                Command::new("close")
+                    .about("Remove machines from cmux; only what the plugin made. Herdr goes on"),
+            ),
+            Command::new("go")
+                .about("Show one workspace of an opened machine")
+                .arg(str_arg("machine_name").value_name("MACHINE").required(true))
+                .arg(
+                    str_arg("workspace")
+                        .value_name("WORKSPACE")
+                        .required(true)
+                        .help("Its title or its id in Herdr"),
+                ),
+        ]);
 
     Command::new("cmux-herdr")
         .about("cmux plugin for Herdr — project Herdr into cmux chrome the way cmux ssh-tmux projects remote tmux (status pills, tab/pane mirror, sessions/attach/detach/restore).")
@@ -807,9 +845,35 @@ fn dispatch(name: &str, m: &ArgMatches) -> i32 {
             crate::sidebar::main(&args)
         }
         "update-service" => cmd_update_service(m),
-        "machines" => crate::machine_list::print_machines(b(m, "json")),
+        "machines" => cmd_machines(m),
         _ => unreachable!("clap produced an unregistered subcommand: {name}"),
     }
+}
+
+fn cmd_machines(m: &ArgMatches) -> i32 {
+    use crate::{machine_commands, machine_watch};
+    let Some((name, m)) = m.subcommand() else {
+        return crate::machine_list::print_machines(b(m, "json"));
+    };
+    let result = match name {
+        "open" => match machine_commands::open_machines(&strings(m, "names"), b(m, "all")) {
+            Ok(false) => return 1,
+            result => result.map(|_| ()),
+        },
+        "close" => machine_commands::close_machines(&strings(m, "names"), b(m, "all")),
+        "go" => {
+            let text = |key: &str| s(m, key).unwrap_or_default();
+            machine_commands::go_to_workspace(text("machine_name"), text("workspace"))
+        }
+        "watch" => {
+            install_watch_signals();
+            let seconds = m.get_one::<f64>("interval").copied().unwrap_or(3.0);
+            let interval = Duration::from_secs_f64(seconds.clamp(0.2, 60.0));
+            machine_watch::watch_machines(interval, &WATCH_STOP)
+        }
+        _ => unreachable!("clap produced an unregistered subcommand: {name}"),
+    };
+    result.map_or_else(die, |()| 0)
 }
 
 /// Point this process and every `herdr` command it starts at `--socket`.
@@ -855,8 +919,12 @@ fn use_named_machine(
         return Err(format!("{command} does not work with --machine: {reason}"));
     }
     let machine = crate::machine::find_machine(name)?;
-    let link = MachineLink::open(&machine)
-        .map_err(|failure| format!("machine {name:?}: {failure}. Nothing was sent."))?;
+    // A viewer waits for a machine that is away. Every other command says so.
+    let link = match command {
+        "attach-pane" => MachineLink::start(&machine),
+        _ => MachineLink::open(&machine),
+    }
+    .map_err(|failure| format!("machine {name:?}: {failure}. Nothing was sent."))?;
     use_socket(link.socket().to_string_lossy().into_owned());
     Ok(Some(link))
 }

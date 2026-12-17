@@ -34,9 +34,9 @@ pub fn viewer_surface(entry: &Value) -> Option<&str> {
 
 /// True when this start command is the viewer of that Herdr pane.
 pub fn shows_pane(command: &str, pane_id: &str) -> bool {
-    command
-        .replace('\'', "")
-        .ends_with(&format!(" attach-pane {pane_id}"))
+    let command = command.replace('\'', "");
+    // Another machine has panes with the same ids.
+    command.ends_with(&format!(" attach-pane {pane_id}")) && !command.contains(" --machine ")
 }
 
 /// The same, and the viewer asks the Herdr server of this process.

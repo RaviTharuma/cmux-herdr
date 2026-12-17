@@ -457,7 +457,7 @@ pub fn fetch_snapshot(api: &mut HerdrApi) -> Result<Snapshot> {
 }
 
 /// The snapshot, unless panes or their tabs are missing from it.
-fn read_whole_snapshot(result: &Value) -> Option<Snapshot> {
+pub(crate) fn read_whole_snapshot(result: &Value) -> Option<Snapshot> {
     let body = result.get("snapshot").filter(|value| value.is_object());
     let listed = body.unwrap_or(result)["panes"].as_array()?.len();
     let snapshot = snapshot_from_session_payload(result)?;

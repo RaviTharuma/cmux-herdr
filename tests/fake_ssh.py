@@ -3,7 +3,7 @@
 
 It knows only the options that the plugin may use and copies what OpenSSH was
 seen doing: a forward also accepts when nothing listens behind it, a frozen link
-ends after ServerAliveInterval x ServerAliveCountMax, and the socket files stay
+holds what it got and ends after ServerAliveInterval x ServerAliveCountMax, and the socket files stay
 when ssh is stopped.
 
 FAKE_SSH_ROOT/<target>/mode is online (or missing), offline, auth or frozen.
@@ -67,8 +67,8 @@ def carry(client, remote, is_frozen):
             return
         while True:
             for source in select.select([client, server], [], [], 0.05)[0]:
-                if is_frozen():
-                    time.sleep(60)
+                while is_frozen():
+                    time.sleep(0.02)
                 try:
                     part = source.recv(65536)
                     if not part:
@@ -117,15 +117,16 @@ def main():
         run = subprocess.run(["/bin/sh", "-c", " ".join(command)], env={"HOME": home, "PATH": "/usr/bin:/bin"}, stdin=subprocess.DEVNULL)
         sys.stdout.flush()
         os._exit(run.returncode)
-    frozen = threading.Event()
     for local, remote in forwards:
-        listen(local, remote, options, frozen.is_set)
+        listen(local, remote, options, lambda: read_mode(target) == "frozen")
+    limit = float(options.get("ServerAliveInterval", 600)) * float(options.get("ServerAliveCountMax", 3))
+    heard = time.monotonic()
     while True:
         time.sleep(0.05)
         mode = read_mode(target)
-        if mode == "frozen":
-            frozen.set()
-            time.sleep(float(options.get("ServerAliveInterval", 600)) * float(options.get("ServerAliveCountMax", 3)))
+        if mode != "frozen":
+            heard = time.monotonic()
+        elif time.monotonic() - heard > limit:
             fail("Timeout, server example not responding.")
         if mode in FAILURES:
             fail("client_loop: send disconnect: Broken pipe")
