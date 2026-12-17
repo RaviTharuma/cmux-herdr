@@ -31,12 +31,22 @@ exec 3<&0
 ssh=$!
 # From here on nobody may read what the shell itself says.
 exec 2>/dev/null
-{ read -r _ <&3; read -r _ <&5; kill "$ssh"; sleep 2; kill -9 "$ssh"; } >/dev/null &
+{
+  trap 'timer=$!; if [ -n "$timer" ] && [ "$timer" != "$ssh" ]; then kill "$timer"; wait "$timer"; fi; exit 0' TERM
+  read -r _ <&3
+  read -r _ <&5
+  kill "$ssh" || exit 0
+  sleep 2 &
+  timer=$!
+  wait "$timer"
+  kill -9 "$ssh"
+} >/dev/null &
 guard=$!
 exec 3<&- 5<&-
 wait "$ssh"
 status=$?
 kill "$guard"
+wait "$guard"
 if [ "$is_shared" = true ]; then
   rm -f "$directory/users" "$directory/herdr.sock" "$directory/herdr-client.sock"
 fi

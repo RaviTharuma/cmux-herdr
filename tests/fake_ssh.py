@@ -106,6 +106,10 @@ def main():
         log.write(json.dumps({"pid": os.getpid(), "target": target, "options": options, "command": command}) + "\n")
     if options.get("BatchMode") != "yes":
         fail("this ssh would ask for a password")
+    if options.get("StrictHostKeyChecking") != "yes":
+        fail("this ssh could accept a changed host key")
+    if options.get("ControlMaster") != "no" or options.get("ControlPath") != "none":
+        fail("this ssh could reuse a shared connection")
     mode = read_mode(target)
     if mode == "frozen":
         time.sleep(float(options.get("ConnectTimeout", 600)))
