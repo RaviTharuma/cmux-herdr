@@ -515,9 +515,63 @@ class Check:
         refused = send("LOST-")
         expect(refused.returncode == 1 and "offline" in refused.stderr, "offline: %s" % refused.stderr)
         expect(count("LOST-") == [0, 0], "a refused text arrived: %s" % count("LOST-"))
-        left = [file for _, _, files in os.walk(self.home.file("run")) for file in files if file != "lock"]
+        left = [file for _, _, files in os.walk(self.home.file("run")) for file in files if file not in ("lock", "failure")]
         expect(not left, "still there: %s" % left)
         return "marker in pane %s of the machine only; offline: exit 1 and nothing sent" % self.pane
+
+    def machine_group(self):
+        """Title -> (status, command) of the workspaces in the group of the machine."""
+        cmux = self.cmux()
+        group = next((group for group in cmux["groups"] if group["name"] == "devbox"), None)
+        spaces = [space for space in cmux["extra"] if group and space["group"] == group["id"] and space["title"] != "devbox"]
+        commands = {space["title"]: next(iter(space["surfaces"].values()))["command"] for space in spaces}
+        return group and group["icon"], commands
+
+    def shows_a_machine_as_a_group(self):
+        """The same simulated ssh. Both servers have a pane with the id of this viewer."""
+        mode = self.home.file("ssh/devbox/mode")
+        env = {"HERDR_SOCKET_PATH": self.herdr.socket, "FAKE_SSH_ROOT": self.home.file("ssh"), "XDG_RUNTIME_DIR": self.home.file("run")}
+
+        def set_mode(name):
+            with open(mode + ".new", "w") as file:
+                file.write(name)
+            os.replace(mode + ".new", mode)
+
+        set_mode("online")
+        opened = self.plugin("machines", "open", "devbox", **env)
+        icon, before = self.machine_group()
+        expect(opened.returncode == 0 and icon == "server.rack" and {"live", "over-there"} <= set(before), "%s %s%s" % (before, opened.stdout, opened.stderr))
+        command = [self.home.file("bin/cmux-herdr"), "machines", "watch", "--interval", "1"]
+        with open(self.home.file("machines.log"), "w") as said:
+            watch = subprocess.Popen(command, env=self.home.env(**env), stdin=subprocess.DEVNULL, stdout=said, stderr=said)
+        viewer = Viewer(before["live"], self.home.env(FAKE_SSH_ROOT=self.home.file("ssh")))
+        self.viewers.append(viewer)
+        count = lambda marker: [server.text(self.pane).count(marker) for server in (self.other, self.herdr)]
+        try:
+            self.other.call("workspace.create", cwd="/tmp", label="later")
+            expect(wait_for(lambda: "later" in self.machine_group()[1]), "no new workspace: %s" % self.machine_group()[1])
+            viewer.type("echo GROUP-$((30+3))\r")
+            expect(wait_for(lambda: count("GROUP-33") == [1, 0]), "marker: %s" % count("GROUP-33"))
+            set_mode("frozen")
+            for _ in range(30):
+                viewer.type("echo BLIND-$((30+3))\r")
+                time.sleep(0.1)
+            expect(wait_for(lambda: self.machine_group()[0] == "wifi.slash", 2 * SOON), "the machine still looks online")
+            expect(set(before) <= set(self.machine_group()[1]), "workspaces are gone: %s" % self.machine_group()[1])
+            viewer.type("echo BLIND-$((30+3))\r")
+            set_mode("online")
+            expect(wait_for(lambda: self.machine_group()[0] == "server.rack", 4 * SOON), "the machine did not come back")
+            expect(wait_for(lambda: b"answers again" in viewer.shown, 2 * SOON), "the viewer did not come back")
+            time.sleep(1)
+            viewer.type("echo AGAIN-$((30+3))\r")
+            expect(wait_for(lambda: count("AGAIN-33") == [1, 0]), "after the outage: %s" % count("AGAIN-33"))
+            expect(count("BLIND") == [0, 0], "keys of the outage ran: %s" % count("BLIND"))
+        finally:
+            watch.terminate()
+            watch.wait(20)
+        closed = self.plugin("machines", "close", "devbox", **env)
+        expect(closed.returncode == 0 and self.machine_group() == (None, {}), "close: %s%s %s" % (closed.stdout, closed.stderr, self.machine_group()))
+        return "a new workspace appeared; group, workspaces and viewer outlived a frozen link; keys typed meanwhile never ran"
 
     def gives_terminal_back(self):
         mode = lambda: termios.tcgetattr(self.viewer.keyboard)[3] & (termios.ICANON | termios.ECHO)
@@ -655,6 +709,7 @@ class Check:
         self.run("a link to the socket works", self.follows_a_link)
         self.run("agent rename reads back", self.renames_agent)
         self.run("a saved machine is reached by name", self.reaches_a_machine)
+        self.run("a machine is a group that outlives its link", self.shows_a_machine_as_a_group)
         self.run("terminal mode comes back", self.gives_terminal_back)
         self.run("viewers return after a cmux restart", self.survives_cmux_restart)
         self.run("a typed line stays until restore", self.keeps_a_typed_line)

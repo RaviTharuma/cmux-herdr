@@ -3,7 +3,16 @@
 Locked choices for this repository, newest first.
 
 ```toon
-decisions[43]{date,choice,why}:
+decisions[52]{date,choice,why}:
+  2026-12-17,"Other machines use the workspace groups of cmux (create, icon, ungroup) and its workspaces, pills and workspace.select; we build only the part that knows Herdr","cmux ssh opens one workspace with one remote shell, installs its own daemon there, forwards no Unix socket and keeps typed keys for later; cmux cloud is for rented machines of cmux; cmux remotes lists paired iOS devices; none of them lists Herdr workspaces, panes or agents"
+  2026-12-17,The offline state of a machine is the icon of its group and a pill; not workspace.remote.status,That one and workspace.remote.reconnect act only on workspaces that cmux ssh made
+  2026-12-17,A machine group has the profile id and the session of the machine in external_id,Names change and two machines have the same pane ids
+  2026-12-17,"A workspace or group that a person closed, renamed or pinned is left alone; only machines open brings a closed one back",The sidebar belongs to the person
+  2026-12-17,An empty or failed answer of a machine closes nothing,Only a list with other workspaces proves that one is gone
+  2026-12-17,What was typed without an answer of Herdr for 2 seconds is dropped; the time between two requests counts,A frozen link or a viewer that stood still holds the keys and would run them later
+  2026-12-17,The reason of a lost link is a file next to its sockets and all processes wait for the same next try,Every viewer is a process of its own and only one of them has the ssh
+  2026-12-17,A viewer of another machine gets a short PATH with the directories of herdr and ssh,cmux 0.65.2 closes the connection on about every second request of more than 1 to 2 KB
+  2026-12-17,Older cmux gets one message and no group,Without external_id a second run could not recognise its own groups
   2026-12-17,"cmux restores its tabs and their UUIDs and we use that; we only start our viewers in them again","restore-session gives plain shells; session restore covers only its own agent sessions; surface resume set runs a command by itself only after the person approved it in a cmux dialog, for one folder; restore --surface replaces the program that calls it, so it reaches no other tab; cmux pull request 20293 (not in 0.65.2) reattaches programs named herdr, not our viewers"
   2026-12-17,A tab where cmux has an initial_command or resume_binding is never replaced,cmux or a person started that program on purpose
   2026-12-17,A run that cannot read the whole cmux workspace ends with an error,"The old fallback saw no tabs, took no lease and opened second viewers"

@@ -40,12 +40,14 @@ pub fn open_machines(names: &[String], is_all: bool) -> Result<bool, String> {
             let name = std::mem::replace(&mut group, known).name;
             group.name = name;
         }
-        group
-            .update(&mut runner, &listing, &answer, true, &mut |group| {
-                record.groups.insert(key.clone(), group.clone());
-                record.save()
-            })
-            .map_err(|error| format!("{}: {error}", group.name))?;
+        let result = group.update(&mut runner, &listing, &answer, true, &mut |group| {
+            record.groups.insert(key.clone(), group.clone());
+            record.save()
+        });
+        if let Err(error) = result {
+            eprintln!("cmux-herdr: {}: {error}", group.name);
+            is_complete = false;
+        }
         match &answer {
             Ok(_) => println!("{}: online", group.name),
             Err(failure) => {

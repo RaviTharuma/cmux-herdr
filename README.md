@@ -102,7 +102,7 @@ not additional features shipped by the plugin.
 | **Return after a cmux restart** | Plugin path, unreleased | cmux brings back its tabs; the plugin starts its viewers again in them, only where an idle shell is. Needs a `watch` outside cmux, or one run of `watch`, `mirror` or `restore` after the start. Not native session restore. |
 | **Status pills** | Shipped plugin path | Agent status chips and session progress on the containing cmux workspace. |
 | **CLI and agent skill** | Shipped plugin path | Topology, control, external viewers and the allowlisted Herdr socket API; never `server.stop`. |
-| **Other machines** | Unreleased | `machines` and `--machine NAME` over your own `ssh`. No groups in the cmux sidebar yet. |
+| **Other machines** | Plugin path, unreleased | `machines` and `--machine NAME` over your own `ssh`. `machines open` shows a machine as a cmux workspace group with one external viewer per Herdr workspace. Needs cmux 0.64.23 or newer. |
 | **Writer coordination** | Shipped protocol | Instance-owned leases and recognition of native ownership records; a record does not prove a native controller exists. |
 | **Native Herdr attach / window mirror** | Planned, not shipped | Requires upstream AppKit/Bonsplit/Ghostty integration; plugin lifecycle models are not native attachment. |
 | **Integrated multi-workspace native sidebars** | Planned, blocked | Native Sidebar issue #75 remains blocked. The plugin sidebar TUI and experimental custom sidebars are not this integration. |
@@ -155,8 +155,27 @@ The plugin reads Herdr's list and never writes it. It starts one `ssh` per machi
 that never asks for a password, so sign in once with `ssh` or
 `herdr machine reconnect NAME` first. `watch --machine` connects again after a
 lost link; its viewers work as long as it runs. `mirror`, `attach`, `restore` and
-`rail` do not take `--machine`, because the link ends with the command. Machines do
-not appear as groups in the cmux sidebar yet.
+`rail` do not take `--machine`, because the link ends with the command.
+
+Machines can also be groups in the cmux sidebar. Run this in a cmux terminal:
+
+```bash
+cmux-herdr machines open devbox        # or --all, which includes "This Mac"
+cmux-herdr machines watch              # keeps the open groups current until Ctrl-C
+cmux-herdr machines go devbox api      # select a workspace
+cmux-herdr machines close devbox       # or --all
+```
+
+A group has one cmux workspace for each Herdr workspace. It shows the pane that had the
+focus in Herdr when it was opened, not the splits. `machines watch` adds new workspaces,
+follows renames, removes closed ones and shows the agent status. When a machine is away,
+its group gets another icon and its workspaces say `offline`, `sign-in needed` or
+`server stopped`. Nothing closes, the viewers connect again by themselves, and what you
+type meanwhile is dropped.
+
+`machines close` removes only what the plugin made. Workspaces that you closed, renamed
+or added stay as you left them; `machines open` brings a closed one back. Nothing of
+this starts by itself and plain `watch` does not touch it.
 
 
 ## Sidebar philosophy (cmux-native)
@@ -180,6 +199,7 @@ not appear as groups in the cmux sidebar yet.
 | `doctor` | Diagnose plugin install, host fingerprint, LaunchAgent |
 | `status` | Show nested cmux + Herdr context |
 | `machines` | This computer and the machines saved in Herdr, with state and workspaces |
+| `machines open` / `watch` / `go` / `close` | Machines as workspace groups in cmux |
 | `tree` / `agents` | Inner topology, compact agent list (`agents --rail` → right-rail JSON) |
 | `rail` | Project deduped agents into cmux right-rail JSON + `rail-<fp>.json` |
 | `watch` | Live pills + real cmux tabs/panes (`--pills-only` skips projection) |
@@ -418,6 +438,7 @@ the live Herdr session — the same idea as attaching a second tmux client.
 
 - Extra viewers, not TTY takeover. `RemoteHerdrWindowMirror` is roadmap work, absent from the audited cmux source. Native Sidebar issue #75 remains blocked.
 - `--machine` needs a saved machine with a Unix Herdr. If your ssh configuration has a `LocalForward` for that host and its port is in use, the link does not start.
+- Machine groups: without `machines watch` the icons and pills keep the last state. New workspaces go to the end of the group; the order is not changed later. After a start of cmux without its session restore, run `machines open` again. The viewer reads a delay of less than 2 seconds as a slow connection, so keys typed in it still arrive.
 - Nested shells can carry stale outer cmux IDs. The plugin re-resolves the live containing workspace before writing status.
 - Multi-parent hosts need a complete fingerprint (`CMUX_SURFACE_ID` + `HERDR_SOCKET_PATH`).
 - The plugin does not inject a fake `tmux` binary; see [shims/README.md](shims/README.md).

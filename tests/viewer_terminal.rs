@@ -393,6 +393,23 @@ fn a_viewer_outlives_every_outage_and_sends_nothing_that_was_typed_meanwhile() {
 }
 
 #[test]
+fn keys_that_waited_for_seconds_go_nowhere() {
+    use rustix::process::{kill_process, Pid, Signal};
+    let mut viewer = Viewer::start();
+    // A computer that is too busy for the viewer, or sleeps. No answer of Herdr is slow.
+    let pid = Pid::from_child(&viewer.child);
+    kill_process(pid, Signal::STOP).unwrap();
+    viewer.type_bytes(b"rm\r");
+    thread::sleep(Duration::from_secs(3));
+    kill_process(pid, Signal::CONT).unwrap();
+    viewer.wait_for_text("answered late");
+    thread::sleep(PAUSE);
+    assert_eq!(viewer.sent_text(), "");
+    viewer.type_bytes(b"ls\r");
+    viewer.wait_for_sent_text("ls\r");
+}
+
+#[test]
 fn a_paste_that_runs_into_the_reconnection_is_thrown_away_whole() {
     let mut viewer = Viewer::start();
     viewer.herdr = None;

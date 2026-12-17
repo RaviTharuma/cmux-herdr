@@ -8,15 +8,20 @@ work[6]{order,item,branch,state}:
   2,Reconnect and restore,feat/reconnect,done
   3,Divider resizing,feat/divider-resize,not started
   4,Two-way layout sync,feat/layout-sync,not started
-  5,Multi-machine navigation,feat/multi-machine,step 1 done (machines and --machine); groups in cmux open
+  5,Multi-machine navigation,feat/multi-machine,done (machines; --machine; groups in cmux)
   6,Version PR and notes (no tag without the maintainer's go),release/next,not started
 ```
 
-## Multi-machine, next step
+## Multi-machine
 
-`MachineLink::open` gives the socket of a machine and keeps it connected until it is
-dropped. The path is the same after a reconnect, so a viewer gets it once as
-`HERDR_SOCKET_PATH`. `tests/machines.rs` and `tests/fake_ssh.py` have the outages.
+`machines open` and `machines watch` make and update the groups
+(`src/machine_group.rs`), `machines.json` in the state directory says which cmux
+workspace belongs to which Herdr workspace. `tests/machine_groups.rs` has the outages,
+with `tests/fake_ssh.py`. The same was run over a real ssh to a Linux machine with a
+disposable session and the isolated copy of cmux 0.65.2.
+
+Open: no service starts `machines watch` by itself. Workspaces keep the order in which
+they were made. The screen of a viewer shows one pane, not the splits of the workspace.
 
 ## Gotchas
 
@@ -54,6 +59,11 @@ dropped. The path is the same after a reconnect, so a viewer gets it once as
   back to the command line after a socket timeout (`ApiError::is_timeout`).
 - A socket read timeout can end a few milliseconds early, and Ctrl-C interrupts the
   read. Recognise a timeout by its error, not by the time that passed.
+- cmux 0.65.2 closes the connection without an answer on about every second request of
+  more than 1 to 2 KB (measured with `respawn-pane` in the isolated copy: 0 of 12 at 1000
+  characters, 4 of 12 at 1500, 8 of 12 at 4500). Keep commands for cmux short. The fake
+  cmux refuses long ones.
+- cmux removes a group with an untouched header when its last workspace closes.
 - `tests/fake_ssh.py` knows only the ssh options in use; a new one fails there first.
 
 - Compatibility part 2 (one named server, no second send, viewer terminal,

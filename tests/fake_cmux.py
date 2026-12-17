@@ -619,6 +619,9 @@ def main(argv):
         if "--help" in args:
             print(HELP.get(command, "Usage: cmux %s" % command))
             return
+        # cmux 0.65.2 loses about every second request from somewhere between 1 and 2 KB on.
+        if sum(map(len, args)) > 1400:
+            raise CmuxError("Socket closed before reply")
         if state.get("down"):
             raise CmuxError("Failed to connect to socket at /tmp/cmux.sock (Connection refused, errno 61)")
         is_late = state.get("fail_times", {}).get(command, 0) > 0 and "FAKE_CMUX_NEVER_LATE" not in os.environ

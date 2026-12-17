@@ -59,6 +59,8 @@ Runtime modules live in `src/*.rs`; `bin/*` only resolves and execs the binary.
 | `src/session.rs`, `src/control.rs`, `src/lifecycle.rs` | Session, focus, attach/detach/restore |
 | `src/machine.rs`, `src/machine_list.rs` | Machines saved in Herdr, their state and workspaces |
 | `src/machine_link.rs`, `src/guarded_ssh.rs` | The sockets of another machine on this computer |
+| `src/machine_group.rs`, `src/machine_record.rs`, `src/cmux_listing.rs` | One machine as a cmux workspace group, its record, what cmux shows now |
+| `src/machine_commands.rs`, `src/machine_watch.rs`, `src/machine_server.rs` | `machines open`, `go`, `close` and `watch` |
 | `src/api.rs`, `src/socket.rs`, `src/pump.rs` | Allowlisted RPC and event pump |
 | `src/state.rs`, `src/handoff.rs` | State store and writer lease |
 | `src/viewers.rs`, `src/plain_shell.rs`, `src/viewer_writer.rs` | Viewers after a cmux restart, proof of an idle shell, one writer per workspace |
@@ -105,6 +107,26 @@ are about this computer or whose viewers would outlive the link.
 - ssh accepts a connection also when no server listens behind it. So a link counts
   only after Herdr answered `ping`; a closed connection is `server stopped`, never an
   empty list.
+
+### Machine groups
+
+`machines open` uses what cmux has: `workspace.group.create` with an `external_id`,
+`workspace.create` in that group, the group icon and `set-status`. The plugin adds only
+what cmux does not know: which Herdr workspaces and agents a machine has.
+
+- A group belongs to profile id and session, a cmux workspace to a Herdr workspace in it.
+  Pane ids alone are never compared, because two machines have the same ones.
+- A workspace runs `cmux-herdr --machine ID attach-pane PANE`, the same reconnecting
+  viewer as everywhere. It uses the shared machine link, and looks up `terminal_id`
+  before every send.
+- `machines watch` has one reading thread per machine, so a machine that hangs does not
+  delay the others. Only the main thread changes cmux.
+- A failed or empty answer closes nothing. A workspace closes when the machine lists
+  others but not this one, and only while its tab still runs our viewer.
+- Why a link is down is in the file `failure` next to its sockets, because only one
+  process has the ssh and the others must be able to say it too.
+- cmux without `workspace.group.*` or without `layout` in `system.tree` gets one message
+  and no change.
 
 ### When a write fails
 
@@ -217,6 +239,7 @@ do not overwrite each other.
 | `writer-<fp>.json` | One-writer lease (`owner`, `pid`, heartbeat) |
 | `writer-view-<hash>-<workspace uuid>.json` | The same for the viewers of one Herdr in one cmux workspace |
 | `restore-request-<hash>.json` | When `restore` last asked a running `watch`, and for which cmux workspace |
+| `machines.json` | Which cmux groups and workspaces `machines open` made, and for which Herdr workspaces |
 | `rail-<fingerprint>.json` | Right-rail agent snapshot for sessions/feed/dock |
 | `restore-<hash>.json` | Last attach, `mode: reattach` only |
 

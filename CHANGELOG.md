@@ -53,6 +53,8 @@ modified, isolated copy of cmux 0.65.2, not with the untouched app.
   shows `delivery uncertain`.
 - The viewer sends every key at once instead of a line at a time, and Enter
   arrives as Enter. Pasted emoji stay intact.
+- The viewer drops what was typed when Herdr gave no answer for 2 seconds or longer,
+  and says so. Over a frozen connection such keys ran when it came back.
 - On macOS the viewer shows new output without waiting for a key press.
 - The terminal gets its normal mode back after Ctrl-C or an error, and keys typed
   for a pane that is gone do not reach your shell.
@@ -110,6 +112,11 @@ modified, isolated copy of cmux 0.65.2, not with the untouched app.
 - `--socket PATH` works with every command.
 - `machines` lists this computer and the machines saved in Herdr, with their state
   and workspaces. `--machine NAME` sends a command to one of them over ssh.
+- `machines open` shows a machine as a group of cmux workspaces, one for each Herdr
+  workspace, with the focused pane in it. `machines watch` keeps the groups current and
+  shows an offline machine, `machines go` selects a workspace and `machines close`
+  removes what the plugin made. A lost connection closes nothing. Needs cmux 0.64.23
+  or newer; nothing of it happens without these commands.
 - `e2e/live.sh` checks the plugin against a real Herdr server of its own.
 
 ### Changed

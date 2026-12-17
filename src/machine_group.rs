@@ -5,6 +5,7 @@
 //! loses nothing.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -25,8 +26,7 @@ const ONLINE_ICON: &str = "server.rack";
 const AWAY_ICON: &str = "wifi.slash";
 /// What ssh and Herdr need to find the same machine. cmux starts a viewer without
 /// the environment of the terminal where the group was opened.
-const VARIABLES: [&str; 6] = [
-    "PATH",
+const VARIABLES: [&str; 5] = [
     "XDG_CONFIG_HOME",
     "XDG_STATE_HOME",
     "XDG_RUNTIME_DIR",
@@ -282,8 +282,12 @@ impl MachineGroup {
         };
         if let Err(error) = started {
             let params = json!({"workspace_id": workspace, "force": true});
-            call_cmux(runner, "workspace.close", params)?;
-            self.workspaces.remove(&item.id);
+            match call_cmux(runner, "workspace.close", params) {
+                // It stays noted, and the next look finishes it.
+                Err(failed) if !is_not_found(&failed) => {}
+                _ => drop(self.workspaces.remove(&item.id)),
+            }
+            store(self, save)?;
             return Err(error);
         }
         let shown = row.show_agent(runner, &item.status);
@@ -377,14 +381,20 @@ impl MachineGroup {
     ) -> Result<(), MirrorError> {
         let command = self.make_command(&row.pane_id);
         let workspace = Some(row.workspace_id.as_str());
-        launch_surface_with(runner, &row.surface_id, &item.title, &command, workspace)?;
+        launch_surface_with(runner, &row.surface_id, &item.title, &command, workspace).map_err(
+            |error| {
+                // Without the long command in it.
+                let reason = error.0.rsplit(" failed: ").next().unwrap_or_default();
+                MirrorError(format!("cmux did not start a viewer: {reason}"))
+            },
+        )?;
         row.boot_id = self.boot_id.clone();
         row.refused = Value::Null;
         Ok(())
     }
 
     fn make_command(&self, pane_id: &str) -> String {
-        let mut argv = vec!["/usr/bin/env".to_string()];
+        let mut argv = vec!["/usr/bin/env".into(), format!("PATH={}", shorten_path())];
         let set = |name: &&str| Some(format!("{name}={}", std::env::var(name).ok()?));
         argv.extend(VARIABLES.iter().filter_map(set));
         if let Some(socket) = &self.socket {
@@ -591,6 +601,27 @@ fn is_unused<R: CmuxRunner>(runner: &mut R, listing: &CmuxListing, workspace: &V
         return false;
     };
     listing.find_command(surface) == Some(None) && is_free_shell(runner, surface)
+}
+
+/// The directories of `herdr` and `ssh` in their order, and the usual ones. cmux
+/// 0.65.2 loses about every second request from somewhere between 1 and 2 KB on, so
+/// not all of PATH.
+/// shortcut: a ProxyCommand program elsewhere needs its absolute path in the ssh
+/// config, until cmux takes long requests.
+fn shorten_path() -> String {
+    let programs = ["herdr", "ssh"].map(bridge::which);
+    let holds_program = |directory: &&str| {
+        let mut found = programs.iter().flatten();
+        found.any(|program| Path::new(program).parent() == Some(Path::new(directory)))
+    };
+    let path = std::env::var("PATH").unwrap_or_default();
+    let mut directories: Vec<&str> = path.split(':').filter(holds_program).collect();
+    for usual in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
+        if !directories.contains(&usual) {
+            directories.push(usual);
+        }
+    }
+    directories.join(":")
 }
 
 /// This program by an absolute path. The one on PATH stays the same after an

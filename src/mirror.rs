@@ -11,7 +11,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustix::termios::{
     tcflush, tcgetattr, tcsetattr, InputModes, LocalModes, OptionalActions, QueueSelector,
@@ -48,7 +48,7 @@ const FIRST_RETRY: Duration = Duration::from_millis(250);
 const LAST_RETRY: Duration = Duration::from_secs(5);
 /// After a pause this long, the user has stopped the typing that went nowhere.
 const KEY_PAUSE: Duration = Duration::from_millis(300);
-/// What was typed while Herdr took longer for one answer was typed blind.
+/// What was typed after a longer time without an answer of Herdr was typed blind.
 const LATE_ANSWER: Duration = Duration::from_secs(2);
 const LATE_NOTICE: &str = "! Herdr answered late. What was typed meanwhile was not sent.\n";
 
@@ -3251,6 +3251,15 @@ fn discard_typed_bytes() -> io::Result<bool> {
     }
 }
 
+/// Note an answer to a request of `asked`. True when the one before it is so old
+/// that the screen showed nothing of what happened since. The time between the
+/// requests counts too: the computer can be too busy or asleep.
+fn is_late(heard: &mut Instant, asked: Instant, pause: Duration) -> bool {
+    let is_late = heard.elapsed() >= LATE_ANSWER + pause;
+    *heard = asked;
+    is_late
+}
+
 /// Look for the pane until Herdr gives an answer about it, and throw away every
 /// key meanwhile. The outer `None`: the terminal of the viewer is gone.
 fn wait_for_pane(
@@ -3322,6 +3331,8 @@ pub fn attach_pane_loop(
     if reads_keys && !discard_typed_bytes().map_err(failed)? {
         return Ok(0);
     }
+    // Herdr was there at this time or later.
+    let mut heard = Instant::now();
     let mut answer = view_pane(socket, pane_id, lines, ansi);
     loop {
         if let Err(reason) = &answer {
@@ -3344,6 +3355,7 @@ pub fn attach_pane_loop(
             notice = "Herdr answers again.\n".to_string();
             last = None;
             answer = Ok(view);
+            heard = Instant::now();
         }
         let Ok(Some(view)) = answer else {
             if reads_keys {
@@ -3377,9 +3389,9 @@ pub fn attach_pane_loop(
         if !text.is_empty() {
             // Herdr restarts faster than this loop turns, and gives the id of a
             // lost pane to another one.
-            let asked = std::time::Instant::now();
+            let asked = Instant::now();
             let found = find_terminal(socket, pane_id);
-            let is_late = asked.elapsed() >= LATE_ANSWER;
+            let is_late = is_late(&mut heard, asked, pause);
             match found {
                 Ok(Some(found)) if found == terminal_id && !is_late => {}
                 found => {
@@ -3391,6 +3403,7 @@ pub fn attach_pane_loop(
                     if found.is_ok() && !discard_typed_bytes().map_err(failed)? {
                         return Ok(0);
                     }
+                    heard = Instant::now();
                     answer = match found {
                         Err(reason) => Err(reason),
                         Ok(_) => view_pane(socket, pane_id, lines, ansi),
@@ -3414,7 +3427,7 @@ pub fn attach_pane_loop(
                 last = None;
             }
         }
-        let asked = std::time::Instant::now();
+        let asked = Instant::now();
         answer = match read_pane_text(socket, pane_id, lines, ansi) {
             Ok(text) => Ok(Some(PaneView {
                 terminal_id: terminal_id.clone(),
@@ -3425,11 +3438,12 @@ pub fn attach_pane_loop(
             }
             Err(error) => Err(error.message),
         };
-        if reads_keys && answer.is_ok() && asked.elapsed() >= LATE_ANSWER {
+        if answer.is_ok() && is_late(&mut heard, asked, pause) && reads_keys {
             typed.clear();
             if !discard_typed_bytes().map_err(failed)? {
                 return Ok(0);
             }
+            heard = Instant::now();
             notice = LATE_NOTICE.to_string();
             last = None;
         }
