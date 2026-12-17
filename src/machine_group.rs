@@ -247,6 +247,11 @@ impl MachineGroup {
             store(self, save)?;
             return self.update_workspace(runner, listing, item);
         }
+        if self.group_id.is_none() {
+            // It went with a workspace whose viewer did not start.
+            self.create_group(runner)?;
+            self.show_state(runner, MachineState::Online)?;
+        }
         let params = json!({
             "title": item.title,
             "group_id": self.group_id,
@@ -285,7 +290,10 @@ impl MachineGroup {
             match call_cmux(runner, "workspace.close", params) {
                 // It stays noted, and the next look finishes it.
                 Err(failed) if !is_not_found(&failed) => {}
-                _ => drop(self.workspaces.remove(&item.id)),
+                _ => {
+                    self.workspaces.remove(&item.id);
+                    self.forget_empty_group(listing);
+                }
             }
             store(self, save)?;
             return Err(error);
@@ -438,16 +446,22 @@ impl MachineGroup {
             self.close_workspace(runner, id)?;
             self.workspaces.remove(id);
         }
+        if !gone.is_empty() {
+            self.forget_empty_group(listing);
+        }
+        Ok(())
+    }
+
+    /// cmux takes a group away with its last workspace. The next one makes a new group.
+    fn forget_empty_group(&mut self, listing: &CmuxListing) {
         let mut rows = self.workspaces.values();
         let is_shown = |row: &MachineWorkspace| {
             let found = listing.find_workspace(&row.workspace_id, &row.surface_id);
             found.is_some()
         };
-        if !gone.is_empty() && !rows.any(is_shown) {
-            // cmux takes an empty group away. The next workspace makes a new one.
+        if !rows.any(is_shown) {
             self.group_id = None;
         }
-        Ok(())
     }
 
     /// Close everything that the plugin made, and say what stays and why.

@@ -410,6 +410,34 @@ fn keys_that_waited_for_seconds_go_nowhere() {
 }
 
 #[test]
+fn keys_typed_while_herdr_holds_a_delivery_go_nowhere() {
+    let mut viewer = Viewer::start();
+    let herdr = viewer.herdr();
+    herdr.delay_reply("pane.send_text", Duration::from_secs(3));
+    viewer.type_bytes(b"x");
+    viewer.wait_for_sent_text("x");
+    viewer.type_bytes(b"rm\r");
+    viewer.wait_for_text("answered late");
+    viewer.herdr().delay_reply("pane.send_text", Duration::ZERO);
+    thread::sleep(PAUSE);
+    assert_eq!(viewer.sent_text(), "x");
+    viewer.type_bytes(b"z");
+    viewer.wait_for_sent_text("xz");
+}
+
+#[test]
+fn a_slow_herdr_still_gets_every_key() {
+    let mut viewer = Viewer::start();
+    viewer.herdr().delay_replies(Duration::from_secs(1));
+    for number in 1..=4 {
+        viewer.type_bytes(b"a");
+        viewer.wait_for_sent_text(&"a".repeat(number));
+    }
+    thread::sleep(Duration::from_secs(3));
+    assert_eq!(viewer.count_on_screen("answered late"), 0);
+}
+
+#[test]
 fn a_paste_that_runs_into_the_reconnection_is_thrown_away_whole() {
     let mut viewer = Viewer::start();
     viewer.herdr = None;

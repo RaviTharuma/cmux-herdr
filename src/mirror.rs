@@ -3251,12 +3251,12 @@ fn discard_typed_bytes() -> io::Result<bool> {
     }
 }
 
-/// Note an answer to a request of `asked`. True when the one before it is so old
-/// that the screen showed nothing of what happened since. The time between the
-/// requests counts too: the computer can be too busy or asleep.
-fn is_late(heard: &mut Instant, asked: Instant, pause: Duration) -> bool {
+/// Note that an answer arrived just now. True when the one before it is so old that
+/// the screen showed nothing of what happened since. The time between the requests
+/// counts too: the computer can be too busy or asleep.
+fn note_answer(heard: &mut Instant, pause: Duration) -> bool {
     let is_late = heard.elapsed() >= LATE_ANSWER + pause;
-    *heard = asked;
+    *heard = Instant::now();
     is_late
 }
 
@@ -3331,10 +3331,10 @@ pub fn attach_pane_loop(
     if reads_keys && !discard_typed_bytes().map_err(failed)? {
         return Ok(0);
     }
-    // Herdr was there at this time or later.
     let mut heard = Instant::now();
     let mut answer = view_pane(socket, pane_id, lines, ansi);
     loop {
+        let is_late = note_answer(&mut heard, pause);
         if let Err(reason) = &answer {
             let ignored = if reads_keys {
                 " Typing is ignored."
@@ -3356,6 +3356,17 @@ pub fn attach_pane_loop(
             last = None;
             answer = Ok(view);
             heard = Instant::now();
+        } else if is_late && reads_keys {
+            typed.clear();
+            if !discard_typed_bytes().map_err(failed)? {
+                return Ok(0);
+            }
+            heard = Instant::now();
+            // An error of Herdr stays on the screen.
+            if !notice.starts_with('!') {
+                notice = LATE_NOTICE.to_string();
+                last = None;
+            }
         }
         let Ok(Some(view)) = answer else {
             if reads_keys {
@@ -3389,9 +3400,8 @@ pub fn attach_pane_loop(
         if !text.is_empty() {
             // Herdr restarts faster than this loop turns, and gives the id of a
             // lost pane to another one.
-            let asked = Instant::now();
             let found = find_terminal(socket, pane_id);
-            let is_late = is_late(&mut heard, asked, pause);
+            let is_late = note_answer(&mut heard, pause);
             match found {
                 Ok(Some(found)) if found == terminal_id && !is_late => {}
                 found => {
@@ -3411,15 +3421,18 @@ pub fn attach_pane_loop(
                     continue;
                 }
             }
-            let outcome = match send_pane_text(socket, pane_id, &text) {
-                Ok(()) => String::new(),
-                Err(error) => {
+            let sent = send_pane_text(socket, pane_id, &text);
+            let is_late = note_answer(&mut heard, pause);
+            let outcome = match sent {
+                Ok(()) if !is_late => String::new(),
+                sent => {
                     // What was typed while Herdr did not answer was typed blind.
                     typed.clear();
                     if !discard_typed_bytes().map_err(failed)? {
                         return Ok(0);
                     }
-                    format!("! {error}\n")
+                    heard = Instant::now();
+                    sent.map_or_else(|error| format!("! {error}\n"), |()| LATE_NOTICE.to_string())
                 }
             };
             if outcome != notice {
@@ -3427,7 +3440,6 @@ pub fn attach_pane_loop(
                 last = None;
             }
         }
-        let asked = Instant::now();
         answer = match read_pane_text(socket, pane_id, lines, ansi) {
             Ok(text) => Ok(Some(PaneView {
                 terminal_id: terminal_id.clone(),
@@ -3438,15 +3450,6 @@ pub fn attach_pane_loop(
             }
             Err(error) => Err(error.message),
         };
-        if answer.is_ok() && is_late(&mut heard, asked, pause) && reads_keys {
-            typed.clear();
-            if !discard_typed_bytes().map_err(failed)? {
-                return Ok(0);
-            }
-            heard = Instant::now();
-            notice = LATE_NOTICE.to_string();
-            last = None;
-        }
     }
 }
 

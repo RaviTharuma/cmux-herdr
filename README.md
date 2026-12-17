@@ -438,7 +438,7 @@ the live Herdr session — the same idea as attaching a second tmux client.
 
 - Extra viewers, not TTY takeover. `RemoteHerdrWindowMirror` is roadmap work, absent from the audited cmux source. Native Sidebar issue #75 remains blocked.
 - `--machine` needs a saved machine with a Unix Herdr. If your ssh configuration has a `LocalForward` for that host and its port is in use, the link does not start.
-- Machine groups: without `machines watch` the icons and pills keep the last state. New workspaces go to the end of the group; the order is not changed later. After a start of cmux without its session restore, run `machines open` again. The viewer reads a delay of less than 2 seconds as a slow connection, so keys typed in it still arrive.
+- Machine groups: without `machines watch` the icons and pills keep the last state. New workspaces go to the end of the group; the order is not changed later. After a start of cmux without its session restore, run `machines open` again. Less than 2 seconds without an answer count as a slow connection, so keys typed meanwhile still arrive.
 - Nested shells can carry stale outer cmux IDs. The plugin re-resolves the live containing workspace before writing status.
 - Multi-parent hosts need a complete fingerprint (`CMUX_SURFACE_ID` + `HERDR_SOCKET_PATH`).
 - The plugin does not inject a fake `tmux` binary; see [shims/README.md](shims/README.md).

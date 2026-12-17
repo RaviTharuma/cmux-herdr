@@ -123,8 +123,9 @@ impl Network {
                 && !rows.is_empty()
                 && rows.iter().all(|row| row.status == status)
         };
+        // The next try comes after up to 30 seconds and may take 10 more.
         assert!(
-            wait_until(3 * SOON, is_shown),
+            wait_until(5 * SOON, is_shown),
             "{machine} is not {status}: {} {:?}",
             self.icon(machine),
             self.rows(machine)
@@ -495,6 +496,34 @@ fn a_cmux_without_group_identities_is_left_alone() {
         assert_eq!(network.changes(), [""; 0], "{lack}");
         assert_eq!(network.ssh_calls(), [Value::Null; 0]);
         assert!(!network.path("state/cmux-herdr/machines.json").exists());
+    }
+}
+
+#[test]
+fn a_viewer_that_cmux_does_not_start_leaves_nothing_behind() {
+    // cmux_json tries each command twice. 2: only the first viewer, which is also the
+    // only workspace of the group then. 4: both viewers of alpha.
+    for (failures, titles) in [(2, &["docs"][..]), (4, &[])] {
+        let mut network = Network::start();
+        let _alpha = network.add_with_server("alpha", &["api", "docs"]);
+        let _beta = network.add_with_server("beta", &["shop"]);
+        network.change_cmux(|cmux| *cmux = json!({"fail_times": {"respawn-pane": failures}}));
+        let output = network.run(&["machines", "open", "alpha", "beta"]);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(error.contains("alpha: cmux did not start"), "{error}");
+        assert!(!error.contains("attach-pane"), "{error}");
+        assert_eq!(network.titles("alpha"), titles, "{failures}");
+        assert_eq!(network.titles("beta"), ["shop"]);
+
+        network.machines(&["open", "alpha", "beta"]);
+        let mut rows = network.rows("alpha");
+        rows.sort_by(|one, other| one.title.cmp(&other.title));
+        let shown: Vec<_> = rows.iter().map(|row| row.title.as_str()).collect();
+        assert_eq!(shown, ["api", "docs"]);
+        assert!(rows.iter().all(|row| row.command.contains("attach-pane")));
+        assert_eq!(network.icon("alpha"), "server.rack");
+        assert_eq!(network.titles("beta"), ["shop"]);
     }
 }
 
