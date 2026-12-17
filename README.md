@@ -100,6 +100,7 @@ not additional features shipped by the plugin.
 | **Live watch and mirror** | Shipped plugin path | Userspace tab/split, layout, focus, order and prune projection; not builtin ssh-tmux output streaming or native TTY takeover. |
 | **Return after a Herdr stop, crash or hang** | Plugin path, unreleased | Viewers and `watch` wait and go on; keys typed meanwhile are dropped. Programs in the panes do not survive a Herdr restart. |
 | **Return after a cmux restart** | Plugin path, unreleased | cmux brings back its tabs; the plugin starts its viewers again in them, only where an idle shell is. Needs a `watch` outside cmux, or one run of `watch`, `mirror` or `restore` after the start. Not native session restore. |
+| **Split sizes in both directions** | Plugin path, unreleased | `watch` carries a divider move over to the other side. From cmux it looks every 1 to 5 seconds, since cmux reports no drag. Not a native divider link. |
 | **Status pills** | Shipped plugin path | Agent status chips and session progress on the containing cmux workspace. |
 | **CLI and agent skill** | Shipped plugin path | Topology, control, external viewers and the allowlisted Herdr socket API; never `server.stop`. |
 | **Writer coordination** | Shipped protocol | Instance-owned leases and recognition of native ownership records; a record does not prove a native controller exists. |
@@ -337,6 +338,8 @@ before Herdr moved it can take 10 seconds, because cmux also shows old positions
   `layout.set_split_ratio` (0.8 or later). It pauses while a cmux Dock is open. `doctor` says so.
 - `watch --no-cmux-ratios` keeps the old behaviour: only from Herdr to cmux. `mirror` sets
   the sizes once, from Herdr to cmux.
+- This was checked with Herdr 0.9.5 and a modified copy of cmux 0.65.2. On the cmux side a
+  command moved the dividers that sends no event either; nobody dragged with a real mouse.
 
 ### When Herdr goes away
 

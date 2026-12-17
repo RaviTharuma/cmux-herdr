@@ -532,7 +532,10 @@ class Check:
         split = lambda: self.cmux()["tree"]["split"]
         resizes = lambda: sum(call.startswith("resize-pane") for call in self.cmux_calls())
         before = resizes()
-        self.ask_cmux("fake-drag", self.second, "0.7")
+        # As a drag does it: the divider is still moving when the watch looks.
+        for step in ("0.58", "0.62", "0.66", "0.7"):
+            self.ask_cmux("fake-drag", self.second, step)
+            time.sleep(0.7)
         start = time.monotonic()
         expect(wait_for(lambda: abs(ratio() - 0.7) < 0.001), "Herdr has %s, the watch said %s" % (ratio(), self.watch_said()[-500:]))
         delay = time.monotonic() - start

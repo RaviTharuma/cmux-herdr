@@ -200,8 +200,8 @@ finds out before it writes a lease (`StateLock::is_held`).
 
 `watch` asks cmux with `ping` only after a turn failed. While cmux is away it keeps its
 leases and tries again after 0.5 to 5 seconds. A steady and a wall clock that drift apart
-by more than 5 seconds mean sleep; a wait that took 5 seconds too long means that the
-process stood still. Both lead to a new subscription and one full read.
+by more than 5 seconds mean sleep. A second thread sleeps for a second at a time; when that
+takes 5 seconds too long, the process stood still, whatever it was doing. Both lead to a new subscription and one full read.
 
 ## Runtime data (stays on your machine)
 

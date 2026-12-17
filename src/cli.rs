@@ -21,6 +21,7 @@ use crate::viewer_writer::ViewerWriter;
 static VERSION: LazyLock<String> = LazyLock::new(crate::version::read_version);
 
 static WATCH_STOP: AtomicBool = AtomicBool::new(false);
+static HAS_STOOD_STILL: AtomicBool = AtomicBool::new(false);
 
 #[derive(Default)]
 struct ErrorDeduplicator {
@@ -3182,6 +3183,20 @@ impl ClockReading {
     }
 }
 
+/// Notices that this process stood still, whatever it was doing at that moment.
+fn watch_for_standstill() {
+    const TICK: Duration = Duration::from_secs(1);
+    std::thread::spawn(|| {
+        while !WATCH_STOP.load(Ordering::Relaxed) {
+            let reading = ClockReading::now();
+            std::thread::sleep(TICK);
+            if reading.has_overrun(TICK) {
+                HAS_STOOD_STILL.store(true, Ordering::Relaxed);
+            }
+        }
+    });
+}
+
 fn cmd_watch(m: &ArgMatches) -> i32 {
     if b(m, "once") {
         return if b(m, "pills-only") {
@@ -3205,6 +3220,7 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
     let wait = Duration::from_secs_f64(interval);
     WATCH_STOP.store(false, Ordering::Relaxed);
     install_watch_signals();
+    watch_for_standstill();
     eprintln!(
         "cmux-herdr watch: {} every {}s (workspace={}); Ctrl-C to stop",
         if b(m, "pills-only") {
@@ -3284,6 +3300,7 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
         if is_back {
             last_resync = None;
             clocks = ClockReading::now();
+            HAS_STOOD_STILL.store(false, Ordering::Relaxed);
         }
         if let Some(pump) = pump.as_mut() {
             pump.transport.is_silent = false;
@@ -3324,7 +3341,6 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
                 return Ok(());
             }
             if let Some(stream) = stream.as_mut() {
-                let waiting = ClockReading::now();
                 // A look at the dividers can come before the next turn.
                 let rest = wait.saturating_sub(last_turn.elapsed());
                 let pause = dividers.limit_wait(if rest.is_zero() { wait } else { rest });
@@ -3337,7 +3353,7 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
                     (Vec::new(), false)
                 };
                 let mut lost = stream.leave_replaced_server() || lost;
-                if clocks.has_jumped() || waiting.has_overrun(pause) {
+                if clocks.has_jumped() || HAS_STOOD_STILL.swap(false, Ordering::Relaxed) {
                     eprintln!("cmux-herdr watch: the computer or this process slept, or the clock was set; reading everything again");
                     stream.leave();
                     lost = true;
