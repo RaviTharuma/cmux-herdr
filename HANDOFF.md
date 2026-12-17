@@ -6,7 +6,7 @@ Last updated: 2026-12-17. Read docs/superpowers/specs/2026-12-16-native-sync-des
 work[6]{order,item,branch,state}:
   1,Compatibility with Herdr 0.9.5 and cmux 0.65.2,fix/herdr-095-compat,merged
   2,Reconnect and restore,feat/reconnect,done
-  3,Divider resizing,feat/divider-resize,done
+  3,Divider resizing,feat/divider-resize,awaiting review and merge
   4,Two-way layout sync,feat/layout-sync,not started
   5,Multi-machine navigation,feat/multi-machine,not started
   6,Version PR and notes (no tag without the maintainer's go),release/next,not started
@@ -14,6 +14,8 @@ work[6]{order,item,branch,state}:
 
 ## Gotchas
 
+- An empty cmux resize reply does not establish agreement. The next projection
+  reads the divider again before deciding whether another resize is needed.
 - Dividers: `src/divider_sync.rs` finds what moved in cmux, the projection moves cmux. The
   failure cases are tests in `tests/divider_sync.rs`. `tree` in cmux shows an old position
   for a while after a resize, so a position only counts as a change when it is neither the

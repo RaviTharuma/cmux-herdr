@@ -1486,8 +1486,10 @@ fn set_split_ratio_with<R: CmuxRunner>(
             break;
         };
         let reply = cmux_json_once(runner, &args, workspace)?;
-        if !divider.note_move(points, &reply) {
-            break;
+        match divider.note_move(points, &reply) {
+            Some(true) => {}
+            Some(false) => break,
+            None => return Ok(false),
         }
     }
     divider.note_moved(viewer, ratio);

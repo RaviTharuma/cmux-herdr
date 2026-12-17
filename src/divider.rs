@@ -55,16 +55,12 @@ impl Divider {
     }
 
     /// Take over what cmux did with a move. Its reply is exact, while `tree` and
-    /// `list-panes` can be some 100 ms behind an earlier resize. False when the
-    /// reply does not tell.
-    pub fn note_move(&mut self, points: f64, reply: &Value) -> bool {
+    /// `list-panes` can be some 100 ms behind an earlier resize. `None` means the
+    /// reply did not confirm a position; `Some(false)` is a confirmed no-op.
+    pub fn note_move(&mut self, points: f64, reply: &Value) -> Option<bool> {
         let number = |key: &str| reply.get(key).and_then(Value::as_f64);
-        let (Some(old), Some(new)) = (
-            number("old_divider_position"),
-            number("new_divider_position"),
-        ) else {
-            return false;
-        };
+        let old = number("old_divider_position")?;
+        let new = number("new_divider_position")?;
         self.position = new;
         self.moved_ms = Some(now_ms());
         // A correction by a few points does not hide where the move began.
@@ -74,7 +70,7 @@ impl Divider {
         if new != old {
             self.span = points / (new - old);
         }
-        new != old
+        Some(new != old)
     }
 
     /// Start from the last move instead of what cmux shows, which can be older.

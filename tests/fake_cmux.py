@@ -442,6 +442,8 @@ class Cmux:
         return node
 
     def resize(self, params):
+        if self.state.pop("empty_resize_reply", False):
+            return {}
         self.resolve("workspace", params.get("workspace_id", self.state["workspace"]))
         pane = self.resolve("pane", params.get("pane_id"))
         ancestors = self.ancestors(pane)

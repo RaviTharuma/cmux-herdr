@@ -356,6 +356,18 @@ fn an_older_tool_turns_the_way_back_off_with_one_line() {
 }
 
 #[test]
+fn an_empty_cmux_reply_does_not_hide_an_unapplied_resize() {
+    let run = Run::start(&two_panes(), json!({}), &[], "H0.50(p1,p2)");
+    run.switch_cmux("empty_resize_reply", json!(true));
+    run.herdr.drag("w1:t1", ROOT, 0.65);
+    assert!(wait_until(SOON, || run.writes().1 > 0));
+    run.herdr.drag("w1:t1", ROOT, 0.65);
+    assert!(run.gets("H0.65(p1,p2)"), "{}", run.shape());
+    run.assert_settled();
+    assert_eq!(run.writes(), (0, 2));
+}
+
+#[test]
 fn a_lost_answer_is_looked_up_and_not_sent_again() {
     let run = Run::start(&two_panes(), json!({}), &[], "H0.50(p1,p2)");
     run.herdr.lose_replies("layout.set_split_ratio");
