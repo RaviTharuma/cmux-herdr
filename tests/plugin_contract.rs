@@ -4,6 +4,11 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
+use std::sync::{Mutex, PoisonError};
+
+/// Held by a test that writes a program and runs it. A process that another test starts
+/// meanwhile holds the file open for a moment, and Linux then refuses to run it.
+static PROGRAMS: Mutex<()> = Mutex::new(());
 
 fn executable(path: &Path) -> bool {
     fs::metadata(path)
@@ -55,9 +60,7 @@ fn copy_executable(from: &Path, to: &Path) {
 
 #[test]
 fn launchers_exec_cached_binary_and_resolve_symlink() {
-    // Keep direct and symlink execution in one test. Some overlay filesystems
-    // transiently return ETXTBSY when separate tests execute freshly copied
-    // scripts concurrently.
+    let _programs = PROGRAMS.lock().unwrap_or_else(PoisonError::into_inner);
     let source = Path::new(env!("CARGO_MANIFEST_DIR"));
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("checkout");
@@ -100,6 +103,7 @@ fn launchers_exec_cached_binary_and_resolve_symlink() {
 
 #[test]
 fn installer_link_failure_preserves_source_and_leaves_no_launcher() {
+    let _programs = PROGRAMS.lock().unwrap_or_else(PoisonError::into_inner);
     let source = Path::new(env!("CARGO_MANIFEST_DIR"));
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("checkout");
