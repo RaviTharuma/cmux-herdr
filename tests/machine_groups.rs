@@ -359,19 +359,78 @@ fn a_viewer_moves_on_when_its_pane_is_closed() {
     let mut network = Network::start();
     let alpha = network.add_with_server("alpha", &["api"]);
     network.machines(&["open", "alpha"]);
-    let _watch = network.watch();
+    let before = network.find_uuid("api");
+    let mut viewer = network.view("alpha", "api");
+    wait_for_viewer(&alpha);
     let mut other = snapshot(&["api"]);
     other["panes"][0]["pane_id"] = json!("w1:p7");
     alpha.set_snapshot(other);
+    let _watch = network.watch();
     let has_moved = || {
         network.rows("alpha")[0]
             .command
             .ends_with("attach-pane w1:p7")
     };
     assert!(wait_until(SOON, has_moved), "{:?}", network.rows("alpha"));
+    assert!(viewer.is_running(), "cmux would close the only terminal");
+    assert_eq!(network.find_uuid("api"), before);
     assert_eq!(network.titles("alpha"), ["api"]);
     let created = |call: &&String| call.starts_with("rpc workspace.create");
     assert_eq!(network.changes().iter().filter(created).count(), 1);
+}
+
+#[test]
+fn a_group_keeps_its_status_when_one_workspace_replaces_another() {
+    let mut network = Network::start();
+    network.default.set_snapshot(snapshot(&["api"]));
+    network.machines(&["open", THIS_COMPUTER]);
+    let before = network.find_group(THIS_COMPUTER).unwrap()["id"].clone();
+    let params = json!({"title": "mine", "group_id": before, "focus": false});
+    network.ask_cmux(&["rpc", "workspace.create", &params.to_string()]);
+    let _watch = network.watch();
+    let mut replacement = snapshot(&["api", "later"]);
+    for key in ["workspaces", "tabs", "panes"] {
+        replacement[key].as_array_mut().unwrap().remove(0);
+    }
+    network.default.set_snapshot(replacement);
+    assert!(wait_until(SOON, || network.titles(THIS_COMPUTER) == ["mine", "later"]));
+    network.default.stop();
+    assert!(wait_until(5 * SOON, || network
+        .rows(THIS_COMPUTER)
+        .iter()
+        .any(
+            |row| row.title == "later" && row.status == "server stopped"
+        )));
+    assert_eq!(network.icon(THIS_COMPUTER), "wifi.slash");
+    assert_eq!(network.find_group(THIS_COMPUTER).unwrap()["id"], before);
+}
+
+#[test]
+fn watch_does_not_reopen_a_group_that_the_person_closed() {
+    let network = Network::start();
+    network.default.set_snapshot(snapshot(&["api", "docs"]));
+    network.machines(&["open", THIS_COMPUTER]);
+    network.close_by_hand("api");
+    network.close_by_hand("docs");
+    assert!(network.find_group(THIS_COMPUTER).is_none());
+    let _watch = network.watch();
+
+    let mut replacement = snapshot(&["api", "unused", "new"]);
+    for key in ["workspaces", "tabs", "panes"] {
+        replacement[key].as_array_mut().unwrap().remove(1);
+    }
+    network.default.set_snapshot(replacement);
+    assert!(wait_until(SOON, || {
+        let saved = fs::read_to_string(network.path("state/cmux-herdr/machines.json")).unwrap();
+        !saved.contains("\"w2\":")
+    }));
+    assert!(!wait_until(Duration::from_secs(3), || network
+        .find_group(THIS_COMPUTER)
+        .is_some()));
+    network.machines(&["open", THIS_COMPUTER]);
+    let mut titles = network.titles(THIS_COMPUTER);
+    titles.sort();
+    assert_eq!(titles, ["api", "new"]);
 }
 
 #[test]
@@ -608,6 +667,34 @@ fn go_shows_the_workspace_of_the_named_machine() {
     network.refuse(&["go", "gamma", "api"], "not open");
     network.close_by_hand("api");
     network.refuse(&["go", "alpha", "api"], "closed");
+}
+
+#[test]
+fn an_offline_machine_gets_its_viewers_back_after_cmux_restarts() {
+    let mut network = Network::start();
+    network.default.set_snapshot(snapshot(&["api"]));
+    network.machines(&["open", THIS_COMPUTER]);
+    let before = network.find_uuid("api");
+    let _watch = network.watch();
+    network.wait_for_state(THIS_COMPUTER, "server.rack", "idle");
+    network.default.stop();
+    network.wait_for_state(THIS_COMPUTER, "wifi.slash", "server stopped");
+    network.ask_cmux(&["fake-restart"]);
+    assert!(
+        wait_until(2 * SOON, || network.rows(THIS_COMPUTER)[0]
+            .command
+            .ends_with("attach-pane w1:p1")),
+        "{:?}",
+        network.rows(THIS_COMPUTER)
+    );
+    let mut viewer = network.view(THIS_COMPUTER, "api");
+    viewer.type_text("discard while offline\r");
+    let socket = network.path("config/herdr/herdr.sock");
+    let server = FakeHerdr::start(&socket, snapshot(&["api"]));
+    wait_for_viewer(&server);
+    viewer.type_text("after reconnect\r");
+    assert!(wait_until(SOON, || typed(&server) == "after reconnect\r"));
+    assert_eq!(network.find_uuid("api"), before);
 }
 
 #[test]

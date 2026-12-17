@@ -167,7 +167,14 @@ impl MachineGroup {
         let has_new = wanted
             .iter()
             .any(|item| !self.workspaces.contains_key(&item.id));
-        let mut is_there = listing.find_group(&self.external_id()).is_some();
+        let shown_group = listing.find_group(&self.external_id());
+        let mut is_there = shown_group.is_some();
+        if let Some(id) = shown_group.and_then(|group| group["id"].as_str()) {
+            if self.group_id.as_deref() != Some(id) {
+                self.group_id = Some(id.into());
+                self.icon.clear();
+            }
+        }
         // A group that a person took away comes back only when they ask for it.
         if is_asked || has_new && self.group_id.is_none() {
             if !is_there || self.group_id.is_none() {
@@ -194,11 +201,19 @@ impl MachineGroup {
             errors.extend(self.drop_closed(runner, listing, snapshot).err());
         }
         if state != MachineState::Online {
-            for row in self.workspaces.values_mut() {
+            for (id, mut row) in self.workspaces.clone() {
                 let found = listing.find_workspace(&row.workspace_id, &row.surface_id);
                 if found.is_some() {
+                    if listing.find_command(&row.surface_id) == Some(None)
+                        && row.boot_id != self.boot_id
+                        && row.is_free(runner, &self.boot_id)
+                    {
+                        let title = row.title.clone();
+                        errors.extend(self.start_viewer(runner, &mut row, &title).err());
+                    }
                     errors.extend(row.show_status(runner, &state.to_string(), AWAY_ICON).err());
                 }
+                self.workspaces.insert(id, row);
             }
         }
         store(self, save)?;
@@ -279,7 +294,7 @@ impl MachineGroup {
         store(self, save)?;
         let is_in_group = made["group_id"].as_str() == self.group_id.as_deref();
         let started = if is_in_group {
-            self.start_viewer(runner, &mut row, item)
+            self.start_viewer(runner, &mut row, &item.title)
         } else {
             Err(MirrorError(
                 "cmux put a workspace outside of its group".into(),
@@ -292,7 +307,7 @@ impl MachineGroup {
                 Err(failed) if !is_not_found(&failed) => {}
                 _ => {
                     self.workspaces.remove(&item.id);
-                    self.forget_empty_group(listing);
+                    self.forget_removed_group(runner);
                 }
             }
             store(self, save)?;
@@ -363,7 +378,7 @@ impl MachineGroup {
                 row.boot_id = self.boot_id.clone();
                 if is_pane_gone {
                     row.pane_id = item.pane_id.clone();
-                    self.start_viewer(runner, row, item)?;
+                    self.start_viewer(runner, row, &item.title)?;
                 }
             }
             // cmux was restarted and shows a shell in its place.
@@ -374,7 +389,7 @@ impl MachineGroup {
                 if is_pane_gone {
                     row.pane_id = item.pane_id.clone();
                 }
-                self.start_viewer(runner, row, item)?;
+                self.start_viewer(runner, row, &item.title)?;
             }
             _ => {}
         }
@@ -385,11 +400,11 @@ impl MachineGroup {
         &self,
         runner: &mut R,
         row: &mut MachineWorkspace,
-        item: &Wanted,
+        title: &str,
     ) -> Result<(), MirrorError> {
         let command = self.make_command(&row.pane_id);
         let workspace = Some(row.workspace_id.as_str());
-        launch_surface_with(runner, &row.surface_id, &item.title, &command, workspace).map_err(
+        launch_surface_with(runner, &row.surface_id, title, &command, workspace).map_err(
             |error| {
                 // Without the long command in it.
                 let reason = error.0.rsplit(" failed: ").next().unwrap_or_default();
@@ -446,24 +461,28 @@ impl MachineGroup {
             rows.all(|row| row.workspace_id != **id)
         };
         let gone: Vec<String> = self.workspaces.keys().filter(is_gone).cloned().collect();
+        let mut has_closed = false;
         for id in &gone {
-            self.close_workspace(runner, id)?;
+            let row = &self.workspaces[id];
+            let is_shown = listing
+                .find_workspace(&row.workspace_id, &row.surface_id)
+                .is_some();
+            let reason = self.close_workspace(runner, id)?;
+            has_closed |= is_shown && reason.is_none();
             self.workspaces.remove(id);
         }
-        if !gone.is_empty() {
-            self.forget_empty_group(listing);
+        if has_closed && listing.find_group(&self.external_id()).is_some() {
+            self.forget_removed_group(runner);
         }
         Ok(())
     }
 
     /// cmux takes a group away with its last workspace. The next one makes a new group.
-    fn forget_empty_group(&mut self, listing: &CmuxListing) {
-        let mut rows = self.workspaces.values();
-        let is_shown = |row: &MachineWorkspace| {
-            let found = listing.find_workspace(&row.workspace_id, &row.surface_id);
-            found.is_some()
-        };
-        if !rows.any(is_shown) {
+    fn forget_removed_group<R: CmuxRunner>(&mut self, runner: &mut R) {
+        // Only after closing a workspace ourselves, and only from a fresh answer.
+        if CmuxListing::read(runner)
+            .is_ok_and(|listing| listing.find_group(&self.external_id()).is_none())
+        {
             self.group_id = None;
         }
     }

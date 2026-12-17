@@ -1,6 +1,6 @@
 # Handoff
 
-Last updated: 2026-12-17. Read docs/superpowers/specs/2026-12-16-native-sync-design.md first.
+Last updated: 2026-12-17 (machine review worker). Read docs/superpowers/specs/2026-12-16-native-sync-design.md first.
 
 ```toon
 work[6]{order,item,branch,state}:
@@ -8,7 +8,7 @@ work[6]{order,item,branch,state}:
   2,Reconnect and restore,feat/reconnect,done
   3,Divider resizing,feat/divider-resize,not started
   4,Two-way layout sync,feat/layout-sync,not started
-  5,Multi-machine navigation,feat/multi-machine,done (machines; --machine; groups in cmux)
+  5,Multi-machine navigation,feat/multi-machine,review fixes in progress
   6,Version PR and notes (no tag without the maintainer's go),release/next,not started
 ```
 
@@ -22,6 +22,12 @@ disposable session and the isolated copy of cmux 0.65.2.
 
 Open: no service starts `machines watch` by itself. Workspaces keep the order in which
 they were made. The screen of a viewer shows one pane, not the splits of the workspace.
+
+The viewer now keeps its terminal open and drops input after the shown pane closes.
+Otherwise cmux closes the last terminal's workspace before `machines watch` can
+retarget it. The PTY regression and the two affected suites passed on Linux. Repeat
+the pane-close scenario in the isolated cmux app on the final commit; the Linux
+tests do not exercise cmux's actual child-exit behavior.
 
 ## Gotchas
 
