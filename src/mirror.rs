@@ -1124,17 +1124,30 @@ pub fn cmux_json_with<R: CmuxRunner>(
     }
     let output = runner.run(&with_json, workspace)?;
     if output.returncode == 0 {
-        return match parse_cmux_json(&output.stdout)
-            .map_err(|error| MirrorError(error.to_string()))?
-        {
-            Some(parsed) => Ok(parsed),
-            None => Ok(json!({"ok": true, "stdout": output.stdout.trim()})),
-        };
+        return read_reply(&output);
     }
     let output = runner.run(args, workspace)?;
     if output.returncode != 0 {
         return Err(command_error(args, &output));
     }
+    read_reply(&output)
+}
+
+/// Run a command once. After a failure cmux may have carried it out all the same.
+pub(crate) fn cmux_json_once<R: CmuxRunner>(
+    runner: &mut R,
+    args: &[String],
+    workspace: Option<&str>,
+) -> Result<Value, MirrorError> {
+    let args = [args, &["--json".to_string()]].concat();
+    let output = runner.run(&args, workspace)?;
+    if output.returncode != 0 {
+        return Err(command_error(&args, &output));
+    }
+    read_reply(&output)
+}
+
+fn read_reply(output: &CmdOutput) -> Result<Value, MirrorError> {
     match parse_cmux_json(&output.stdout).map_err(|error| MirrorError(error.to_string()))? {
         Some(parsed) => Ok(parsed),
         None => Ok(json!({"ok": true, "stdout": output.stdout.trim()})),
@@ -1444,17 +1457,19 @@ fn runs_viewer<R: CmuxRunner>(
         .is_some_and(|command| shows_pane(command, pane_id)))
 }
 
-/// Bring the divider in front of `surface` to `ratio`. False when cmux cannot
-/// place it yet or has another divider there, so that a later run tries again.
+/// Bring the divider in front of `surface` to `ratio` and note that in its `viewer`.
+/// False when cmux cannot place it yet or has another divider there, so that a later
+/// run tries again.
 fn set_split_ratio_with<R: CmuxRunner>(
     runner: &mut R,
+    viewer: &mut Value,
     surface: &str,
     direction: &str,
     ratio: f64,
     workspace: Option<&str>,
 ) -> Result<bool, MirrorError> {
     // Herdr and cmux both stop a divider at these bounds.
-    let ratio = ratio.clamp(0.1, 0.9);
+    let target = ratio.clamp(0.1, 0.9);
     let read =
         |runner: &mut R, command: &str| cmux_json_with(runner, &with_both_ids(command), workspace);
     let listing = read(runner, "list-panes")?;
@@ -1465,15 +1480,17 @@ fn set_split_ratio_with<R: CmuxRunner>(
     else {
         return Ok(false);
     };
+    divider.recall_move(viewer);
     for _ in 0..3 {
-        let Some((points, args)) = divider.plan_move(ratio) else {
+        let Some((points, args)) = divider.plan_move(target) else {
             break;
         };
-        let reply = cmux_json_with(runner, &args, workspace)?;
+        let reply = cmux_json_once(runner, &args, workspace)?;
         if !divider.note_move(points, &reply) {
             break;
         }
     }
+    divider.note_moved(viewer, ratio);
     Ok(true)
 }
 
@@ -1952,10 +1969,12 @@ pub fn apply_mirror_plan_with<R: CmuxRunner>(
                         (action.surface_id.as_deref(), action.ratio)
                     {
                         let direction = &action.split_direction;
-                        if set_split_ratio_with(runner, surface, direction, ratio, workspace)? {
-                            mirrors
-                                .entry(action.pane_id.clone())
-                                .or_insert_with(|| json!({}))["split_ratio"] = json!(ratio);
+                        let viewer = mirrors
+                            .entry(action.pane_id.clone())
+                            .or_insert_with(|| json!({}));
+                        if set_split_ratio_with(
+                            runner, viewer, surface, direction, ratio, workspace,
+                        )? {
                             ratios.push(action.pane_id.clone());
                         }
                     }
@@ -2101,13 +2120,11 @@ pub fn apply_mirror_plan_with<R: CmuxRunner>(
                     if action.op == "create_split" {
                         if let (Some(surface), Some(ratio)) = (surface.as_deref(), action.ratio) {
                             let direction = &action.split_direction;
-                            match set_split_ratio_with(runner, surface, direction, ratio, workspace)
-                            {
-                                Ok(true) => {
-                                    mirrors.get_mut(&action.pane_id).unwrap()["split_ratio"] =
-                                        json!(ratio);
-                                    ratios.push(action.pane_id.clone());
-                                }
+                            let viewer = mirrors.get_mut(&action.pane_id).unwrap();
+                            match set_split_ratio_with(
+                                runner, viewer, surface, direction, ratio, workspace,
+                            ) {
+                                Ok(true) => ratios.push(action.pane_id.clone()),
                                 Ok(false) => {}
                                 Err(error) => {
                                     errors.push(format!("set_ratio {}: {error}", action.pane_id))

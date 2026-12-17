@@ -2,18 +2,28 @@
 
 use std::collections::HashMap;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
+use crate::handoff::now_ms;
 use crate::layout::{pane_rects_from_dicts, tree_from_rects, LayoutNode, LayoutRect};
+
+/// So long cmux may show the position from before a move. Most are there within 0.2 s;
+/// one took more than 5 s.
+pub const LATE_MS: i64 = 10_000;
 
 /// The divider in front of a mirrored pane.
 pub struct Divider {
+    /// The cmux pane behind it.
+    pub pane_id: String,
     /// The panes lie side by side.
     pub is_horizontal: bool,
     /// The panes that touch it on either side.
     before: String,
     after: String,
-    position: f64,
+    pub position: f64,
+    /// When the plugin moved it, and from where.
+    moved_ms: Option<i64>,
+    moved_from: Option<f64>,
     /// Size of the split in points.
     span: f64,
 }
@@ -56,11 +66,48 @@ impl Divider {
             return false;
         };
         self.position = new;
+        self.moved_ms = Some(now_ms());
+        // A correction by a few points does not hide where the move began.
+        if self.moved_from.is_none() || (new - old).abs() > 0.01 {
+            self.moved_from = Some(old);
+        }
         if new != old {
             self.span = points / (new - old);
         }
         new != old
     }
+
+    /// Start from the last move instead of what cmux shows, which can be older.
+    pub fn recall_move(&mut self, viewer: &Value) {
+        let moved_ms = viewer["cmux_ratio_ms"].as_i64();
+        let is_recent = |at: &i64| (0..LATE_MS).contains(&(now_ms() - at));
+        let Some(position) = viewer["cmux_ratio"].as_f64() else {
+            return;
+        };
+        if viewer["cmux_ratio_pane"] == self.pane_id.as_str()
+            && moved_ms.is_some_and(|at| is_recent(&at))
+        {
+            self.position = position;
+            self.moved_ms = moved_ms;
+            self.moved_from = viewer["cmux_ratio_before"].as_f64();
+        }
+    }
+
+    /// Keep the result of a move with the viewer.
+    pub fn note_moved(&self, viewer: &mut Value, ratio: f64) {
+        note_agreement(viewer, ratio, &self.pane_id, self.position);
+        viewer["cmux_ratio_ms"] = json!(self.moved_ms);
+        viewer["cmux_ratio_before"] = json!(self.moved_from);
+    }
+}
+
+/// Keep with the viewer behind a divider what both sides agree on: the ratio of Herdr,
+/// and where cmux says that the divider in front of this pane is.
+pub fn note_agreement(viewer: &mut Value, ratio: f64, cmux_pane: &str, position: f64) {
+    viewer["split_ratio"] = json!(ratio);
+    viewer["cmux_ratio"] = json!(position);
+    viewer["cmux_ratio_pane"] = json!(cmux_pane);
+    viewer["cmux_ratio_ms"] = Value::Null;
 }
 
 /// Find the divider in front of `surface`, or `None` when cmux cannot tell where
@@ -76,7 +123,7 @@ pub fn find_divider(tree: &Value, listing: &Value, surface: &str) -> Option<Divi
             continue;
         }
         let pane_id = pane.get("id")?.as_str()?;
-        let frame = serde_json::json!({"pane_id": pane_id, "rect": pane.get("pixel_frame")?});
+        let frame = json!({"pane_id": pane_id, "rect": pane.get("pixel_frame")?});
         rects.extend(pane_rects_from_dicts(&[frame]));
         if has_surface(pane, surface) {
             own = Some(pane_id);
@@ -97,6 +144,9 @@ pub fn find_divider(tree: &Value, listing: &Value, surface: &str) -> Option<Divi
         split.rect.height
     };
     Some(Divider {
+        pane_id: own.to_string(),
+        moved_ms: None,
+        moved_from: None,
         is_horizontal,
         before: edge_pane(&split.children[0], &split.kind, true)?,
         after: edge_pane(&split.children[1], &split.kind, false)?,
@@ -119,24 +169,30 @@ fn find_layout(
     rects: &HashMap<&str, LayoutRect>,
     pane_id: &str,
 ) -> Option<LayoutNode> {
+    let rect_of = |pane_id: &str| rects.get(pane_id).copied();
     let windows = tree.get("windows")?.as_array()?.iter();
     windows
         .filter_map(|window| window.get("workspaces")?.as_array())
         .flatten()
-        .filter_map(|workspace| layout_node(workspace.get("layout")?, rects))
+        .filter_map(|workspace| layout_node(workspace.get("layout")?, &rect_of))
         .find(|root| root.pane_ids_in_order().iter().any(|id| id == pane_id))
 }
 
-fn layout_node(raw: &Value, rects: &HashMap<&str, LayoutRect>) -> Option<LayoutNode> {
+/// The `layout` of a workspace without sizes, which a hidden one does not have.
+pub fn read_layout(raw: &Value) -> Option<LayoutNode> {
+    layout_node(raw, &|_| Some(LayoutRect::default()))
+}
+
+fn layout_node(raw: &Value, rect_of: &dyn Fn(&str) -> Option<LayoutRect>) -> Option<LayoutNode> {
     if let Some(pane) = raw.get("pane") {
         let pane_id = pane.get("id")?.as_str()?;
-        let rect = *rects.get(pane_id)?;
+        let rect = rect_of(pane_id)?;
         return Some(LayoutNode::leaf(Some(pane_id.to_string()), rect));
     }
     let [first, second] = raw.get("children")?.as_array()?.as_slice() else {
         return None;
     };
-    let children = vec![layout_node(first, rects)?, layout_node(second, rects)?];
+    let children = vec![layout_node(first, rect_of)?, layout_node(second, rect_of)?];
     Some(LayoutNode {
         kind: raw.get("direction")?.as_str()?.to_string(),
         pane_id: None,
@@ -148,7 +204,7 @@ fn layout_node(raw: &Value, rects: &HashMap<&str, LayoutRect>) -> Option<LayoutN
 
 /// The split whose second child starts with this pane: the one that was made
 /// when the pane was split off.
-fn split_before<'a>(node: &'a LayoutNode, pane_id: &str) -> Option<&'a LayoutNode> {
+pub fn split_before<'a>(node: &'a LayoutNode, pane_id: &str) -> Option<&'a LayoutNode> {
     let second = node.children.get(1)?;
     if second.pane_ids_in_order().first().map(String::as_str) == Some(pane_id) {
         return Some(node);

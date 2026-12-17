@@ -155,6 +155,10 @@ pub fn build_parser() -> Command {
         Arg::new("pills-only")
             .long("pills-only")
             .action(ArgAction::SetTrue),
+    )
+    .arg(
+        bool_opt("no-cmux-ratios")
+            .help("Do not move the Herdr divider when you move its divider in cmux"),
     );
     let mirror = mirror_args(sync_args(Command::new("mirror").about(
         "Project Herdr tabs/panes into real cmux tabs/splits (userspace ssh-tmux analogue)",
@@ -2403,6 +2407,9 @@ fn diagnose_install() -> Value {
     checks.push(crate::event_stream::check_event_stream(
         &event_stream_record_path(),
     ));
+    checks.push(crate::divider_sync::check_dividers(
+        &event_stream_record_path(),
+    ));
 
     let fingerprint = state::collect_host_fingerprint(&SystemEnv);
     let fingerprint_json = doctor_fingerprint_json(&fingerprint);
@@ -3225,6 +3232,9 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
     };
     writer.last_request_ms = crate::handoff::now_ms();
     let writes_viewers = (b(m, "mirror") || tmux_parity(m)) && !b(m, "dry-run");
+    let is_wanted = tmux_parity(m) && writes_viewers && !b(m, "no-cmux-ratios");
+    let mut dividers = crate::divider_sync::DividerSync::new(is_wanted);
+    let mut last_turn = std::time::Instant::now();
 
     let mut initial = true;
     let mut offline_pause: Option<Duration> = None;
@@ -3315,16 +3325,19 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
             }
             if let Some(stream) = stream.as_mut() {
                 let waiting = ClockReading::now();
+                // A look at the dividers can come before the next turn.
+                let rest = wait.saturating_sub(last_turn.elapsed());
+                let pause = dividers.limit_wait(if rest.is_zero() { wait } else { rest });
                 let (events, lost) = if stream.is_open() {
-                    stream.wait(wait)
+                    stream.wait(pause)
                 } else {
                     if !is_back {
-                        watch_pause(wait);
+                        watch_pause(pause);
                     }
                     (Vec::new(), false)
                 };
                 let mut lost = stream.leave_replaced_server() || lost;
-                if clocks.has_jumped() || waiting.has_overrun(wait) {
+                if clocks.has_jumped() || waiting.has_overrun(pause) {
                     eprintln!("cmux-herdr watch: the computer or this process slept, or the clock was set; reading everything again");
                     stream.leave();
                     lost = true;
@@ -3351,19 +3364,33 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
                 if event_gap || panes_changed || !stream.is_open() {
                     event_gap |= stream.refresh();
                 }
-                watch_apply_events(
-                    m,
-                    &mut writer,
-                    live_host.as_mut(),
-                    pump.as_mut(),
-                    &events,
-                    event_gap,
-                )?;
-                if event_gap {
-                    last_resync = Some(std::time::Instant::now());
+                let has_news = event_gap || !events.is_empty();
+                if has_news || last_turn.elapsed() >= wait {
+                    last_turn = std::time::Instant::now();
+                    watch_apply_events(
+                        m,
+                        &mut writer,
+                        live_host.as_mut(),
+                        pump.as_mut(),
+                        &events,
+                        event_gap,
+                    )?;
+                    if event_gap {
+                        last_resync = Some(std::time::Instant::now());
+                    }
+                    if has_news || live_host.is_none() {
+                        stream.note_refresh();
+                    }
                 }
-                if event_gap || !events.is_empty() || live_host.is_none() {
-                    stream.note_refresh();
+                if has_news {
+                    dividers.note_projection();
+                }
+                if live_host.is_some() && writer.waits_for().is_none() {
+                    if dividers.look(&mut writer) {
+                        watch_project(m, &mut writer)?;
+                        dividers.note_projection();
+                    }
+                    stream.note_dividers(&dividers.report);
                 }
             } else {
                 watch_project(m, &mut writer)?;
