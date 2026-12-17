@@ -40,6 +40,7 @@ pub fn open_machines(names: &[String], is_all: bool) -> Result<bool, String> {
             let name = std::mem::replace(&mut group, known).name;
             group.name = name;
         }
+        group.opened_at = crate::handoff::now_ms();
         let result = group.update(&mut runner, &listing, &answer, true, &mut |group| {
             record.groups.insert(key.clone(), group.clone());
             record.save()
@@ -131,6 +132,9 @@ pub fn close_machines(names: &[String], is_all: bool) -> Result<(), String> {
 }
 
 fn find_open_machine(record: &MachineRecord, name: &str) -> Result<String, String> {
+    if record.groups.contains_key(name) {
+        return Ok(name.into());
+    }
     let mut groups = record.groups.iter();
     let is_named = |group: &MachineGroup| {
         group.name == name || group.machine_id.as_deref().is_some_and(|id| id == name)
@@ -142,7 +146,13 @@ fn find_open_machine(record: &MachineRecord, name: &str) -> Result<String, Strin
             "machine {name:?} is not open; `cmux-herdr machines open` shows it in cmux"
         )),
         [key] => Ok(key.clone()),
-        _ => Err(format!("machine {name:?} is ambiguous; use its id")),
+        _ => {
+            let ids: Vec<_> = keys.iter().map(|key| key.as_str()).collect();
+            Err(format!(
+                "machine {name:?} is ambiguous; use its id: {}",
+                ids.join(", ")
+            ))
+        }
     }
 }
 

@@ -1580,7 +1580,7 @@ fn focus_surface_with<R: CmuxRunner>(
 
 /// Give a person their place back after a command started in `surface`, which
 /// cmux then focuses. `tab` is the tab that its pane showed before.
-fn restore_focus_with<R: CmuxRunner>(
+pub(crate) fn restore_focus_with<R: CmuxRunner>(
     runner: &mut R,
     surface: &str,
     focus_before: &HashSet<String>,
@@ -2195,7 +2195,10 @@ pub fn resolve_cmux_workspace(explicit: Option<&str>) -> Option<String> {
 }
 
 /// Every id of the surface that has the focus in cmux, as UUID and as ref.
-fn focused_surface_ids<R: CmuxRunner>(runner: &mut R, workspace: Option<&str>) -> HashSet<String> {
+pub(crate) fn focused_surface_ids<R: CmuxRunner>(
+    runner: &mut R,
+    workspace: Option<&str>,
+) -> HashSet<String> {
     let mut found = HashSet::new();
     for args in [vec!["--id-format", "both", "identify"], vec!["identify"]] {
         let args: Vec<String> = args.into_iter().map(str::to_string).collect();

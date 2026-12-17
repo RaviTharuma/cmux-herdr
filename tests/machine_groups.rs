@@ -380,6 +380,44 @@ fn a_viewer_moves_on_when_its_pane_is_closed() {
 }
 
 #[test]
+fn retargeting_a_viewer_does_not_take_focus_from_another_split() {
+    let network = Network::start();
+    network.default.set_snapshot(snapshot(&["api"]));
+    network.machines(&["open", THIS_COMPUTER]);
+    let workspace = network.find_uuid("api");
+    let original =
+        network.ask_cmux(&["--id-format", "both", "identify", "--workspace", &workspace]);
+    let viewer = text(&original["focused"]["surface_id"]);
+    let split = network.ask_cmux(&[
+        "--id-format",
+        "both",
+        "new-split",
+        "right",
+        "--surface",
+        &viewer,
+        "--workspace",
+        &workspace,
+    ]);
+    let local = text(&split["surface_id"]);
+    network.ask_cmux(&["focus-panel", "--panel", &local, "--workspace", &workspace]);
+    let focus = || {
+        network.ask_cmux(&["--id-format", "both", "identify", "--workspace", &workspace])["focused"]
+            ["surface_id"]
+            .clone()
+    };
+    assert_eq!(focus(), local);
+
+    let mut replacement = snapshot(&["api"]);
+    replacement["panes"][0]["pane_id"] = json!("w1:p7");
+    network.default.set_snapshot(replacement);
+    network.machines(&["open", THIS_COMPUTER]);
+    assert!(network.rows(THIS_COMPUTER)[0]
+        .command
+        .ends_with("attach-pane w1:p7"));
+    assert_eq!(focus(), local);
+}
+
+#[test]
 fn a_group_keeps_its_status_when_one_workspace_replaces_another() {
     let mut network = Network::start();
     network.default.set_snapshot(snapshot(&["api"]));
@@ -403,6 +441,37 @@ fn a_group_keeps_its_status_when_one_workspace_replaces_another() {
         )));
     assert_eq!(network.icon(THIS_COMPUTER), "wifi.slash");
     assert_eq!(network.find_group(THIS_COMPUTER).unwrap()["id"], before);
+}
+
+#[test]
+fn a_cached_watch_answer_does_not_close_a_workspace_just_opened() {
+    let network = Network::start();
+    let server = &network.default;
+    network.machines(&["open", THIS_COMPUTER]);
+    let mut old = snapshot(&["home"]);
+    old["workspaces"][0]["agent_status"] = json!("blocked");
+    server.set_snapshot(old);
+    let watch = network.watch();
+    network.wait_for_state(THIS_COMPUTER, "server.rack", "blocked");
+    let pid = rustix::process::Pid::from_child(&watch.0);
+    let lock = File::open(network.path("state/cmux-herdr/machines.lock")).unwrap();
+    flock(&lock, FlockOperation::LockExclusive).unwrap();
+    kill_process(pid, Signal::STOP).unwrap();
+    drop(lock);
+
+    let mut current = snapshot(&["home", "new"]);
+    server.set_snapshot(current.clone());
+    network.machines(&["open", THIS_COMPUTER]);
+    let opened = network.find_uuid("new");
+    current["workspaces"][1]["agent_status"] = json!("working");
+    server.set_snapshot(current);
+    server.delay_reply("session.snapshot", Duration::from_millis(1500));
+    kill_process(pid, Signal::CONT).unwrap();
+    assert!(wait_until(2 * SOON, || network
+        .rows(THIS_COMPUTER)
+        .iter()
+        .any(|row| row.title == "new" && row.status == "working")));
+    assert_eq!(network.find_uuid("new"), opened);
 }
 
 #[test]
@@ -644,6 +713,59 @@ fn close_removes_only_what_the_plugin_made() {
     let left = cmux["extra"].as_array().unwrap();
     assert_eq!(left.len(), 3, "{left:#?}");
     assert!(cmux["surfaces"]["surface:1"].is_object());
+}
+
+#[test]
+fn local_sessions_can_be_selected_by_id_when_their_labels_match() {
+    let network = Network::start();
+    let socket = network.path("other.sock");
+    let _other = FakeHerdr::start(&socket, snapshot(&["docs"]));
+    network.machines(&["open", THIS_COMPUTER]);
+    let opened = network
+        .plugin(&["machines", "open", THIS_COMPUTER])
+        .env("HERDR_SOCKET_PATH", socket)
+        .output()
+        .unwrap();
+    assert!(opened.status.success(), "{opened:?}");
+    let ambiguous = network.run(&["machines", "go", THIS_COMPUTER, "w1"]);
+    assert!(!ambiguous.status.success());
+    let error = String::from_utf8_lossy(&ambiguous.stderr);
+    let (_, ids) = error.trim().split_once("use its id: ").expect(&error);
+    let ids: Vec<_> = ids.split(", ").collect();
+    assert_eq!(ids.len(), 2, "{error}");
+    let mut selected = Vec::new();
+    for id in &ids {
+        network.machines(&["go", id, "w1"]);
+        selected.push(network.read_cmux()["selected"].clone());
+    }
+    assert_ne!(selected[0], selected[1]);
+    network.machines(&["close", ids[0]]);
+    network.machines(&["go", ids[1], "w1"]);
+    assert_eq!(network.read_cmux()["selected"], selected[1]);
+}
+
+#[test]
+fn watch_learns_a_new_machine_name_without_renaming_the_cmux_group() {
+    let mut network = Network::start();
+    let _alpha = network.add_with_server("alpha", &["api"]);
+    network.machines(&["open", "alpha"]);
+    network.saved[0]["label"] = json!("omega");
+    network.save(&[]);
+    network.set_mode("alpha", "offline");
+    let watch = network.watch();
+    let can_go = || {
+        network
+            .run(&["machines", "go", "omega", "api"])
+            .status
+            .success()
+    };
+    let is_renamed = wait_until(SOON, can_go);
+    drop(watch);
+    assert!(is_renamed);
+    assert!(network.find_group("alpha").is_some());
+    network.refuse(&["go", "alpha", "api"], "not open");
+    network.machines(&["close", "omega"]);
+    assert!(network.find_group("alpha").is_none());
 }
 
 #[test]

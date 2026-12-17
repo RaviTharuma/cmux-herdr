@@ -26,7 +26,7 @@ const POLL: Duration = Duration::from_millis(100);
 /// Reads one machine until it is dropped.
 struct MachineReader {
     machine: Option<Machine>,
-    answer: Arc<Mutex<Option<MachineAnswer>>>,
+    answer: Arc<Mutex<Option<(i64, MachineAnswer)>>>,
     stop: Arc<AtomicBool>,
 }
 
@@ -47,6 +47,7 @@ impl MachineReader {
             };
             let started = Instant::now();
             while !stop.load(Ordering::Relaxed) {
+                let requested_at = crate::handoff::now_ms();
                 let read = match &server {
                     Ok(server) => server.read(),
                     Err(failure) => Err(failure.clone()),
@@ -58,7 +59,7 @@ impl MachineReader {
                     && machine.is_some()
                     && started.elapsed() < START_LIMIT;
                 if !is_early {
-                    *answer = Some(read);
+                    *answer = Some((requested_at, read));
                 }
                 drop(answer);
                 pause(interval, &stop);
@@ -142,7 +143,14 @@ fn update_groups(
     let mut record = MachineRecord::open()?;
     readers.retain(|key, _| record.groups.contains_key(key));
     let mut changed = Vec::new();
-    for (key, group) in &record.groups {
+    let mut has_renamed = false;
+    for (key, group) in &mut record.groups {
+        if let Some(machine) = saved.iter().find(|machine| group.is_of(machine)) {
+            if group.name != machine.name {
+                group.name.clone_from(&machine.name);
+                has_renamed = true;
+            }
+        }
         let machine = match find_machine(group, saved) {
             Ok(machine) => machine,
             Err(failure) => {
@@ -159,9 +167,16 @@ fn update_groups(
             let reader = MachineReader::start(machine, group.socket.as_deref(), interval);
             readers.insert(key.clone(), reader);
         }
-        if let Some(answer) = readers[key].answer.lock().unwrap().clone() {
-            changed.push((key.clone(), answer));
+        if let Some((requested_at, answer)) = readers[key].answer.lock().unwrap().clone() {
+            if requested_at > group.opened_at {
+                changed.push((key.clone(), answer));
+            }
         }
+    }
+    if has_renamed {
+        // Herdr labels are CLI selectors. Renaming a cmux group would make its
+        // generated header behave like a local shell when clicked.
+        record.save()?;
     }
     if changed.is_empty() {
         return Ok(());

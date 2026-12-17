@@ -14,7 +14,10 @@ use crate::bridge;
 use crate::cmux_listing::CmuxListing;
 use crate::machine::{Machine, MachineState};
 use crate::machine_server::MachineAnswer;
-use crate::mirror::{cmux_json_with, launch_surface_with, CmuxRunner, MirrorError};
+use crate::mirror::{
+    cmux_json_with, focused_surface_ids, launch_surface_with, restore_focus_with, CmuxRunner,
+    MirrorError,
+};
 use crate::model::{Snapshot, Workspace};
 use crate::plain_shell::{call_cmux, ShellFinder};
 use crate::status::map_status_to_style;
@@ -65,6 +68,8 @@ pub struct MachineGroup {
     #[serde(default)]
     icon: String,
     #[serde(default)]
+    pub opened_at: i64,
+    #[serde(default)]
     boot_id: String,
     /// By the id of the Herdr workspace.
     pub workspaces: BTreeMap<String, MachineWorkspace>,
@@ -110,6 +115,7 @@ impl MachineGroup {
             socket,
             group_id: None,
             icon: String::new(),
+            opened_at: 0,
             boot_id: String::new(),
             workspaces: BTreeMap::new(),
         }
@@ -404,13 +410,14 @@ impl MachineGroup {
     ) -> Result<(), MirrorError> {
         let command = self.make_command(&row.pane_id);
         let workspace = Some(row.workspace_id.as_str());
-        launch_surface_with(runner, &row.surface_id, title, &command, workspace).map_err(
-            |error| {
-                // Without the long command in it.
-                let reason = error.0.rsplit(" failed: ").next().unwrap_or_default();
-                MirrorError(format!("cmux did not start a viewer: {reason}"))
-            },
-        )?;
+        let focus_before = focused_surface_ids(runner, workspace);
+        let result = launch_surface_with(runner, &row.surface_id, title, &command, workspace);
+        restore_focus_with(runner, &row.surface_id, &focus_before, None, workspace);
+        result.map_err(|error| {
+            // Without the long command in it.
+            let reason = error.0.rsplit(" failed: ").next().unwrap_or_default();
+            MirrorError(format!("cmux did not start a viewer: {reason}"))
+        })?;
         row.boot_id = self.boot_id.clone();
         row.refused = Value::Null;
         Ok(())
