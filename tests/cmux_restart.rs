@@ -1463,3 +1463,26 @@ fn the_end_of_a_test_ends_the_whole_session_of_its_shell() {
         leftover()
     );
 }
+
+/// A plain `spawn` keeps the child in the group and session of the test binary
+/// itself: ending them would end the whole run in the middle of it. The end of
+/// a watch that shares them must take only the child, and the test must live on
+/// to tell of it.
+#[test]
+fn the_end_of_a_plain_child_leaves_the_test_alive() {
+    let mut child = Command::new("sleep")
+        .args(["5400"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    kill_whole_tree(&mut child);
+    // This line must be reached: before, the end of the group killed the test
+    // binary itself, and the run died in silence in the middle of the suite.
+    assert!(
+        !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+        "the plain child lives on"
+    );
+}

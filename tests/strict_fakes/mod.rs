@@ -600,13 +600,28 @@ pub fn spawn_in_terminal(command: &mut Command, terminal: &File) -> Child {
 /// process group of its own, so a `sleep` the test typed survives the death of
 /// the shell in its session and is reparented to init — a leftover once held a
 /// lock on a shared build host for ten minutes. The child's own group is ended
-/// first for the simple case, then every other member of its session.
+/// first for the simple case, then every other member of its session. Only a
+/// child that is a leader of its own is ended this way: a plain `spawn` shares
+/// the group and session of the test binary itself, and ending those would end
+/// the whole run in the middle of it — the run once died in silence halfway
+/// through a suite.
 pub fn kill_whole_tree(child: &mut Child) {
     let pid = rustix::process::Pid::from_child(child);
+    let own_group = rustix::process::getpgid(None).ok();
     if let Ok(group) = rustix::process::getpgid(Some(pid)) {
-        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+        if Some(group) != own_group {
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+        }
     }
+    let own_session = rustix::process::getsid(None).ok();
     if let Ok(session) = rustix::process::getsid(Some(pid)) {
+        if Some(session) == own_session {
+            // The child shares the session of the test binary itself: only it
+            // may be ended, never the session around it.
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        }
         let session = session.as_raw_pid().to_string();
         for shot in [rustix::process::Signal::TERM, rustix::process::Signal::KILL] {
             let Ok(listing) = Command::new("ps").args(["-eo", "sid=,pid="]).output() else {
