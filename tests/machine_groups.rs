@@ -1078,6 +1078,42 @@ fn watch_reads_the_new_address_of_a_machine() {
     assert_eq!(network.find_uuid("docs"), original);
 }
 
+/// A new address in Herdr never redirects a running viewer: what is typed must
+/// never run on the machine the viewer did not start for. The viewer ends, and
+/// watch puts one for the new address in its place.
+#[test]
+fn a_new_address_never_redirects_the_input_of_a_viewer() {
+    let mut network = Network::start();
+    let alpha = network.add_with_server("alpha", &["api"]);
+    let beta = network.add_with_server("beta", &["api"]);
+    network.machines(&["open", "alpha"]);
+    let mut viewer = network.view("alpha", "api");
+    wait_for_viewer(&alpha);
+    let _watch = network.watch();
+    network.wait_for_state("alpha", "server.rack", "idle");
+
+    // Herdr saves another address for alpha: the one where beta answers.
+    network.saved[0]["target"] = json!("beta");
+    network.save(&[]);
+    // The viewer of the old alpha ends instead of sending anything there.
+    assert!(
+        wait_until(SOON, || !viewer.is_running()),
+        "the viewer of the old target still runs"
+    );
+    // Whatever was typed while it wound down never reaches either machine.
+    viewer.type_text("must never run\n");
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(!typed(&alpha).contains("must never run"), "{}", typed(&alpha));
+    assert!(!typed(&beta).contains("must never run"), "{}", typed(&beta));
+    // Watch replaces it with a viewer for the new address, and input goes there.
+    wait_for_viewer(&beta);
+    let mut viewer = network.view("alpha", "api");
+    wait_for_viewer(&beta);
+    viewer.type_text("only beta\n");
+    assert!(wait_until(SOON, || typed(&beta).contains("only beta")));
+    assert!(!typed(&alpha).contains("only beta"), "{}", typed(&alpha));
+}
+
 /// The reason reaches every process, not only the one that started the ssh.
 #[test]
 fn a_killed_ssh_is_replaced_for_everybody() {
@@ -1127,4 +1163,31 @@ fn a_held_record_lock_lets_other_commands_answer() {
     assert!(error.contains("holds the machine record"), "{error}");
     drop(lock);
     watch.kill();
+}
+
+/// A cmux that answers without a boot id gives no evidence of a restart. An
+/// answer without one must never overwrite the boot id that was seen before,
+/// or the next real restart hides behind it: a viewer that is gone would be
+/// treated as a program that a person ended.
+#[test]
+fn a_missing_boot_id_is_no_proof_of_a_restart() {
+    let network = Network::start();
+    network.default.set_snapshot(snapshot(&["api"]));
+    network.machines(&["open", THIS_COMPUTER]);
+    let _watch = network.watch();
+    network.wait_for_state(THIS_COMPUTER, "server.rack", "idle");
+    // cmux answers for a while without a boot id, as one that cannot fully
+    // answer `events` would. The viewer keeps running.
+    network.change_cmux(|cmux| cmux["no_boot_id"] = json!(true));
+    std::thread::sleep(Duration::from_secs(3));
+    let record = || {
+        fs::read_to_string(network.path("state/cmux-herdr/machines.json")).unwrap_or_default()
+    };
+    // Nothing overwrote the seen boot id, nowhere the invented "unknown".
+    let saved = record();
+    assert!(!saved.contains("unknown"), "{saved}");
+    assert!(saved.contains("boot-0"), "{saved}");
+    // The viewer stands.
+    let rows = || network.rows(THIS_COMPUTER);
+    assert!(rows()[0].command.contains("attach-pane"), "{:?}", rows());
 }

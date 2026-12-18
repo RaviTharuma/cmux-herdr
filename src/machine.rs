@@ -114,6 +114,15 @@ pub fn find_machine_session(id: &str, session: &str) -> Result<Machine, String> 
     find_matching_machine(id, |machine| machine.id == id && machine.session == session)
 }
 
+/// A viewer pins the ssh target it was started for. When Herdr saves another
+/// address for the machine, what the viewer types must never run there, so the
+/// machine of its command does not exist any more.
+pub fn find_machine_target(id: &str, session: &str, target: &str) -> Result<Machine, String> {
+    find_matching_machine(id, |machine| {
+        machine.id == id && machine.session == session && machine.target == target
+    })
+}
+
 fn find_matching_machine(
     name: &str,
     matches: impl Fn(&Machine) -> bool,

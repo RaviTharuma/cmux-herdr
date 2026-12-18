@@ -383,6 +383,8 @@ class Cmux:
         if command == "events":
             if args != ["--snapshot"]:
                 raise CmuxError("unknown flag '%s'" % args)
+            if s.get("no_boot_id"):
+                return {"type": "ack", "protocol": "cmux-events"}
             return {"type": "ack", "protocol": "cmux-events", "boot_id": "boot-%d" % s["boot"]}
         if command == "identify":
             self.options(args, ["--surface", "--workspace"], ["--no-caller"])

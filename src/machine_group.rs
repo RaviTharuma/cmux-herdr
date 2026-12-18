@@ -62,6 +62,10 @@ pub struct MachineGroup {
     /// The machine in Herdr's list. `None`: this computer.
     pub machine_id: Option<String>,
     pub session: Option<String>,
+    /// The ssh target the viewers of this group were started for. Never another
+    /// one: what they type must never run on a machine they were not made for.
+    #[serde(default)]
+    pub target: Option<String>,
     /// The server on this computer.
     pub socket: Option<String>,
     group_id: Option<String>,
@@ -89,13 +93,14 @@ type Save<'a> = &'a mut dyn FnMut(&MachineGroup) -> Result<(), String>;
 
 impl MachineGroup {
     pub fn of_machine(machine: &Machine) -> Self {
-        let id = Some(machine.id.clone());
-        Self::new(
+        let mut group = Self::new(
             machine.name.clone(),
-            id,
+            Some(machine.id.clone()),
             Some(machine.session.clone()),
             None,
-        )
+        );
+        group.target = Some(machine.target.clone());
+        group
     }
 
     pub fn of_this_computer(name: &str, socket: String) -> Self {
@@ -113,6 +118,7 @@ impl MachineGroup {
             machine_id,
             session,
             socket,
+            target: None,
             group_id: None,
             icon: String::new(),
             opened_at: 0,
@@ -151,12 +157,15 @@ impl MachineGroup {
         is_asked: bool,
         save: Save,
     ) -> Result<(), MirrorError> {
-        let boot_id = listing.boot_id.clone().unwrap_or("unknown".into());
-        if self.boot_id != boot_id {
-            // cmux forgets the pills when it restarts.
-            let rows = self.workspaces.values_mut();
-            rows.for_each(|row| row.status.clear());
-            self.boot_id = boot_id;
+        // A cmux that answers without a boot id gives no evidence of a restart.
+        // The restarts it knows of are only counted then.
+        if let Some(boot_id) = listing.boot_id.clone() {
+            if self.boot_id != boot_id {
+                // cmux forgets the pills when it restarts.
+                let rows = self.workspaces.values_mut();
+                rows.for_each(|row| row.status.clear());
+                self.boot_id = boot_id;
+            }
         }
         let state = match answer {
             Ok(_) => MachineState::Online,
