@@ -164,7 +164,7 @@ fn is_same(id: &Value, surface: &str) -> bool {
         .is_some_and(|id| id.eq_ignore_ascii_case(surface))
 }
 
-fn call_cmux<R: CmuxRunner>(
+pub(crate) fn call_cmux<R: CmuxRunner>(
     runner: &mut R,
     method: &str,
     params: Value,

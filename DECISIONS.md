@@ -3,7 +3,18 @@
 Locked choices for this repository, newest first.
 
 ```toon
-decisions[39]{date,choice,why}:
+decisions[54]{date,choice,why}:
+  2026-12-17,Group viewers wait for an exact machine profile id and session at startup,A missing catalog or reassigned session must neither end the cmux workspace nor send keys to a different session
+  2026-12-17,"Other machines use the workspace groups of cmux (create, icon, ungroup) and its workspaces, pills and workspace.select; we build only the part that knows Herdr","cmux ssh opens one workspace with one remote shell, installs its own daemon there, forwards no Unix socket and keeps typed keys for later; cmux cloud is for rented machines of cmux; cmux remotes lists paired iOS devices; none of them lists Herdr workspaces, panes or agents"
+  2026-12-17,The offline state of a machine is the icon of its group and a pill; not workspace.remote.status,That one and workspace.remote.reconnect act only on workspaces that cmux ssh made
+  2026-12-17,A machine group has the profile id and the session of the machine in external_id,Names change and two machines have the same pane ids
+  2026-12-17,"A workspace or group that a person closed, renamed or pinned is left alone; only machines open brings a closed one back",The sidebar belongs to the person
+  2026-12-17,An empty or failed answer of a machine closes nothing,Only a list with other workspaces proves that one is gone
+  2026-12-17,Keep a machine viewer open and discard input when its pane is gone,cmux closes a workspace when its last terminal exits before watch can retarget it
+  2026-12-17,What was typed without an answer of Herdr for 2 seconds is dropped; the time between two requests counts,A frozen link or a viewer that stood still holds the keys and would run them later
+  2026-12-17,The reason of a lost link is a file next to its sockets and all processes wait for the same next try,Every viewer is a process of its own and only one of them has the ssh
+  2026-12-17,A viewer of another machine gets a short PATH with the directories of herdr and ssh,cmux 0.65.2 closes the connection on about every second request of more than 1 to 2 KB
+  2026-12-17,Older cmux gets one message and no group,Without external_id a second run could not recognise its own groups
   2026-12-17,"cmux restores its tabs and their UUIDs and we use that; we only start our viewers in them again","restore-session gives plain shells; session restore covers only its own agent sessions; surface resume set runs a command by itself only after the person approved it in a cmux dialog, for one folder; restore --surface replaces the program that calls it, so it reaches no other tab; cmux pull request 20293 (not in 0.65.2) reattaches programs named herdr, not our viewers"
   2026-12-17,A tab where cmux has an initial_command or resume_binding is never replaced,cmux or a person started that program on purpose
   2026-12-17,A run that cannot read the whole cmux workspace ends with an error,"The old fallback saw no tabs, took no lease and opened second viewers"
@@ -22,6 +33,10 @@ decisions[39]{date,choice,why}:
   2026-12-16,Keys typed while Herdr is away are dropped and never kept for later,A command that was typed blind can hit a new program
   2026-12-16,A viewer looks up terminal_id before every send,"Herdr restarts in about 0.1 s, between two polls, and reuses pane ids after a crash; the price is a second round trip per send"
   2026-12-16,watch asks with ping before each turn instead of handling every failed call,One place decides that Herdr is away and nothing is projected from half an answer
+  2026-12-16,The ssh of a machine belongs to all commands that use it and ends with the last one,If it ended with the command that started it the others would lose their answer
+  2026-12-16,A shell next to ssh waits for closed pipes and cleans up,macOS cannot end a child with its parent and kill -9 runs no cleanup
+  2026-12-16,--machine is an allow-list; mirror and attach and restore and rail are refused,What they open would lose its server when the command ends
+  2026-12-16,The remote command is a constant and the session is picked from its JSON here,No text of the saved list reaches a remote shell
   2026-12-16,"Viewers close after a read without panes only when Herdr also lists no tabs and no workspaces, and a later run finds the same","Every Herdr tab has a pane, so tabs without panes are a failed read; one wrong read would close every viewer"
   2026-12-16,No fallback for pane.focus and key arrays and format ansi,The API schemas of Herdr 0.8.0 and 0.8.2 have all three and every method the plugin may call
   2026-12-16,No extra probe for resize-pane and reorder-surface and focus-panel and list-panels,All checked cmux releases from 0.62.0 to 0.65.2 have them and older ones already fail the existing probe

@@ -43,6 +43,9 @@ Cross-links: PR and issue reference each other; both point back here as the fall
   (issue [#1](https://github.com/RaviTharuma/cmux-herdr/issues/1) closed).
 - Herdr **0.8** pane parsing: agent name under `agent_session.agent` when top-level `agent` is absent.
 - Hermetic Cargo checks (`./scripts/test.sh`).
+- State and workspaces of the machines saved in Herdr (`machines`), and commands
+  for one of them (`--machine NAME`). `machines open` shows them as groups in the
+  cmux sidebar, `machines watch` keeps them current. Unreleased.
 
 ## Explicit limitations (not bugs)
 

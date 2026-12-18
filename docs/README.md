@@ -35,7 +35,8 @@ is missing.
   close, a Herdr restart, a marker that reaches only the selected pane, a viewer that
   outlives a stopped, a killed and a frozen Herdr without running what was typed
   meanwhile, a viewer that ends with its pane, a lost answer that is not sent again, an unknown session, an emoji paste, an agent
-  rename and the terminal mode.
+  rename, a saved machine behind a simulated ssh, its group in cmux through a frozen link and the
+  terminal mode.
 - With the fake cmux and real shells it also checks that viewers return after a cmux
   restart without replacing a running program or an unfinished command, that `restore`
   reaches a running `watch`, that a stopped `watch` reads everything

@@ -11,7 +11,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustix::termios::{
     tcflush, tcgetattr, tcsetattr, InputModes, LocalModes, OptionalActions, QueueSelector,
@@ -48,6 +48,9 @@ const FIRST_RETRY: Duration = Duration::from_millis(250);
 const LAST_RETRY: Duration = Duration::from_secs(5);
 /// After a pause this long, the user has stopped the typing that went nowhere.
 const KEY_PAUSE: Duration = Duration::from_millis(300);
+/// What was typed after a longer time without an answer of Herdr was typed blind.
+const LATE_ANSWER: Duration = Duration::from_secs(2);
+const LATE_NOTICE: &str = "! Herdr answered late. What was typed meanwhile was not sent.\n";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MirrorError(pub String);
@@ -1131,6 +1134,13 @@ pub fn cmux_json_with<R: CmuxRunner>(
             None => Ok(json!({"ok": true, "stdout": output.stdout.trim()})),
         };
     }
+    // Only a read may run again: it changes nothing, so a second one is safe.
+    // A mutation whose answer was lost may already have run — respawn-pane that
+    // timed out can still have started its viewer, and a second run would kill
+    // it. What changes cmux is tried once; the error says the outcome is unknown.
+    if !is_cmux_read(args) {
+        return Err(command_error(&with_json, &output));
+    }
     let output = runner.run(args, workspace)?;
     if output.returncode != 0 {
         return Err(command_error(args, &output));
@@ -1139,6 +1149,22 @@ pub fn cmux_json_with<R: CmuxRunner>(
         Some(parsed) => Ok(parsed),
         None => Ok(json!({"ok": true, "stdout": output.stdout.trim()})),
     }
+}
+
+/// The command only reads cmux. Everything that creates, changes or closes
+/// something is a mutation whose repetition is not safe.
+fn is_cmux_read(args: &[String]) -> bool {
+    const READS: [&str; 7] = [
+        "tree",
+        "identify",
+        "list-panes",
+        "list-panels",
+        "capabilities",
+        "events",
+        "ping",
+    ];
+    // rpc is never a pure read here: close and group changes go through it.
+    args.iter().any(|arg| READS.contains(&arg.as_str())) && !args.iter().any(|arg| arg == "rpc")
 }
 
 pub fn cmux_json(args: &[String], workspace: Option<&str>) -> Result<Value, MirrorError> {
@@ -1307,7 +1333,7 @@ fn create_terminal_with<R: CmuxRunner>(
     }))
 }
 
-fn launch_surface_with<R: CmuxRunner>(
+pub(crate) fn launch_surface_with<R: CmuxRunner>(
     runner: &mut R,
     surface: &str,
     name: &str,
@@ -1577,7 +1603,7 @@ fn focus_surface_with<R: CmuxRunner>(
 
 /// Give a person their place back after a command started in `surface`, which
 /// cmux then focuses. `tab` is the tab that its pane showed before.
-fn restore_focus_with<R: CmuxRunner>(
+pub(crate) fn restore_focus_with<R: CmuxRunner>(
     runner: &mut R,
     surface: &str,
     focus_before: &HashSet<String>,
@@ -2192,7 +2218,10 @@ pub fn resolve_cmux_workspace(explicit: Option<&str>) -> Option<String> {
 }
 
 /// Every id of the surface that has the focus in cmux, as UUID and as ref.
-fn focused_surface_ids<R: CmuxRunner>(runner: &mut R, workspace: Option<&str>) -> HashSet<String> {
+pub(crate) fn focused_surface_ids<R: CmuxRunner>(
+    runner: &mut R,
+    workspace: Option<&str>,
+) -> HashSet<String> {
     let mut found = HashSet::new();
     for args in [vec!["--id-format", "both", "identify"], vec!["identify"]] {
         let args: Vec<String> = args.into_iter().map(str::to_string).collect();
@@ -3248,6 +3277,17 @@ fn discard_typed_bytes() -> io::Result<bool> {
     }
 }
 
+/// Note that an answer arrived just now. True when the one before it is so old that
+/// the screen showed nothing of what happened since. The time between the requests
+/// counts in the same 2 seconds: the computer can be too busy or asleep. The cutoff
+/// is exactly 2 seconds from the last answer — it must never grow with the polling
+/// interval, or keys typed blind would run long after what CHANGELOG promises.
+fn note_answer(heard: &mut Instant) -> bool {
+    let is_late = heard.elapsed() >= LATE_ANSWER;
+    *heard = Instant::now();
+    is_late
+}
+
 /// Look for the pane until Herdr gives an answer about it, and throw away every
 /// key meanwhile. The outer `None`: the terminal of the viewer is gone.
 fn wait_for_pane(
@@ -3289,6 +3329,47 @@ fn wait_for_pane(
     }
 }
 
+/// A workspace must not lose its last terminal if the viewer cannot start yet.
+pub(crate) fn wait_for_machine<T, M>(
+    mut connect: impl FnMut() -> Result<T, String>,
+    mut machine: impl FnMut() -> Result<Option<M>, String>,
+) -> Result<Option<T>, String> {
+    use std::io::IsTerminal;
+    let reads_keys = io::stdin().is_terminal();
+    let _mode = reads_keys
+        .then(KeyMode::enter)
+        .transpose()
+        .map_err(|error| error.to_string())?;
+    let mut last = None;
+    loop {
+        match connect() {
+            Ok(link) => return Ok(Some(link)),
+            Err(reason) if last.as_ref() != Some(&reason) => {
+                eprintln!("cmux-herdr: {reason} Typing is ignored. Trying again.");
+                last = Some(reason);
+            }
+            Err(_) => {}
+        }
+        // A viewer ends when its machine is gone — never when it is away, and
+        // never while the machine list itself cannot be read: a Herdr that
+        // does not answer proves nothing about the machine behind it.
+        match machine() {
+            Ok(Some(_)) | Ok(None) => {}
+            Err(_) => return Ok(None),
+        }
+        let until = Instant::now() + Duration::from_secs(1);
+        if !reads_keys {
+            std::thread::sleep(Duration::from_secs(1));
+            continue;
+        }
+        while Instant::now() < until {
+            if !read_typed_bytes(&mut Vec::new(), KEY_PAUSE).map_err(|error| error.to_string())? {
+                return Ok(None);
+            }
+        }
+    }
+}
+
 /// Show one pane and send it what the user types, until Herdr says that the pane
 /// is gone or the user leaves. A Herdr that does not answer is waited for.
 pub fn attach_pane_loop(
@@ -3319,8 +3400,10 @@ pub fn attach_pane_loop(
     if reads_keys && !discard_typed_bytes().map_err(failed)? {
         return Ok(0);
     }
+    let mut heard = Instant::now();
     let mut answer = view_pane(socket, pane_id, lines, ansi);
     loop {
+        let is_late = note_answer(&mut heard);
         if let Err(reason) = &answer {
             let ignored = if reads_keys {
                 " Typing is ignored."
@@ -3341,6 +3424,18 @@ pub fn attach_pane_loop(
             notice = "Herdr answers again.\n".to_string();
             last = None;
             answer = Ok(view);
+            heard = Instant::now();
+        } else if is_late && reads_keys {
+            typed.clear();
+            if !discard_typed_bytes().map_err(failed)? {
+                return Ok(0);
+            }
+            heard = Instant::now();
+            // An error of Herdr stays on the screen.
+            if !notice.starts_with('!') {
+                notice = LATE_NOTICE.to_string();
+                last = None;
+            }
         }
         let Ok(Some(view)) = answer else {
             if reads_keys {
@@ -3348,6 +3443,19 @@ pub fn attach_pane_loop(
                 let _ = tcflush(io::stdin(), QueueSelector::IFlush);
             }
             writeln!(stdout, "\ncmux-herdr: pane {pane_id} is gone").map_err(failed)?;
+            if env::var("CMUX_HERDR_KEEP_VIEWER").as_deref() == Ok("1") {
+                // cmux closes the workspace when its last terminal exits. Keep
+                // this terminal until machines watch can replace its viewer.
+                stdout.flush().map_err(failed)?;
+                if reads_keys {
+                    while read_typed_bytes(&mut Vec::new(), KEY_PAUSE).map_err(failed)? {}
+                } else {
+                    loop {
+                        std::thread::park();
+                    }
+                }
+                return Ok(0);
+            }
             return Ok(1);
         };
         if terminal_id.is_some() && terminal_id != view.terminal_id {
@@ -3374,13 +3482,20 @@ pub fn attach_pane_loop(
         if !text.is_empty() {
             // Herdr restarts faster than this loop turns, and gives the id of a
             // lost pane to another one.
-            match find_terminal(socket, pane_id) {
-                Ok(Some(found)) if found == terminal_id => {}
+            let found = find_terminal(socket, pane_id);
+            let is_late = note_answer(&mut heard);
+            match found {
+                Ok(Some(found)) if found == terminal_id && !is_late => {}
                 found => {
+                    if is_late {
+                        notice = LATE_NOTICE.to_string();
+                        last = None;
+                    }
                     typed.clear();
                     if found.is_ok() && !discard_typed_bytes().map_err(failed)? {
                         return Ok(0);
                     }
+                    heard = Instant::now();
                     answer = match found {
                         Err(reason) => Err(reason),
                         Ok(_) => view_pane(socket, pane_id, lines, ansi),
@@ -3388,15 +3503,18 @@ pub fn attach_pane_loop(
                     continue;
                 }
             }
-            let outcome = match send_pane_text(socket, pane_id, &text) {
-                Ok(()) => String::new(),
-                Err(error) => {
+            let sent = send_pane_text(socket, pane_id, &text);
+            let is_late = note_answer(&mut heard);
+            let outcome = match sent {
+                Ok(()) if !is_late => String::new(),
+                sent => {
                     // What was typed while Herdr did not answer was typed blind.
                     typed.clear();
                     if !discard_typed_bytes().map_err(failed)? {
                         return Ok(0);
                     }
-                    format!("! {error}\n")
+                    heard = Instant::now();
+                    sent.map_or_else(|error| format!("! {error}\n"), |()| LATE_NOTICE.to_string())
                 }
             };
             if outcome != notice {
