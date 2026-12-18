@@ -906,6 +906,35 @@ fn a_remote_viewer_waits_for_its_catalog_and_link_at_startup() {
     assert!(typed(&network.default).is_empty());
 }
 
+/// Herdr not answering its machine list is not proof that the machine is gone:
+/// the catalog can be unreadable for a moment — Herdr itself is restarted or the
+/// computer was asleep — and a viewer that ends then never comes back. It has to
+/// wait for the catalog exactly as it waits for the machine behind it.
+#[test]
+fn a_remote_viewer_survives_a_catalog_that_cannot_be_read() {
+    let mut network = Network::start();
+    let alpha = network.add_with_server("alpha", &["api"]);
+    network.machines(&["open", "alpha"]);
+    let catalog = network.path("bin/herdr.machines");
+    let saved = catalog.with_extension("saved");
+    fs::rename(&catalog, &saved).unwrap();
+    network.set_mode("alpha", "offline");
+    let mut viewer = network.view("alpha", "api");
+    // Long enough that the first lookup of the catalog is surely over: a viewer
+    // that mistakes the missing list for a gone machine ends in its first turn.
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(
+        viewer.is_running(),
+        "viewer ended while the catalog could not be read"
+    );
+    fs::rename(saved, catalog).unwrap();
+    network.set_mode("alpha", "online");
+    wait_for_viewer(&alpha);
+    viewer.type_text("after catalog recovery\r");
+    assert!(wait_until(SOON, || typed(&alpha) == "after catalog recovery\r"));
+    assert!(typed(&network.default).is_empty());
+}
+
 #[test]
 fn a_viewer_never_follows_its_machine_profile_into_another_session() {
     let mut network = Network::start();

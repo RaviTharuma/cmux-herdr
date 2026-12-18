@@ -3332,7 +3332,7 @@ fn wait_for_pane(
 /// A workspace must not lose its last terminal if the viewer cannot start yet.
 pub(crate) fn wait_for_machine<T, M>(
     mut connect: impl FnMut() -> Result<T, String>,
-    mut machine: impl FnMut() -> Result<M, String>,
+    mut machine: impl FnMut() -> Result<Option<M>, String>,
 ) -> Result<Option<T>, String> {
     use std::io::IsTerminal;
     let reads_keys = io::stdin().is_terminal();
@@ -3350,9 +3350,11 @@ pub(crate) fn wait_for_machine<T, M>(
             }
             Err(_) => {}
         }
-        // A viewer ends when its machine is gone — never when it is away.
+        // A viewer ends when its machine is gone — never when it is away, and
+        // never while the machine list itself cannot be read: a Herdr that
+        // does not answer proves nothing about the machine behind it.
         match machine() {
-            Ok(_) => {}
+            Ok(Some(_)) | Ok(None) => {}
             Err(_) => return Ok(None),
         }
         let until = Instant::now() + Duration::from_secs(1);

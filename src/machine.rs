@@ -131,27 +131,51 @@ pub fn find_machine_home(id: &str, target: &str) -> Result<Machine, String> {
     find_matching_machine(id, |machine| machine.id == id && machine.target == target)
 }
 
+/// The one machine the matcher names: its machine, that it is gone, or nothing
+/// when the list itself cannot be read — a Herdr that does not answer never
+/// proves that a machine is gone.
+/// The one machine the matcher picks out of a list: the machine, that it is
+/// gone, or that it cannot be told apart.
+fn machine_presence_in(
+    machines: Vec<Machine>,
+    name: &str,
+    matches: impl Fn(&Machine) -> bool,
+) -> Result<Machine, String> {
+    let mut matched = machines;
+    matched.retain(|machine| !name.is_empty() && matches(machine));
+    match matched.len() {
+        0 => Err(format!(
+            "unknown machine {name:?}; `cmux-herdr machines` lists them"
+        )),
+        1 => Ok(matched.remove(0)),
+        _ => {
+            let ids: Vec<_> = matched.into_iter().map(|machine| machine.id).collect();
+            Err(format!(
+                "machine {name:?} is ambiguous; use its id: {}",
+                ids.join(", ")
+            ))
+        }
+    }
+}
+
+/// The one machine the matcher names — but only what can be proven: its machine,
+/// or that it is gone. Nothing when the list itself cannot be read, because a
+/// Herdr that does not answer never proves that a machine is gone.
+pub fn machine_presence(
+    name: &str,
+    matches: impl Fn(&Machine) -> bool,
+) -> Result<Option<Machine>, String> {
+    match list_machines() {
+        Ok(machines) => machine_presence_in(machines, name, matches).map(Some),
+        Err(_) => Ok(None),
+    }
+}
+
 fn find_matching_machine(
     name: &str,
     matches: impl Fn(&Machine) -> bool,
 ) -> Result<Machine, String> {
-    let mut matched = list_machines()?;
-    matched.retain(|machine| !name.is_empty() && matches(machine));
-    let machine = match matched.len() {
-        0 => {
-            return Err(format!(
-                "unknown machine {name:?}; `cmux-herdr machines` lists them"
-            ))
-        }
-        1 => matched.remove(0),
-        _ => {
-            let ids: Vec<_> = matched.into_iter().map(|machine| machine.id).collect();
-            return Err(format!(
-                "machine {name:?} is ambiguous; use its id: {}",
-                ids.join(", ")
-            ));
-        }
-    };
+    let machine = machine_presence_in(list_machines()?, name, matches)?;
     if !machine.is_enabled {
         return Err(format!("machine {name:?} is turned off in Herdr"));
     }

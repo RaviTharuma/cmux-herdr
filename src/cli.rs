@@ -944,15 +944,22 @@ fn use_named_machine(
     };
     let link = if is_group_viewer {
         // A viewer whose machine does not exist any more ends instead of
-        // waiting forever. An away machine is waited for.
+        // waiting forever. An away machine is waited for, and so is a Herdr
+        // that does not answer: it cannot prove that the machine is gone.
         let viewer_machine = || {
             match std::env::var("CMUX_HERDR_MACHINE_TARGET") {
                 // Gone is only the address: another session of the same machine
                 // is one that is away — the viewer waits for its own to come back.
-                Ok(target) => crate::machine::find_machine_home(name, &target),
+                Ok(target) => crate::machine::machine_presence(name, |machine| {
+                    machine.id == name && machine.target == target
+                }),
                 Err(_) => match std::env::var("CMUX_HERDR_MACHINE_SESSION") {
-                    Ok(session) => crate::machine::find_machine_session(name, &session),
-                    Err(_) => crate::machine::find_machine(name),
+                    Ok(session) => crate::machine::machine_presence(name, |machine| {
+                        machine.id == name && machine.session == session
+                    }),
+                    Err(_) => crate::machine::machine_presence(name, |machine| {
+                        machine.id == name || machine.name == name
+                    }),
                 },
             }
         };
