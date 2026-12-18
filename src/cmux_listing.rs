@@ -71,8 +71,13 @@ impl CmuxListing {
         let mut workspaces = HashMap::new();
         for row in list_workspaces(&tree) {
             let panes = row["panes"].as_array().into_iter().flatten();
+            // A pane without its surfaces is half an answer, never proof that
+            // only the rest runs there: what a person uses must never be
+            // closed because cmux could not describe it.
             let surfaces = panes
-                .filter_map(|pane| pane["surfaces"].as_array())
+                .map(|pane| pane["surfaces"].as_array().ok_or_else(incomplete))
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
                 .flatten();
             let workspace = CmuxWorkspace {
                 title: text(&row["title"])?,

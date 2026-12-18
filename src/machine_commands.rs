@@ -158,11 +158,15 @@ fn find_open_machine(record: &MachineRecord, name: &str) -> Result<String, Strin
 
 /// Show one workspace of one machine.
 pub fn go_to_workspace(machine: &str, workspace: &str) -> Result<(), String> {
+    let mut runner = SystemCmuxRunner;
     let record = MachineRecord::open()?;
     let group = &record.groups[&find_open_machine(&record, machine)?];
-    let row = find_workspace(group, workspace)?;
+    // The record keeps the title Herdr gave; a rename a person made in cmux is
+    // what they see and type. Read what cmux shows now before matching.
+    let listing = CmuxListing::read(&mut runner).map_err(|error| error.0)?;
+    let row = find_workspace(group, &listing, workspace)?;
     let params = json!({"workspace_id": row.workspace_id});
-    match call_cmux(&mut SystemCmuxRunner, "workspace.select", params) {
+    match call_cmux(&mut runner, "workspace.select", params) {
         Err(error) if is_not_found(&error) => Err(format!(
             "workspace {workspace:?} was closed in cmux; `cmux-herdr machines open` brings it back"
         )),
@@ -171,16 +175,25 @@ pub fn go_to_workspace(machine: &str, workspace: &str) -> Result<(), String> {
     }
 }
 
-/// By the id in Herdr or the title. Never a guess.
+/// By the id in Herdr, the recorded title, or the title cmux shows now. Never a guess.
 fn find_workspace<'a>(
     group: &'a MachineGroup,
+    listing: &CmuxListing,
     wanted: &str,
 ) -> Result<&'a MachineWorkspace, String> {
     if let Some(row) = group.workspaces.get(wanted) {
         return Ok(row);
     }
+    let visible_title = |row: &MachineWorkspace| {
+        listing
+            .workspaces
+            .get(&row.workspace_id)
+            .map(|workspace| workspace.title.as_str())
+    };
     let rows = group.workspaces.iter();
-    let matched: Vec<_> = rows.filter(|(_, row)| row.title == wanted).collect();
+    let matched: Vec<_> = rows
+        .filter(|(_, row)| row.title == wanted || visible_title(row) == Some(wanted))
+        .collect();
     match matched[..] {
         [] => Err(format!("{} has no workspace {wanted:?}", group.name)),
         [(_, row)] => Ok(row),

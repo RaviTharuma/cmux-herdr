@@ -123,6 +123,14 @@ pub fn find_machine_target(id: &str, session: &str, target: &str) -> Result<Mach
     })
 }
 
+/// Only the existence check of a viewer: its machine is gone when the address it
+/// was started for is gone — another session of it is a machine that is away,
+/// never one that is gone. The viewer waits for its own session to come back,
+/// and must never end for a machine that still answers at its address.
+pub fn find_machine_home(id: &str, target: &str) -> Result<Machine, String> {
+    find_matching_machine(id, |machine| machine.id == id && machine.target == target)
+}
+
 fn find_matching_machine(
     name: &str,
     matches: impl Fn(&Machine) -> bool,

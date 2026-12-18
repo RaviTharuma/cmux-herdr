@@ -456,13 +456,32 @@ pub fn fetch_snapshot(api: &mut HerdrApi) -> Result<Snapshot> {
     })
 }
 
-/// The snapshot, unless panes or their tabs are missing from it.
+/// The snapshot, unless panes, their tabs, or their workspaces are missing
+/// from it. A part that cannot be read must not look like closed panes.
 pub(crate) fn read_whole_snapshot(result: &Value) -> Option<Snapshot> {
     let body = result.get("snapshot").filter(|value| value.is_object());
     let listed = body.unwrap_or(result)["panes"].as_array()?.len();
     let snapshot = snapshot_from_session_payload(result)?;
     let has_tab = |pane: &Pane| snapshot.tabs.iter().any(|tab| tab.tab_id == pane.tab_id);
-    (snapshot.panes.len() == listed && snapshot.panes.iter().all(has_tab)).then_some(snapshot)
+    // A tab or pane of a workspace the answer missed is evidence that the
+    // workspace exists: what the answer does not say can never close it.
+    let has_workspace = |id: &str| {
+        snapshot
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.workspace_id == id)
+    };
+    let is_whole = snapshot.panes.len() == listed
+        && snapshot.panes.iter().all(has_tab)
+        && snapshot
+            .panes
+            .iter()
+            .all(|pane| has_workspace(&pane.workspace_id))
+        && snapshot
+            .tabs
+            .iter()
+            .all(|tab| has_workspace(&tab.workspace_id));
+    is_whole.then_some(snapshot)
 }
 
 /// Build the process-wide topology `HerdrApi` (`_herdr_api`).

@@ -300,7 +300,30 @@ impl MachineGroup {
             "focus": false,
             "eager_load_terminal": true,
         });
-        let made = call_cmux(runner, "workspace.create", params)?;
+        let made = match call_cmux(runner, "workspace.create", params) {
+            Ok(made) => made,
+            Err(error) => {
+                // The answer may be lost after cmux already made the workspace:
+                // creating a second one would pile up empty duplicates. Adopt a
+                // workspace of this group that has nothing but one untouched
+                // shell in it — nobody can have typed in it yet, and a person
+                // never makes a workspace inside a machine group by hand.
+                if let Some(row) = self.find_fresh_workspace(runner, item)? {
+                    self.workspaces.insert(item.id.clone(), row.clone());
+                    store(self, save)?;
+                    let mut row = row;
+                    let started = self.start_viewer(runner, &mut row, &item.title);
+                    self.workspaces.insert(item.id.clone(), row.clone());
+                    store(self, save)?;
+                    started?;
+                    let shown = row.show_agent(runner, &item.status);
+                    self.workspaces.insert(item.id.clone(), row);
+                    store(self, save)?;
+                    return shown;
+                }
+                return Err(error);
+            }
+        };
         let (Some(workspace), Some(surface)) =
             (made["workspace_id"].as_str(), made["surface_id"].as_str())
         else {
@@ -327,15 +350,7 @@ impl MachineGroup {
             ))
         };
         if let Err(error) = started {
-            let params = json!({"workspace_id": workspace, "force": true});
-            match call_cmux(runner, "workspace.close", params) {
-                // It stays noted, and the next look finishes it.
-                Err(failed) if !is_not_found(&failed) => {}
-                _ => {
-                    self.workspaces.remove(&item.id);
-                    self.forget_removed_group(runner);
-                }
-            }
+            self.close_failed_start(runner, &item.id, &row);
             store(self, save)?;
             return Err(error);
         }
@@ -367,6 +382,47 @@ impl MachineGroup {
                 refused: Value::Null,
             })
         })
+    }
+
+    /// A workspace of this group that cmux may have made for a create whose
+    /// answer never arrived: still its first title, one untouched shell, nothing
+    /// started in it. Only such a workspace may be adopted — anything else is
+    /// either in use or never was the lost one.
+    fn find_fresh_workspace<R: CmuxRunner>(
+        &self,
+        runner: &mut R,
+        item: &Wanted,
+    ) -> Result<Option<MachineWorkspace>, MirrorError> {
+        let listing = CmuxListing::read(runner)?;
+        let Some(group) = listing.find_group(&self.external_id()) else {
+            return Ok(None);
+        };
+        let Some(members) = group["member_workspace_ids"].as_array() else {
+            return Ok(None);
+        };
+        for id in members.iter().filter_map(Value::as_str) {
+            let Some(workspace) = listing.workspaces.get(id) else {
+                continue;
+            };
+            let is_fresh = workspace.title == item.title
+                && workspace.surfaces.len() == 1
+                && workspace
+                    .surfaces
+                    .iter()
+                    .all(|surface| is_unused_surface(runner, &listing, surface));
+            if is_fresh {
+                return Ok(Some(MachineWorkspace {
+                    workspace_id: id.into(),
+                    surface_id: workspace.surfaces[0].clone(),
+                    pane_id: item.pane_id.clone(),
+                    title: item.title.clone(),
+                    status: String::new(),
+                    boot_id: self.boot_id.clone(),
+                    refused: Value::Null,
+                }));
+            }
+        }
+        Ok(None)
     }
 
     fn update_workspace<R: CmuxRunner>(
@@ -584,6 +640,44 @@ impl MachineGroup {
         Ok(notes)
     }
 
+    /// The viewer never started in a workspace this pass just made: nothing a
+    /// person started can run in its shell yet. Read cmux again and close the
+    /// workspace without force: cmux refuses when a program runs in it, and a
+    /// workspace they renamed or added a tab to stays with everything in it.
+    fn close_failed_start<R: CmuxRunner>(
+        &mut self,
+        runner: &mut R,
+        id: &str,
+        row: &MachineWorkspace,
+    ) {
+        let closed = (|| -> Result<bool, MirrorError> {
+            let listing = CmuxListing::read(runner)?;
+            let Some(shown) = listing.find_workspace(&row.workspace_id, &row.surface_id) else {
+                return Ok(true);
+            };
+            let is_untouched = shown.title == row.title && shown.surfaces.len() == 1;
+            if !is_untouched {
+                return Ok(false);
+            }
+            // No force: a program a person started there keeps it open. Their
+            // shell alone does not — closing it is what they asked for.
+            let params = json!({"workspace_id": row.workspace_id});
+            match call_cmux(runner, "workspace.close", params) {
+                Ok(_) => Ok(true),
+                // A person typed in it or pinned it: theirs now. Gone: done.
+                Err(error) if error.0.contains("confirmation_required") => Ok(false),
+                Err(error) if error.0.contains("protected") => Ok(false),
+                Err(error) if is_not_found(&error) => Ok(true),
+                Err(_) => Ok(false),
+            }
+        })()
+        .unwrap_or(false);
+        if closed {
+            self.workspaces.remove(id);
+            self.forget_removed_group(runner);
+        }
+    }
+
     /// Close one workspace. A reason when something of a person is in it.
     fn close_workspace<R: CmuxRunner>(
         &self,
@@ -694,6 +788,11 @@ fn store(group: &MachineGroup, save: Save) -> Result<(), MirrorError> {
 fn is_free_shell<R: CmuxRunner>(runner: &mut R, surface: &str) -> bool {
     let mut finder = ShellFinder::default();
     finder.check_is_free(runner, surface, true).is_ok()
+}
+
+/// A shell cmux started itself, at its prompt, with nothing running in it.
+fn is_unused_surface<R: CmuxRunner>(runner: &mut R, listing: &CmuxListing, surface: &str) -> bool {
+    listing.find_command(surface) == Some(None) && is_free_shell(runner, surface)
 }
 
 /// True when nobody used this workspace: one terminal with an idle shell.

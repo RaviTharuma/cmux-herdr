@@ -1134,6 +1134,13 @@ pub fn cmux_json_with<R: CmuxRunner>(
             None => Ok(json!({"ok": true, "stdout": output.stdout.trim()})),
         };
     }
+    // Only a read may run again: it changes nothing, so a second one is safe.
+    // A mutation whose answer was lost may already have run — respawn-pane that
+    // timed out can still have started its viewer, and a second run would kill
+    // it. What changes cmux is tried once; the error says the outcome is unknown.
+    if !is_cmux_read(args) {
+        return Err(command_error(&with_json, &output));
+    }
     let output = runner.run(args, workspace)?;
     if output.returncode != 0 {
         return Err(command_error(args, &output));
@@ -1142,6 +1149,23 @@ pub fn cmux_json_with<R: CmuxRunner>(
         Some(parsed) => Ok(parsed),
         None => Ok(json!({"ok": true, "stdout": output.stdout.trim()})),
     }
+}
+
+/// The command only reads cmux. Everything that creates, changes or closes
+/// something is a mutation whose repetition is not safe.
+fn is_cmux_read(args: &[String]) -> bool {
+    const READS: [&str; 7] = [
+        "tree",
+        "identify",
+        "list-panes",
+        "list-panels",
+        "capabilities",
+        "events",
+        "ping",
+    ];
+    // rpc is never a pure read here: close and group changes go through it.
+    args.iter().any(|arg| READS.contains(&arg.as_str()))
+        && !args.iter().any(|arg| arg == "rpc")
 }
 
 pub fn cmux_json(args: &[String], workspace: Option<&str>) -> Result<Value, MirrorError> {
@@ -3256,9 +3280,11 @@ fn discard_typed_bytes() -> io::Result<bool> {
 
 /// Note that an answer arrived just now. True when the one before it is so old that
 /// the screen showed nothing of what happened since. The time between the requests
-/// counts too: the computer can be too busy or asleep.
-fn note_answer(heard: &mut Instant, pause: Duration) -> bool {
-    let is_late = heard.elapsed() >= LATE_ANSWER + pause;
+/// counts in the same 2 seconds: the computer can be too busy or asleep. The cutoff
+/// is exactly 2 seconds from the last answer — it must never grow with the polling
+/// interval, or keys typed blind would run long after what CHANGELOG promises.
+fn note_answer(heard: &mut Instant) -> bool {
+    let is_late = heard.elapsed() >= LATE_ANSWER;
     *heard = Instant::now();
     is_late
 }
@@ -3376,7 +3402,7 @@ pub fn attach_pane_loop(
     let mut heard = Instant::now();
     let mut answer = view_pane(socket, pane_id, lines, ansi);
     loop {
-        let is_late = note_answer(&mut heard, pause);
+        let is_late = note_answer(&mut heard);
         if let Err(reason) = &answer {
             let ignored = if reads_keys {
                 " Typing is ignored."
@@ -3456,7 +3482,7 @@ pub fn attach_pane_loop(
             // Herdr restarts faster than this loop turns, and gives the id of a
             // lost pane to another one.
             let found = find_terminal(socket, pane_id);
-            let is_late = note_answer(&mut heard, pause);
+            let is_late = note_answer(&mut heard);
             match found {
                 Ok(Some(found)) if found == terminal_id && !is_late => {}
                 found => {
@@ -3477,7 +3503,7 @@ pub fn attach_pane_loop(
                 }
             }
             let sent = send_pane_text(socket, pane_id, &text);
-            let is_late = note_answer(&mut heard, pause);
+            let is_late = note_answer(&mut heard);
             let outcome = match sent {
                 Ok(()) if !is_late => String::new(),
                 sent => {

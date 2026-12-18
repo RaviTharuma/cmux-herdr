@@ -554,19 +554,20 @@ class Cmux:
         node = {"id": uuid(s["workspace"]), "ref": s["workspace"], "title": s.get("title", "test")}
         if not s["old"]:
             node["layout"] = None if s.get("dock") else self.layout(self.visible_tree("tree"))
-        node["panes"] = [
-            {
-                "id": uuid(ref),
-                "ref": ref,
-                "surfaces": [
+        def pane_node(ref, pane):
+            node = {"id": uuid(ref), "ref": ref}
+            # cmux can answer without the surfaces of a pane; the fake does not
+            # invent them either.
+            if "surfaces" in pane:
+                node["surfaces"] = [
                     dict(id=uuid(x), ref=x, title=s["surfaces"][x]["title"], type="terminal",
                          selected=x == pane["selected"], **both("pane", ref))
                     for x in pane["surfaces"]
                     if self.is_back(x)
-                ],
-            }
-            for ref, pane in s["panes"].items()
-        ]
+                ]
+            return node
+
+        node["panes"] = [pane_node(ref, pane) for ref, pane in s["panes"].items()]
         return node
 
     def resize(self, params):

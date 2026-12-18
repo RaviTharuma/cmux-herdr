@@ -948,14 +948,14 @@ fn use_named_machine(
         // A viewer whose machine does not exist any more ends instead of
         // waiting forever. An away machine is waited for.
         let viewer_machine = || {
-            match std::env::var("CMUX_HERDR_MACHINE_SESSION") {
-                Ok(session) => match std::env::var("CMUX_HERDR_MACHINE_TARGET") {
-                    Ok(target) => {
-                        crate::machine::find_machine_target(name, &session, &target)
-                    }
-                    Err(_) => crate::machine::find_machine_session(name, &session),
+            match std::env::var("CMUX_HERDR_MACHINE_TARGET") {
+                // Gone is only the address: another session of the same machine
+                // is one that is away — the viewer waits for its own to come back.
+                Ok(target) => crate::machine::find_machine_home(name, &target),
+                Err(_) => match std::env::var("CMUX_HERDR_MACHINE_SESSION") {
+                    Ok(session) => crate::machine::find_machine_session(name, &session),
+                    Err(_) => crate::machine::find_machine(name),
                 },
-                Err(_) => crate::machine::find_machine(name),
             }
         };
         let Some(link) = crate::mirror::wait_for_machine(connect, viewer_machine)? else {

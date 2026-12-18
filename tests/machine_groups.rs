@@ -650,9 +650,9 @@ fn a_cmux_without_group_identities_is_left_alone() {
 
 #[test]
 fn a_viewer_that_cmux_does_not_start_leaves_nothing_behind() {
-    // cmux_json tries each command twice. 2: only the first viewer, which is also the
-    // only workspace of the group then. 4: both viewers of alpha.
-    for (failures, titles) in [(2, &["docs"][..]), (4, &[])] {
+    // A mutation never runs twice: its answer may only be lost. 1: only the first
+    // viewer, which is also the only workspace of the group then. 2: both of alpha.
+    for (failures, titles) in [(1, &["docs"][..]), (2, &[])] {
         let mut network = Network::start();
         let _alpha = network.add_with_server("alpha", &["api", "docs"]);
         let _beta = network.add_with_server("beta", &["shop"]);
@@ -1075,7 +1075,9 @@ fn watch_reads_the_new_address_of_a_machine() {
     network.saved[0]["target"] = json!("beta");
     network.save(&[]);
     assert!(wait_until(3 * SOON, || network.titles("alpha") == ["docs"]));
-    assert_eq!(network.find_uuid("docs"), original);
+    // The group follows the new address empty: what the old one showed is
+    // closed, so the workspace of the new one is a new one.
+    assert_ne!(network.find_uuid("docs"), original);
 }
 
 /// A new address in Herdr never redirects a running viewer: watch closes what
@@ -1218,4 +1220,131 @@ fn close_leaves_a_workspace_that_the_person_renamed() {
     std::thread::sleep(Duration::from_secs(2));
     // The renamed workspace stays; only the viewer in it may go.
     assert_eq!(network.titles(THIS_COMPUTER), ["my api"]);
+}
+
+/// A snapshot answer that misses rows must not look like closed workspaces:
+/// what was opened stays on the screen instead of being taken away.
+#[test]
+fn a_partly_read_snapshot_never_closes_a_workspace() {
+    let mut network = Network::start();
+    let alpha = network.add_with_server("alpha", &["api", "docs"]);
+    network.machines(&["open", "alpha"]);
+    let _watch = network.watch();
+    network.wait_for_state("alpha", "server.rack", "idle");
+
+    // The answer names only the first workspace but still lists the tabs and
+    // panes of the second: the second workspace was not closed, it was missed.
+    let mut torn = snapshot(&["api", "docs"]);
+    torn["workspaces"].as_array_mut().unwrap().remove(1);
+    alpha.set_snapshot(torn);
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(
+        network.titles("alpha"),
+        ["api", "docs"],
+        "{:?}",
+        network.rows("alpha")
+    );
+
+    // A pane without its tab in the answer is missed the same way.
+    let mut torn = snapshot(&["api", "docs"]);
+    torn["tabs"].as_array_mut().unwrap().remove(1);
+    alpha.set_snapshot(torn);
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(
+        network.titles("alpha"),
+        ["api", "docs"],
+        "{:?}",
+        network.rows("alpha")
+    );
+
+    // The next whole answer still keeps them; nothing was reopened.
+    alpha.set_snapshot(snapshot(&["api", "docs"]));
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(
+        network.titles("alpha"),
+        ["api", "docs"],
+        "{:?}",
+        network.rows("alpha")
+    );
+}
+
+/// cmux that cannot describe every surface must stop the close: what a person
+/// runs next to a viewer is never closed with it, not even by mistake.
+#[test]
+fn an_unreadable_surface_never_closes_a_workspace() {
+    let network = Network::start();
+    network.default.set_snapshot(snapshot(&["api"]));
+    network.machines(&["open", THIS_COMPUTER]);
+    let _watch = network.watch();
+    network.wait_for_state(THIS_COMPUTER, "server.rack", "idle");
+    // A person opens an editor next to the viewer.
+    let uuid = network.find_uuid("api");
+    network.ask_cmux(&["new-surface", "--workspace", &uuid]);
+    let editor = network.read_cmux();
+    let space = editor["extra"].as_array().unwrap();
+    let space = space.iter().find(|space| space["title"] == "api").unwrap();
+    let (pane, _) = space["panes"].as_object().unwrap().iter().next().unwrap();
+
+    // cmux answers without the surfaces of one pane — an incomplete read.
+    network.change_cmux(|cmux| {
+        let spaces = cmux["extra"].as_array_mut().unwrap();
+        let space = spaces
+            .iter_mut()
+            .find(|space| space["title"] == "api")
+            .unwrap();
+        space["panes"][pane].as_object_mut().unwrap().remove("surfaces");
+    });
+
+    // The close itself refuses on half an answer — and nothing is destroyed.
+    let output = network.run(&["machines", "close", THIS_COMPUTER]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("did not describe all of its workspaces"), "{error}");
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(network.titles(THIS_COMPUTER), ["api"]);
+    // Nothing was closed: neither the workspace nor the viewer surface in it.
+    assert!(!network
+        .changes()
+        .iter()
+        .any(|call| call.starts_with("close-surface") || call.contains("workspace.close")));
+    // The editor of the person is still a tab of the workspace.
+    let space = network.read_cmux()["extra"].as_array().unwrap().clone();
+    let space = space.iter().find(|space| space["title"] == "api").unwrap();
+    assert_eq!(space["surfaces"].as_object().unwrap().len(), 2, "{space:#}");
+}
+
+/// A viewer that does not start must never take a workspace of a person down
+/// with it: the cleanup reads what is in it now, and force-closes only what
+/// the plugin itself just made.
+#[test]
+fn a_failed_viewer_start_never_closes_the_tabs_of_a_person() {
+    let mut network = Network::start();
+    let alpha = network.add_with_server("alpha", &["api"]);
+    network.machines(&["open", "alpha"]);
+
+    // The person opened a terminal next to the viewer while it started.
+    network.ask_cmux(&["new-surface", "--workspace", &network.find_uuid("api")]);
+
+    // Herdr shows docs now, but cmux never starts its viewer. What the cleanup
+    // takes away is only the empty workspace it just made — never the tabs of
+    // the person next to the viewer that already runs.
+    alpha.set_snapshot(snapshot(&["api", "docs"]));
+    network.change_cmux(|cmux| cmux["fail_times"] = json!({"respawn-pane": 1}));
+    let output = network.run(&["machines", "open", "alpha"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("cmux did not start"), "{error}");
+    assert_eq!(network.titles("alpha"), ["api"], "{:?}", network.rows("alpha"));
+    let cmux = network.read_cmux();
+    let space = cmux["extra"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|space| space["title"] == "api")
+        .unwrap();
+    assert_eq!(space["surfaces"].as_object().unwrap().len(), 2, "{space:#}");
+    assert!(network
+        .rows("alpha")
+        .iter()
+        .any(|row| row.command.contains("attach-pane")));
 }
