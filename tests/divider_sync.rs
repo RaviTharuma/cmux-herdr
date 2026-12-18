@@ -245,6 +245,32 @@ fn a_late_cmux_does_not_undo_a_herdr_drag() {
 }
 
 #[test]
+fn a_write_that_herdr_has_left_behind_is_not_sent() {
+    // cmux answers a resize slowly. While the plugin waits for the answer of a
+    // projection for 0.7, Herdr moves back to 0.5. The write for 0.7 is already
+    // on its way and lands, but the end state is 0.5: no write may put back a
+    // ratio Herdr has left behind.
+    let cmux = json!({ "sleep": { "resize-pane": 0.4 } });
+    let run = Run::start(&two_panes(), cmux, &[], "H0.50(p1,p2)");
+    run.assert_settled();
+    let before = run.writes();
+    run.herdr.drag("w1:t1", ROOT, 0.7);
+    // The projection reads 0.7 and starts the slow write.
+    assert!(wait_until(SOON, || run.writes().1 > before.1));
+    run.herdr.drag("w1:t1", ROOT, 0.5);
+    assert!(
+        run.gets("H0.50(p1,p2)"),
+        "{} {}",
+        run.shape(),
+        run.log("host")
+    );
+    run.assert_settled();
+    assert_eq!(run.shape(), "H0.50(p1,p2)");
+    assert_eq!(run.herdr.ratio("w1:t1", ROOT), 0.5);
+    assert_eq!(run.writes().0, 0, "an old picture was taken for a drag");
+}
+
+#[test]
 fn herdr_wins_the_same_divider_and_different_ones_both_count() {
     let run = Run::start(&three_panes(), json!({}), &[], "H0.50(p1,V0.40(p2,p3))");
     // Without an event only the look at cmux can find out that both moved.

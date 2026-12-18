@@ -1463,13 +1463,14 @@ fn runs_viewer<R: CmuxRunner>(
 fn set_split_ratio_with<R: CmuxRunner>(
     runner: &mut R,
     viewer: &mut Value,
+    pane_id: &str,
     surface: &str,
     direction: &str,
     ratio: f64,
     workspace: Option<&str>,
 ) -> Result<bool, MirrorError> {
     // Herdr and cmux both stop a divider at these bounds.
-    let target = ratio.clamp(0.1, 0.9);
+    let mut target = ratio.clamp(0.1, 0.9);
     let read =
         |runner: &mut R, command: &str| cmux_json_with(runner, &with_both_ids(command), workspace);
     let listing = read(runner, "list-panes")?;
@@ -1482,6 +1483,12 @@ fn set_split_ratio_with<R: CmuxRunner>(
     };
     divider.recall_move(viewer);
     for _ in 0..3 {
+        // The snapshot this projection runs on can be old by now: Herdr emits one
+        // event per step of a drag, and cmux may answer slowly. Coalesce to the
+        // ratio Herdr has now instead of writing one it has left behind.
+        if let Some(newest) = live_ratio(viewer, pane_id) {
+            target = newest.clamp(0.1, 0.9);
+        }
         let Some((points, args)) = divider.plan_move(target) else {
             break;
         };
@@ -1492,8 +1499,19 @@ fn set_split_ratio_with<R: CmuxRunner>(
             None => return Ok(false),
         }
     }
-    divider.note_moved(viewer, ratio);
+    divider.note_moved(viewer, target);
     Ok(true)
+}
+
+/// The ratio Herdr reports for the divider in front of `pane_id` right now,
+/// or `None` when it cannot be read. A failed or empty read is no answer, not a
+/// change.
+fn live_ratio(viewer: &Value, pane_id: &str) -> Option<f64> {
+    let tab_id = viewer["tab_id"].as_str()?;
+    let snapshot = crate::bridge::fetch_snapshot(&mut crate::bridge::herdr_api()).ok()?;
+    let tabs = layouts_by_tab_id(&snapshot.layouts);
+    let tab = tabs.get(tab_id)?;
+    crate::divider::split_before(tab, pane_id)?.ratio
 }
 
 /// Put the cmux tabs of the Herdr tabs in this order. A tab that a person moved
@@ -1975,7 +1993,13 @@ pub fn apply_mirror_plan_with<R: CmuxRunner>(
                             .entry(action.pane_id.clone())
                             .or_insert_with(|| json!({}));
                         if set_split_ratio_with(
-                            runner, viewer, surface, direction, ratio, workspace,
+                            runner,
+                            viewer,
+                            &action.pane_id,
+                            surface,
+                            direction,
+                            ratio,
+                            workspace,
                         )? {
                             ratios.push(action.pane_id.clone());
                         }
@@ -2124,7 +2148,13 @@ pub fn apply_mirror_plan_with<R: CmuxRunner>(
                             let direction = &action.split_direction;
                             let viewer = mirrors.get_mut(&action.pane_id).unwrap();
                             match set_split_ratio_with(
-                                runner, viewer, surface, direction, ratio, workspace,
+                                runner,
+                                viewer,
+                                &action.pane_id,
+                                surface,
+                                direction,
+                                ratio,
+                                workspace,
                             ) {
                                 Ok(true) => ratios.push(action.pane_id.clone()),
                                 Ok(false) => {}
