@@ -19,7 +19,17 @@ work[6]{order,item,branch,state}:
 - The snapshot a projection runs on can be seconds old when Herdr sends an event
   for every step of a drag and cmux answers slowly. Before every divider write
   the projection re-reads the live ratio and writes that one instead: a write
-  must never put back a position the person has already left behind.
+  must never put back a position the person has already left behind. When that
+  read fails there is no write at all: a failed read is no answer and no change,
+  and the next run tries again.
+- A write whose answer never came (uncertain Herdr write, empty cmux reply) is
+  looked up before it is sent again; a repeat only matches what it looks up, so a
+  lost answer never moves the divider twice. After two fast drags cmux can report
+  any position the chain of moves passed through, so `Divider` keeps that chain
+  and a match against any of its entries is a stale read, not a new drag.
+- The periodic resync of `watch` is housekeeping: it does not reset the idle
+  clock of the dividers, or the quiet minute after which a selected workspace is
+  polled every 3 seconds would never come.
 - Dividers: `src/divider_sync.rs` finds what moved in cmux, the projection moves cmux. The
   failure cases are tests in `tests/divider_sync.rs`. `tree` in cmux shows an old position
   for a while after a resize, so a position only counts as a change when it is neither the

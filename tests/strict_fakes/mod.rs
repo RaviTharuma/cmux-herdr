@@ -46,6 +46,10 @@ struct HerdrState {
     pane_text: String,
     /// Methods that Herdr carries out without an answer.
     lost_replies: HashSet<String>,
+    /// Methods that never reach Herdr: the connection drops before it can act.
+    dropped: HashSet<String>,
+    /// Requests that arrived while their method was dropped, for test counting.
+    dropped_requests: Vec<Value>,
     /// Methods that Herdr refuses, with code and message.
     refusals: HashMap<String, (String, String)>,
 }
@@ -71,6 +75,8 @@ impl FakeHerdr {
             empty_error_ids: false,
             pane_text: "watch frame".into(),
             lost_replies: HashSet::new(),
+            dropped: HashSet::new(),
+            dropped_requests: Vec::new(),
             refusals: HashMap::new(),
         }));
         let stop = Arc::new(AtomicBool::new(false));
@@ -137,6 +143,16 @@ impl FakeHerdr {
         self.state().lost_replies.insert(method.to_string());
     }
 
+    /// Close the connection before `method` reaches Herdr: it never runs.
+    pub fn drop_requests(&self, method: &str) {
+        self.state().dropped.insert(method.to_string());
+    }
+
+    /// Let `method` reach Herdr again after `drop_requests`.
+    pub fn pass_requests(&self, method: &str) {
+        self.state().dropped.remove(method);
+    }
+
     pub fn refuse(&self, method: &str, code: &str, message: &str) {
         let error = (code.to_string(), message.to_string());
         self.state().refusals.insert(method.to_string(), error);
@@ -161,6 +177,16 @@ impl FakeHerdr {
     pub fn requests(&self, method: &str) -> Vec<Value> {
         self.state()
             .requests
+            .iter()
+            .filter(|request| request["method"] == method)
+            .map(|request| request["params"].clone())
+            .collect()
+    }
+
+    /// Requests that arrived but never reached Herdr, newest last.
+    pub fn dropped_requests(&self, method: &str) -> Vec<Value> {
+        self.state()
+            .dropped_requests
             .iter()
             .filter(|request| request["method"] == method)
             .map(|request| request["params"].clone())
@@ -333,13 +359,21 @@ fn answer_one_request(mut stream: UnixStream, state: &Mutex<HerdrState>) {
         return;
     }
     let request: Value = serde_json::from_str(&line).unwrap();
+    let method = request["method"].as_str().unwrap_or_default().to_string();
+    {
+        // The connection dies before Herdr can act: the write never happens.
+        let mut state = state.lock().unwrap();
+        if state.dropped.contains(&method) {
+            state.dropped_requests.push(request.clone());
+            return;
+        }
+    }
     let delay = {
         let mut state = state.lock().unwrap();
         state.requests.push(request.clone());
         state.reply_delay
     };
     thread::sleep(delay);
-    let method = request["method"].as_str().unwrap_or_default().to_string();
     let params = &request["params"];
     let mut state = state.lock().unwrap();
     let reply = match check_request(&method, params) {

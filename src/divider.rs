@@ -21,18 +21,26 @@ pub struct Divider {
     before: String,
     after: String,
     pub position: f64,
-    /// When the plugin moved it, and from where.
+    /// When the plugin moved it, and every position it left in this chain of
+    /// moves: cmux can show any of them for some seconds, and each is an
+    /// unknown, not a change.
     moved_ms: Option<i64>,
     moved_from: Option<f64>,
+    chain: Vec<f64>,
     /// Size of the split in points.
     span: f64,
 }
 
 impl Divider {
     /// Points to move by and the `resize-pane` call for it, or `None` when the
-    /// divider is at `ratio` already.
+    /// divider is at `ratio` already. Inside the tolerance the design gives a
+    /// divider there is no change, however many points it rounds to.
     pub fn plan_move(&self, ratio: f64) -> Option<(f64, Vec<String>)> {
-        let points = ((ratio - self.position) * self.span).round();
+        let difference = ratio - self.position;
+        if difference.abs() <= 0.01 {
+            return None;
+        }
+        let points = (difference * self.span).round();
         if points == 0.0 {
             return None;
         }
@@ -61,16 +69,40 @@ impl Divider {
         let number = |key: &str| reply.get(key).and_then(Value::as_f64);
         let old = number("old_divider_position")?;
         let new = number("new_divider_position")?;
+        // Where the chain of moves began is kept while it is still fresh: cmux
+        // can show any position of it for some seconds, also one from before
+        // the first move, and every one of them is an unknown, not a change.
+        // Once the chain is older than that window the last position is the
+        // truth, and the next move begins a new chain.
+        let chained = self
+            .moved_ms
+            .is_some_and(|at| (0..LATE_MS).contains(&(now_ms() - at)));
+        if !chained {
+            self.chain.clear();
+            self.moved_from = None;
+        }
+        self.chain.push(old);
+        self.chain.push(new);
         self.position = new;
         self.moved_ms = Some(now_ms());
-        // A correction by a few points does not hide where the move began.
-        if self.moved_from.is_none() || (new - old).abs() > 0.01 {
+        if self.moved_from.is_none() {
             self.moved_from = Some(old);
         }
         if new != old {
             self.span = points / (new - old);
         }
         Some(new != old)
+    }
+
+    /// True while `position` can be one this chain of moves left behind: an
+    /// unknown, not a change.
+    pub fn is_chain_position(&self, position: f64, tolerance: f64) -> bool {
+        self.moved_ms
+            .is_some_and(|at| (0..LATE_MS).contains(&(now_ms() - at)))
+            && self
+                .chain
+                .iter()
+                .any(|at| (position - at).abs() <= tolerance)
     }
 
     /// Start from the last move instead of what cmux shows, which can be older.
@@ -86,6 +118,10 @@ impl Divider {
             self.position = position;
             self.moved_ms = moved_ms;
             self.moved_from = viewer["cmux_ratio_before"].as_f64();
+            self.chain = viewer["cmux_ratio_chain"]
+                .as_array()
+                .map(|chain| chain.iter().filter_map(Value::as_f64).collect())
+                .unwrap_or_default();
         }
     }
 
@@ -94,6 +130,29 @@ impl Divider {
         note_agreement(viewer, ratio, &self.pane_id, self.position);
         viewer["cmux_ratio_ms"] = json!(self.moved_ms);
         viewer["cmux_ratio_before"] = json!(self.moved_from);
+        viewer["cmux_ratio_chain"] = json!(self.chain);
+    }
+
+    /// Keep a move whose answer cmux lost. cmux applies a resize before it
+    /// answers, so the divider stands where the move was planned to put it.
+    /// What cmux shows in the next seconds is the position from before the
+    /// move and is no change.
+    pub fn note_unconfirmed(&mut self, viewer: &mut Value, ratio: f64) {
+        let chained = self
+            .moved_ms
+            .is_some_and(|at| (0..LATE_MS).contains(&(now_ms() - at)));
+        if !chained {
+            self.chain.clear();
+            self.moved_from = None;
+        }
+        self.chain.push(self.position);
+        self.chain.push(ratio);
+        if self.moved_from.is_none() {
+            self.moved_from = Some(self.position);
+        }
+        self.position = ratio;
+        self.moved_ms = Some(now_ms());
+        self.note_moved(viewer, ratio);
     }
 }
 
@@ -143,6 +202,7 @@ pub fn find_divider(tree: &Value, listing: &Value, surface: &str) -> Option<Divi
         pane_id: own.to_string(),
         moved_ms: None,
         moved_from: None,
+        chain: Vec::new(),
         is_horizontal,
         before: edge_pane(&split.children[0], &split.kind, true)?,
         after: edge_pane(&split.children[1], &split.kind, false)?,

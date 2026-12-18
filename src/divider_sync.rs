@@ -230,6 +230,34 @@ impl DividerSync {
                 found.is_open = true;
                 continue;
             }
+            // A write with an unknown outcome is never sent again. What Herdr
+            // shows now is what became of it: the attempted ratio when it landed,
+            // the old one when it did not. Adopt Herdr as the agreement and let
+            // cmux follow it, as when both sides moved the same divider.
+            if let Some(attempted) = viewer["uncertain_ratio"].as_f64() {
+                let dragged_to = viewer["uncertain_cmux"].as_f64();
+                viewer["uncertain_ratio"] = Value::Null;
+                viewer["uncertain_cmux"] = Value::Null;
+                if dragged_to.is_some_and(|at| !differs(position, at)) {
+                    // cmux still shows the drag that caused the uncertain write.
+                    // Landed: both sides already agree. Not landed: cmux has to
+                    // follow Herdr back, because Herdr owns the panes.
+                    note_agreement(viewer, herdr, cmux_pane, position);
+                    if differs(attempted, herdr) && differs(position, herdr) {
+                        found.needs_projection = true;
+                    }
+                    found.has_changed = true;
+                    continue;
+                }
+                // cmux moved on: the new position is a new drag, not a replay.
+                // Treat Herdr as agreed, remember where cmux was, and let the
+                // normal path judge the new drag as the new write that it is.
+                let before = dragged_to.unwrap_or(position);
+                viewer["split_ratio"] = json!(herdr);
+                viewer["cmux_ratio"] = json!(before);
+                viewer["cmux_ratio_pane"] = json!(cmux_pane);
+                found.has_changed = true;
+            }
             let has_moved = known.is_none_or(|known| differs(position, known));
             if !differs(position, herdr) {
                 if has_moved {
@@ -253,8 +281,14 @@ impl DividerSync {
                         note_agreement(viewer, ratio, cmux_pane, position);
                         found.has_changed = true;
                     }
-                    // The next look reads what became of it.
-                    Err(error) if error.is_uncertain => found.is_open = true,
+                    // The next look reads what became of it. Remember the attempt:
+                    // this write is never sent again, also not by another path.
+                    Err(error) if error.is_uncertain => {
+                        viewer["uncertain_ratio"] = json!(ratio);
+                        viewer["uncertain_cmux"] = json!(position);
+                        found.is_open = true;
+                        found.has_changed = true;
+                    }
                     Err(error) if error.message.contains("unknown variant") => {
                         let reason = "this Herdr cannot move a divider on request";
                         eprintln!("cmux-herdr watch: {reason}; a divider that you move in cmux stays different there");
@@ -277,9 +311,14 @@ fn is_late(viewer: &Value, position: f64) -> bool {
         return false;
     };
     let age = now_ms() - moved_ms;
+    // Every position a chain of fast moves left behind is one cmux can still
+    // show: an unknown, not a change, for as long as cmux may be that slow.
     let is_old = || {
-        let old = viewer["cmux_ratio_before"].as_f64();
-        old.is_some_and(|old| !differs(position, old))
+        viewer["cmux_ratio_chain"].as_array().is_some_and(|chain| {
+            chain
+                .iter()
+                .any(|at| at.as_f64().is_some_and(|at| !differs(position, at)))
+        })
     };
     (0..SETTLE_MS).contains(&age) || (0..LATE_MS).contains(&age) && is_old()
 }

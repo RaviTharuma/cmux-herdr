@@ -1483,12 +1483,14 @@ fn set_split_ratio_with<R: CmuxRunner>(
     };
     divider.recall_move(viewer);
     for _ in 0..3 {
-        // The snapshot this projection runs on can be old by now: Herdr emits one
-        // event per step of a drag, and cmux may answer slowly. Coalesce to the
-        // ratio Herdr has now instead of writing one it has left behind.
-        if let Some(newest) = live_ratio(viewer, pane_id) {
-            target = newest.clamp(0.1, 0.9);
-        }
+        // The snapshot this projection runs on can be old by now. The live
+        // read is what keeps the write honest, so when it fails there is no
+        // target the write may use: a failed read is no answer and no change.
+        // False lets a later run try again.
+        let Some(newest) = live_ratio(viewer, pane_id) else {
+            return Ok(false);
+        };
+        target = newest.clamp(0.1, 0.9);
         let Some((points, args)) = divider.plan_move(target) else {
             break;
         };
@@ -1496,7 +1498,15 @@ fn set_split_ratio_with<R: CmuxRunner>(
         match divider.note_move(points, &reply) {
             Some(true) => {}
             Some(false) => break,
-            None => return Ok(false),
+            // cmux applies a resize before it answers, so a reply without a
+            // position is the answer that got lost, not a move that did not
+            // happen. Take the target as where the divider is: a relative
+            // resize is never sent again on a guess, because a second one
+            // moves it twice as far.
+            None => {
+                divider.note_unconfirmed(viewer, target);
+                return Ok(true);
+            }
         }
     }
     divider.note_moved(viewer, target);
@@ -3671,6 +3681,72 @@ mod tests {
         assert!(runner.calls.iter().all(|args| args
             .iter()
             .any(|arg| arg == "identify" || arg == "new-split")));
+    }
+
+    fn two_pane_listing() -> &'static str {
+        r#"{"workspace_id": "10000000-0000-4000-8000-000000000001", "workspace_ref": "workspace:1", "panes": [{"id": "20000000-0000-4000-8000-000000000001", "ref": "pane:1", "surface_ids": ["30000000-0000-4000-8000-000000000001"], "surface_refs": ["surface:1"], "pixel_frame": {"x": 0.0, "y": 0.0, "width": 600.0, "height": 800.0}}, {"id": "20000000-0000-4000-8000-000000000003", "ref": "pane:3", "surface_ids": ["30000000-0000-4000-8000-000000000003"], "surface_refs": ["surface:3"], "pixel_frame": {"x": 600.0, "y": 0.0, "width": 600.0, "height": 800.0}}], "container_frame": {"width": 1200.0, "height": 800.0}}"#
+    }
+
+    fn two_pane_tree() -> &'static str {
+        r#"{"windows": [{"id": "00000000-0000-4000-8000-000000000001", "ref": "window:1", "workspaces": [{"id": "10000000-0000-4000-8000-000000000001", "ref": "workspace:1", "title": "test", "selected": true, "layout": {"direction": "horizontal", "split": 0.5, "children": [{"pane": {"id": "20000000-0000-4000-8000-000000000001", "ref": "pane:1"}}, {"pane": {"id": "20000000-0000-4000-8000-000000000003", "ref": "pane:3"}}]}, "panes": [{"id": "20000000-0000-4000-8000-000000000001", "ref": "pane:1", "surfaces": [{"id": "30000000-0000-4000-8000-000000000001", "ref": "surface:1", "title": "host", "type": "terminal", "selected": true, "pane_id": "20000000-0000-4000-8000-000000000001", "pane_ref": "pane:1"}]}, {"id": "20000000-0000-4000-8000-000000000003", "ref": "pane:3", "surfaces": [{"id": "30000000-0000-4000-8000-000000000003", "ref": "surface:3", "title": "w1:t1", "type": "terminal", "selected": true, "pane_id": "20000000-0000-4000-8000-000000000003", "pane_ref": "pane:3"}]}]}]}]}"#
+    }
+
+    #[test]
+    fn a_move_inside_the_tolerance_is_not_planned() {
+        // 0.005 on 1,200 points is six of them and still inside the
+        // tolerance the design gives the divider: it is no change.
+        let listing: Value = serde_json::from_str(two_pane_listing()).unwrap();
+        let tree: Value = serde_json::from_str(two_pane_tree()).unwrap();
+        let divider =
+            crate::divider::find_divider(&tree, &listing, "surface:3").expect("a divider");
+        assert!(divider.plan_move(0.5).is_none());
+        assert!(divider.plan_move(0.505).is_none());
+        assert!(divider.plan_move(0.495).is_none());
+        assert!(divider.plan_move(0.52).is_some());
+    }
+
+    #[test]
+    fn a_failed_live_read_aborts_the_resize() {
+        // The projection starts with a ratio from before, and the live read
+        // cannot confirm it: a failed read is no answer and no change, so the
+        // resize must not run.
+        let socket = std::env::temp_dir().join("cmux-herdr-no-such-herdr.sock");
+        let _ = std::fs::remove_file(&socket);
+        std::env::set_var("HERDR_SOCKET_PATH", &socket);
+        let mut runner = FakeCmuxRunner::default();
+        runner
+            .replies
+            .push_back(Ok(command_output(0, two_pane_listing(), "")));
+        runner
+            .replies
+            .push_back(Ok(command_output(0, two_pane_tree(), "")));
+        // What a resize would be answered with, so the write can run its
+        // course and the assertion catches it.
+        runner.replies.push_back(Ok(command_output(
+            0,
+            r#"{"old_divider_position": 0.5, "new_divider_position": 0.7}"#,
+            "",
+        )));
+        let mut viewer = json!({"tab_id": "w1:t1"});
+        let written = set_split_ratio_with(
+            &mut runner,
+            &mut viewer,
+            "p2",
+            "surface:3",
+            "right",
+            0.7,
+            Some("workspace:1"),
+        );
+        assert_eq!(written.ok(), Some(false));
+        assert!(
+            runner
+                .calls
+                .iter()
+                .all(|args| !args.iter().any(|arg| arg == "resize-pane")),
+            "a resize ran on a failed read: {:?}",
+            runner.calls
+        );
+        std::env::remove_var("HERDR_SOCKET_PATH");
     }
 
     // Swift CLI 829c6a: reject aliases/flags absent from actual dispatch.

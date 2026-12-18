@@ -442,8 +442,16 @@ class Cmux:
         return node
 
     def resize(self, params):
-        if self.state.pop("empty_resize_reply", False):
-            return {}
+        # Real cmux applies the resize before it answers; an empty reply is the
+        # answer that got lost, never a resize that did not happen. A number
+        # counts down: that many replies in a row are lost.
+        empty_reply = self.state.pop("empty_resize_reply", False)
+        if isinstance(empty_reply, (int, float)) and not isinstance(empty_reply, bool):
+            if empty_reply > 0:
+                self.state["empty_resize_reply"] = empty_reply - 1
+                empty_reply = True
+            else:
+                empty_reply = False
         self.resolve("workspace", params.get("workspace_id", self.state["workspace"]))
         pane = self.resolve("pane", params.get("pane_id"))
         ancestors = self.ancestors(pane)
@@ -468,8 +476,14 @@ class Cmux:
         if self.state.get("slow"):
             split.update(split_before=split["split"], stale_for=["tree", "list-panes"])
         if self.state.get("slow_ms"):
-            split.update(split_before=split["split"], stale_until=time.time() + self.state["slow_ms"] / 1000)
+            # A move that lands before cmux caught up with the one before keeps
+            # the older picture: the tree never shows the position in between.
+            if split.get("stale_until", 0) <= time.time():
+                split["split_before"] = split["split"]
+            split["stale_until"] = time.time() + self.state["slow_ms"] / 1000
         old, split["split"] = split["split"], min(max(wanted, 0.1), 0.9)
+        if empty_reply:
+            return {}
         return dict(both("pane", pane), old_divider_position=old, new_divider_position=split["split"])
 
 
@@ -495,15 +509,29 @@ def main(argv):
             args.append(argv[index])
         index += 1
     path = os.environ["FAKE_CMUX_STATE"]
-    if os.path.exists(path):
-        with open(path) as file:
-            time.sleep(json.load(file).get("sleep", {}).get(args[0] if args else "", 0))
     with open(path + ".lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         state = new_state()
         if os.path.exists(path):
             with open(path) as file:
                 state.update(json.load(file))
+        # "sleep" holds a command up for some seconds: a plain number on every
+        # call, [seconds, times] only the first that many.
+        hold = state.get("sleep", {}).get(args[0] if args else "", 0)
+        if isinstance(hold, list):
+            seconds, times = hold
+            spent = state.setdefault("sleep_spent", {})
+            key = args[0] if args else ""
+            if spent.get(key, 0) < times:
+                spent[key] = spent.get(key, 0) + 1
+                hold = seconds
+            else:
+                hold = 0
+            if os.path.exists(path):
+                with open(path, "w") as file:
+                    json.dump(state, file)
+        if hold:
+            time.sleep(hold)
         global BOOT
         BOOT = state["boot"]
         UUIDS.update(state["uuids"])

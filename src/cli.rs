@@ -3384,8 +3384,10 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
                     crate::pump::classify_event(Some(event)) == crate::pump::KIND_TOPOLOGY
                 });
                 let mut event_gap = lost || is_due;
+                let mut stream_replaced = false;
                 if event_gap || panes_changed || !stream.is_open() {
-                    event_gap |= stream.refresh();
+                    stream_replaced = stream.refresh();
+                    event_gap |= stream_replaced;
                 }
                 let has_news = event_gap || !events.is_empty();
                 if has_news || last_turn.elapsed() >= wait {
@@ -3405,7 +3407,11 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
                         stream.note_refresh();
                     }
                 }
-                if has_news {
+                // A periodic resync is housekeeping, not a change: it must
+                // not reset the idle clock of the dividers, or the quiet
+                // minute a selected workspace polls faster after never comes.
+                let is_housekeeping_only = is_due && events.is_empty() && !lost && !stream_replaced;
+                if has_news && !is_housekeeping_only {
                     dividers.note_projection();
                 }
                 if live_host.is_some() && writer.waits_for().is_none() {

@@ -230,6 +230,21 @@ fn a_late_cmux_does_not_undo_a_herdr_drag() {
         sleep(Duration::from_millis(500));
         run.herdr.drag("w1:t1", ROOT, 0.35);
         sleep(Duration::from_millis(700));
+        // The drag is followed before it is over: a watcher that never moves
+        // the divider fails here, not only in the count of its writes.
+        assert!(
+            wait_until(SETTLED, || {
+                let ratio = run
+                    .shape()
+                    .trim_start_matches('H')
+                    .split('(')
+                    .next()
+                    .and_then(|ratio| ratio.parse::<f64>().ok());
+                ratio.is_some_and(|ratio| (ratio - 0.5).abs() > 0.05)
+            }),
+            "{slow_ms}: the drag was never followed: {}",
+            run.shape()
+        );
         run.herdr.drag("w1:t1", ROOT, 0.5);
         assert!(run.gets("H0.50(p1,p2)"), "{slow_ms}: {}", run.shape());
         run.assert_settled();
@@ -382,15 +397,57 @@ fn an_older_tool_turns_the_way_back_off_with_one_line() {
 }
 
 #[test]
-fn an_empty_cmux_reply_does_not_hide_an_unapplied_resize() {
-    let run = Run::start(&two_panes(), json!({}), &[], "H0.50(p1,p2)");
-    run.switch_cmux("empty_resize_reply", json!(true));
+fn an_empty_cmux_reply_is_not_resized_again() {
+    let run = Run::start(
+        &two_panes(),
+        json!({ "slow_ms": 3000 }),
+        &[],
+        "H0.50(p1,p2)",
+    );
+    // Real cmux applies the resize before it answers: an empty reply is the
+    // answer that got lost, and the divider DID move. A relative resize must
+    // never be sent again on a guess: a second one moves it twice as far.
+    // The first two replies are lost, and cmux shows the position from before
+    // each move for some seconds. The projection that the second drag causes
+    // is the one Astra described: cmux still shows the old geometry.
+    run.switch_cmux("empty_resize_reply", json!(2));
     run.herdr.drag("w1:t1", ROOT, 0.65);
-    assert!(wait_until(SOON, || run.writes().1 > 0));
+    assert!(
+        wait_until(SOON, || run.writes().1 == 1),
+        "no resize happened"
+    );
+    run.herdr.drag("w1:t1", ROOT, 0.80);
+    assert!(run.gets("H0.80(p1,p2)"), "{}", run.shape());
+    // One resize per drag, never a repeat of one whose answer was lost. The
+    // divider is exactly where the second drag put it: repeating the first
+    // resize on the stale geometry would have moved it twice as far.
+    assert_eq!(run.writes().1, 2, "{}", run.log("host"));
+    assert_eq!(run.shape(), "H0.80(p1,p2)");
+}
+
+#[test]
+fn a_stale_read_after_two_fast_drags_is_not_a_drag_back() {
+    // cmux shows the position from before a resize for some seconds. Two fast
+    // drags mean two moves inside that window: the stale read can be from
+    // before the FIRST one, and must still be known as old, not as the mouse
+    // pulling the divider back to where it started.
+    let run = Run::start(
+        &two_panes(),
+        json!({ "slow_ms": 5000 }),
+        &[],
+        "H0.50(p1,p2)",
+    );
     run.herdr.drag("w1:t1", ROOT, 0.65);
-    assert!(run.gets("H0.65(p1,p2)"), "{}", run.shape());
+    assert!(
+        wait_until(SOON, || run.writes().1 == 1),
+        "no resize happened"
+    );
+    run.herdr.drag("w1:t1", ROOT, 0.80);
+    assert!(run.gets("H0.80(p1,p2)"), "{}", run.shape());
     run.assert_settled();
-    assert_eq!(run.writes(), (0, 2));
+    // No write to Herdr: the 0.50 that cmux kept showing was never a user drag.
+    assert_eq!(run.writes().0, 0, "{}", run.log("host"));
+    assert!((run.herdr.ratio("w1:t1", ROOT) - 0.8).abs() < 0.001);
 }
 
 #[test]
@@ -402,6 +459,38 @@ fn a_lost_answer_is_looked_up_and_not_sent_again() {
     run.assert_settled();
     assert_eq!(run.writes().0, 1);
     assert_eq!(run.shape(), "H0.65(p1,p2)");
+}
+
+#[test]
+fn an_uncertain_write_that_herdr_never_saw_is_not_sent_again() {
+    let run = Run::start(&two_panes(), json!({}), &[], "H0.50(p1,p2)");
+    // The connection dies before Herdr acts: the ratio stays at 0.50 there.
+    run.herdr.drop_requests("layout.set_split_ratio");
+    run.drag_in_cmux("p2", 0.65);
+    // The first write attempt goes out and dies on the wire.
+    assert!(
+        wait_until(SOON, || !run
+            .herdr
+            .dropped_requests("layout.set_split_ratio")
+            .is_empty()),
+        "no write was ever attempted: {}",
+        run.log("host")
+    );
+    // Herdr never applied it: the ratio stays. The plugin cannot know the
+    // outcome and must not send it again, not even after writes work again:
+    // when the first one did land, a second one types the command twice.
+    run.herdr.pass_requests("layout.set_split_ratio");
+    sleep(SETTLED);
+    sleep(SETTLED);
+    let landed = run.herdr.requests("layout.set_split_ratio").len();
+    let dropped = run.herdr.dropped_requests("layout.set_split_ratio").len();
+    assert_eq!(
+        (landed, dropped),
+        (0, 1),
+        "the uncertain write was sent again: {}",
+        run.log("host")
+    );
+    assert_eq!(run.herdr.ratio("w1:t1", ROOT), 0.5);
 }
 
 #[test]

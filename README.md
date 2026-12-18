@@ -333,7 +333,9 @@ before Herdr moved it can take 10 seconds, because cmux also shows old positions
   several Herdr tabs have splits, cmux nests them into each other, and some dividers have
   no partner. These still follow Herdr. `cmux-herdr doctor` says how many there are.
 - Both stop at 10% and 90%. cmux moves by whole points, so the two can differ by a
-  fraction of a percent.
+  fraction of a percent. Less than one percent is no change at all: a drag that small
+  stays where it is, and an answer that never came is looked up before it is sent again,
+  so a lost answer never moves the divider twice.
 - It needs a cmux that reports its layout (0.64.23 or later) and a Herdr with
   `layout.set_split_ratio` (0.8 or later). It pauses while a cmux Dock is open. `doctor` says so.
 - `watch --no-cmux-ratios` keeps the old behaviour: only from Herdr to cmux. `mirror` sets

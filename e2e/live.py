@@ -521,16 +521,34 @@ class Check:
     def count_layout_events(self, seconds):
         """Herdr sends one for every write, also for an unchanged ratio. The last one is our own, as a proof."""
         ratio = self.herdr.call("layout.export", tab_id=self.tab)["layout"]["root"]["ratio"]
+        frames, rest = [], b""
         with socket.socket(socket.AF_UNIX) as stream:
             stream.connect(self.herdr.socket)
+            stream.settimeout(0.5)
             request = {"id": "e2e", "method": "events.subscribe", "params": {"subscriptions": [{"type": "layout.updated"}]}}
             stream.sendall(json.dumps(request).encode() + b"\n")
             time.sleep(seconds)
             self.herdr.call("layout.set_split_ratio", tab_id=self.tab, path=[], ratio=ratio)
-            time.sleep(1)
-            lines = stream.recv(1 << 20).splitlines()
-        events = sum(b'"layout_updated"' in line for line in lines)
-        expect(events, "Herdr did not report a write: %r" % lines[:2])
+            # One recv is not one frame and need not hold them all: read
+            # complete lines until the socket has been quiet for a moment,
+            # which means the echo of the own write is in.
+            quiet = time.monotonic() + 1
+            end = time.monotonic() + 6
+            while time.monotonic() < end:
+                try:
+                    chunk = stream.recv(1 << 16)
+                except socket.timeout:
+                    if time.monotonic() >= quiet:
+                        break
+                    continue
+                if not chunk:
+                    break
+                quiet = time.monotonic() + 1
+                lines = (rest + chunk).split(b"\n")
+                rest = lines.pop()
+                frames.extend(line for line in lines if line.strip())
+        events = sum(b'"layout_updated"' in frame for frame in frames)
+        expect(events, "Herdr did not report a write: %r" % frames[:2])
         return events - 1
 
     def moves_dividers_both_ways(self):
