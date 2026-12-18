@@ -500,6 +500,7 @@ class Check:
             expect(wait_for(lambda: layout()["area"]["width"] < 100), "Herdr did not take the size of its window")
             time.sleep(1)
             now = layout()
+            before = [(pane["rect"]["width"], pane["rect"]["height"]) for pane in now["panes"]]
             x = 100 - now["area"]["width"] + now["panes"][0]["rect"]["width"] + 1
             client.type("\x1b[<0;%d;15M" % x)
             for step in range(1, abs(columns) + 1):
@@ -507,10 +508,15 @@ class Check:
                 time.sleep(0.03)
             client.type("\x1b[<0;%d;15m" % (x + columns))
             time.sleep(0.5)
+            after = [(pane["rect"]["width"], pane["rect"]["height"]) for pane in layout()["panes"]]
+            expect(len(before) == len(after) == 2 and before[0][0] + columns == after[0][0]
+                   and before[1][0] - columns == after[1][0]
+                   and all(old[1] == new[1] for old, new in zip(before, after)),
+                   "Herdr pane dimensions before and after drag: %s -> %s" % (before, after))
         finally:
             os.kill(client.pid, signal.SIGKILL)
             os.waitpid(client.pid, 0)
-        return abs(columns)
+        return abs(columns), before, after
 
     def count_layout_events(self, seconds):
         """Herdr sends one for every write, also for an unchanged ratio. The last one is our own, as a proof."""
@@ -541,7 +547,7 @@ class Check:
         delay = time.monotonic() - start
         time.sleep(2)
         expect(resizes() == before, "the echo moved the cmux divider")
-        steps = self.drag_in_herdr(-20)
+        steps, dimensions_before, dimensions_after = self.drag_in_herdr(-20)
         moved = ratio()
         expect(moved < 0.6, "the drag did not move the Herdr divider: %s" % moved)
         expect(wait_for(lambda: abs(split() - moved) < 0.002), "cmux has %s, Herdr %s" % (split(), moved))
@@ -552,7 +558,7 @@ class Check:
         doctor = self.stream("dividers")
         expect((doctor["state"], doctor.get("both_ways")) == ("both_ways", 1), "doctor: %s" % doctor)
         expect(abs(split() - ratio()) < 0.002 and abs(ratio() - moved) < 0.001, "cmux has %s, Herdr %s" % (split(), ratio()))
-        return "cmux to Herdr after %.1f s; a drag of %d steps in Herdr: %d cmux call(s), same end; then 10 s without a write" % (delay, steps, calls - before)
+        return "cmux to Herdr after %.1f s; %d drag steps changed Herdr pane sizes %s -> %s; %d cmux call(s), same end; then 10 s without a write" % (delay, steps, dimensions_before, dimensions_after, calls - before)
 
     def start_shells(self):
         """A real shell for each of the two viewer tabs, as cmux starts them."""
