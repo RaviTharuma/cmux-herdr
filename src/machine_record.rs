@@ -46,11 +46,9 @@ impl MachineRecord {
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 Err(rustix::io::Errno::WOULDBLOCK) => {
-                    return Err(
-                        "another cmux-herdr process holds the machine record; \
+                    return Err("another cmux-herdr process holds the machine record; \
                          if it is stuck, end it and try again"
-                            .into(),
-                    );
+                        .into());
                 }
                 Err(error) => return Err(failed(error.into())),
             }

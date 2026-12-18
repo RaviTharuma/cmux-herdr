@@ -1164,8 +1164,7 @@ fn is_cmux_read(args: &[String]) -> bool {
         "ping",
     ];
     // rpc is never a pure read here: close and group changes go through it.
-    args.iter().any(|arg| READS.contains(&arg.as_str()))
-        && !args.iter().any(|arg| arg == "rpc")
+    args.iter().any(|arg| READS.contains(&arg.as_str())) && !args.iter().any(|arg| arg == "rpc")
 }
 
 pub fn cmux_json(args: &[String], workspace: Option<&str>) -> Result<Value, MirrorError> {

@@ -929,9 +929,7 @@ fn use_named_machine(
                 match std::env::var("CMUX_HERDR_MACHINE_TARGET") {
                     // A new address in Herdr is not this viewer's machine: what
                     // it types must never run where it was not started for.
-                    Ok(target) => {
-                        crate::machine::find_machine_target(name, &session, &target)?
-                    }
+                    Ok(target) => crate::machine::find_machine_target(name, &session, &target)?,
                     Err(_) => crate::machine::find_machine_session(name, &session)?,
                 }
             }

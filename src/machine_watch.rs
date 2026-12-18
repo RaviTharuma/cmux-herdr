@@ -165,7 +165,11 @@ fn update_groups(
             continue;
         }
         let mut group = record.groups.remove(&key).unwrap();
-        let machine = saved.iter().find(|machine| group.is_of(machine)).unwrap().clone();
+        let machine = saved
+            .iter()
+            .find(|machine| group.is_of(machine))
+            .unwrap()
+            .clone();
         let name = group.name.clone();
         match group.move_to_machine(runner, &machine) {
             Ok(()) => println!("{name}: follows the new address in Herdr"),
@@ -254,9 +258,9 @@ fn find_machine(
         Some(machine) if machine.is_enabled && group.matches_machine(machine) => {
             Ok(Some(machine.clone()))
         }
-        Some(machine) if machine.is_enabled => turned_off(
-            "was given another address in Herdr; close and open it again to use it",
-        ),
+        Some(machine) if machine.is_enabled => {
+            turned_off("was given another address in Herdr; close and open it again to use it")
+        }
         Some(_) => turned_off("turned off in Herdr"),
         None => turned_off("no longer saved in Herdr"),
     }

@@ -1111,7 +1111,11 @@ fn a_new_address_never_redirects_the_input_of_a_viewer() {
             .first()
             .is_some_and(|row| row.command.contains("CMUX_HERDR_MACHINE_TARGET=beta"))
     };
-    assert!(wait_until(3 * SOON, for_beta), "{:?}", network.rows("alpha"));
+    assert!(
+        wait_until(3 * SOON, for_beta),
+        "{:?}",
+        network.rows("alpha")
+    );
     assert_eq!(network.titles("alpha"), ["api"]);
     // What was typed into the old viewer meanwhile never reaches the new machine.
     assert!(!typed(&beta).contains("must never run"), "{}", typed(&beta));
@@ -1189,9 +1193,8 @@ fn a_missing_boot_id_is_no_proof_of_a_restart() {
     // answer `events` would. The viewer keeps running.
     network.change_cmux(|cmux| cmux["no_boot_id"] = json!(true));
     std::thread::sleep(Duration::from_secs(3));
-    let record = || {
-        fs::read_to_string(network.path("state/cmux-herdr/machines.json")).unwrap_or_default()
-    };
+    let record =
+        || fs::read_to_string(network.path("state/cmux-herdr/machines.json")).unwrap_or_default();
     // Nothing overwrote the seen boot id, nowhere the invented "unknown".
     let saved = record();
     assert!(!saved.contains("unknown"), "{saved}");
@@ -1292,14 +1295,20 @@ fn an_unreadable_surface_never_closes_a_workspace() {
             .iter_mut()
             .find(|space| space["title"] == "api")
             .unwrap();
-        space["panes"][pane].as_object_mut().unwrap().remove("surfaces");
+        space["panes"][pane]
+            .as_object_mut()
+            .unwrap()
+            .remove("surfaces");
     });
 
     // The close itself refuses on half an answer — and nothing is destroyed.
     let output = network.run(&["machines", "close", THIS_COMPUTER]);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let error = String::from_utf8_lossy(&output.stderr);
-    assert!(error.contains("did not describe all of its workspaces"), "{error}");
+    assert!(
+        error.contains("did not describe all of its workspaces"),
+        "{error}"
+    );
     std::thread::sleep(Duration::from_secs(2));
     assert_eq!(network.titles(THIS_COMPUTER), ["api"]);
     // Nothing was closed: neither the workspace nor the viewer surface in it.
@@ -1334,7 +1343,12 @@ fn a_failed_viewer_start_never_closes_the_tabs_of_a_person() {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(error.contains("cmux did not start"), "{error}");
-    assert_eq!(network.titles("alpha"), ["api"], "{:?}", network.rows("alpha"));
+    assert_eq!(
+        network.titles("alpha"),
+        ["api"],
+        "{:?}",
+        network.rows("alpha")
+    );
     let cmux = network.read_cmux();
     let space = cmux["extra"]
         .as_array()
