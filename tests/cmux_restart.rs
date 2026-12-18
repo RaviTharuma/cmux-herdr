@@ -15,8 +15,8 @@ use serde_json::{json, Value};
 
 mod strict_fakes;
 use strict_fakes::{
-    install_fake_cmux, install_fake_herdr, open_terminal, spawn_in_terminal, wait_until,
-    write_executable, FakeHerdr,
+    install_fake_cmux, install_fake_herdr, kill_whole_tree, open_terminal, spawn_in_terminal,
+    wait_until, write_executable, FakeHerdr,
 };
 
 /// Below the 15 s periodic resync of `watch`.
@@ -79,8 +79,7 @@ impl Shell {
 
 impl Drop for Shell {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        kill_whole_tree(&mut self.child);
     }
 }
 
@@ -360,8 +359,7 @@ impl Watch {
 
 impl Drop for Watch {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        kill_whole_tree(&mut self.child);
     }
 }
 
@@ -1426,4 +1424,42 @@ fn a_socket_that_only_the_herdr_command_accepts_still_works() {
         let is_shown = || run.shown() == ["p1", "p2"];
         assert!(wait_until(LATE, is_shown), "{problem}: {}", watch.log());
     }
+}
+
+/// The end of a test ends the whole session of every helper it started. A shell
+/// is the leader of its own session, and a program it runs is in that session:
+/// it survives the death of the shell unless the whole session is ended. On a
+/// shared build host a leftover `sleep` kept an inherited lock for ten minutes,
+/// so every mirror and restore stood still.
+#[test]
+fn the_end_of_a_test_ends_the_whole_session_of_its_shell() {
+    let mut shell = Shell::start();
+    shell.run("sleep 5400");
+    let shell_pid = Pid::from_child(&shell.child);
+    let session = rustix::process::getsid(Some(shell_pid)).unwrap();
+    drop(shell);
+    let leftover = || -> Vec<String> {
+        let listing = Command::new("ps")
+            .args(["-eo", "sid=,args="])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&listing.stdout).into_owned();
+        text.lines()
+            .filter(|line| {
+                line.trim_start()
+                    .starts_with(&format!("{} ", session.as_raw_pid()))
+            })
+            .map(str::to_string)
+            .collect()
+    };
+    // The sleep needs a moment to die. A zombie is not a leftover: it is
+    // reaped by a subreaper or by init in their time, not in the time of this
+    // test. What must not live on is a process that still runs; `rtest` itself
+    // fails the run when anything is left behind at the end.
+    let runs_on = |line: &String| !line.contains(']');
+    assert!(
+        wait_until(SOON, || !leftover().iter().any(runs_on)),
+        "a process of the shell lives on: {:?}",
+        leftover()
+    );
 }

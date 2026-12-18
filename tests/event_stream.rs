@@ -10,7 +10,8 @@ use serde_json::{json, Value};
 
 mod strict_fakes;
 use strict_fakes::{
-    check_request, install_fake_cmux, wait_until, write_executable, DeadForward, FakeHerdr,
+    check_request, install_fake_cmux, kill_whole_tree, wait_until, write_executable, DeadForward,
+    FakeHerdr,
 };
 
 /// Below the 15 s periodic resync: a change seen in this time came by event.
@@ -140,8 +141,7 @@ impl WatchRun {
 impl Drop for WatchRun {
     fn drop(&mut self) {
         if let Some(mut child) = self.watch.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_whole_tree(&mut child);
         }
     }
 }
