@@ -1094,3 +1094,14 @@ fn a_killed_ssh_is_replaced_for_everybody() {
     wait_for_viewer(&alpha);
     network.wait_for_state("alpha", "server.rack", "idle");
 }
+
+#[test]
+fn watch_refuses_an_interval_that_is_not_a_number() {
+    let network = Network::start();
+    let output = network.run(&["machines", "watch", "--interval", "NaN"]);
+    assert!(!output.status.success(), "{output:?}");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("interval"), "{error}");
+    let output = network.run(&["machines", "watch", "--interval", "inf"]);
+    assert!(!output.status.success(), "{output:?}");
+}

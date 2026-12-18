@@ -868,6 +868,9 @@ fn cmd_machines(m: &ArgMatches) -> i32 {
         "watch" => {
             install_watch_signals();
             let seconds = m.get_one::<f64>("interval").copied().unwrap_or(3.0);
+            if !seconds.is_finite() {
+                return die(format!("the interval must be a number, not {seconds}"));
+            }
             let interval = Duration::from_secs_f64(seconds.clamp(0.2, 60.0));
             machine_watch::watch_machines(interval, &WATCH_STOP)
         }
