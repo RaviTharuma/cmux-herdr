@@ -380,6 +380,27 @@ fn a_viewer_moves_on_when_its_pane_is_closed() {
 }
 
 #[test]
+fn a_failed_retarget_does_not_strand_the_workspace_viewer() {
+    let network = Network::start();
+    network.default.set_snapshot(snapshot(&["api"]));
+    network.machines(&["open", THIS_COMPUTER]);
+    let workspace = network.find_uuid("api");
+
+    let mut replacement = snapshot(&["api"]);
+    replacement["panes"][0]["pane_id"] = json!("w1:p7");
+    network.default.set_snapshot(replacement);
+    network.change_cmux(|cmux| cmux["fail_times"] = json!({"respawn-pane": 2}));
+    network.refuse(&["open", THIS_COMPUTER], "cmux did not start a viewer");
+
+    network.change_cmux(|cmux| cmux["fail_times"] = json!({}));
+    network.machines(&["open", THIS_COMPUTER]);
+    assert_eq!(network.find_uuid("api"), workspace);
+    assert!(network.rows(THIS_COMPUTER)[0]
+        .command
+        .ends_with("attach-pane w1:p7"));
+}
+
+#[test]
 fn retargeting_a_viewer_does_not_take_focus_from_another_split() {
     let network = Network::start();
     network.default.set_snapshot(snapshot(&["api"]));

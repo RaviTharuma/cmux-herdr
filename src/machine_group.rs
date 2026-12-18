@@ -383,8 +383,10 @@ impl MachineGroup {
             Some(Some(command)) if self.is_viewer(command, &row.pane_id) => {
                 row.boot_id = self.boot_id.clone();
                 if is_pane_gone {
-                    row.pane_id = item.pane_id.clone();
-                    self.start_viewer(runner, row, &item.title)?;
+                    let mut replacement = row.clone();
+                    replacement.pane_id = item.pane_id.clone();
+                    self.start_viewer(runner, &mut replacement, &item.title)?;
+                    *row = replacement;
                 }
             }
             // cmux was restarted and shows a shell in its place.
@@ -392,10 +394,12 @@ impl MachineGroup {
                 if !row.is_free(runner, &self.boot_id) {
                     return Ok(());
                 }
+                let mut replacement = row.clone();
                 if is_pane_gone {
-                    row.pane_id = item.pane_id.clone();
+                    replacement.pane_id = item.pane_id.clone();
                 }
-                self.start_viewer(runner, row, &item.title)?;
+                self.start_viewer(runner, &mut replacement, &item.title)?;
+                *row = replacement;
             }
             _ => {}
         }
