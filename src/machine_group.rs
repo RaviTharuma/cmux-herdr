@@ -143,6 +143,17 @@ impl MachineGroup {
             && self.session.as_ref() == Some(&machine.session)
     }
 
+    /// The machine this group was opened for. The target is part of it: viewers
+    /// of a group keep running for the address they were started with, and a
+    /// new address in Herdr is a new machine as far as input is concerned.
+    pub fn matches_machine(&self, machine: &Machine) -> bool {
+        self.is_of(machine)
+            && self
+                .target
+                .as_ref()
+                .is_none_or(|target| target == &machine.target)
+    }
+
     fn external_id(&self) -> String {
         format!("cmux-herdr:machine:{}", self.key())
     }
@@ -450,6 +461,9 @@ impl MachineGroup {
         if let Some(session) = &self.session {
             argv.push(format!("CMUX_HERDR_MACHINE_SESSION={session}"));
         }
+        if let Some(target) = &self.target {
+            argv.push(format!("CMUX_HERDR_MACHINE_TARGET={target}"));
+        }
         argv.push(find_executable());
         if let Some(id) = &self.machine_id {
             argv.extend(["--machine".into(), id.clone()]);
@@ -510,6 +524,29 @@ impl MachineGroup {
         }
     }
 
+    /// The machine got another address in Herdr. What was typed for the old
+    /// one must never run there: the running viewers end because their machine
+    /// does not exist any more, and what the plugin showed for the old address
+    /// is closed. What a person keeps in it is theirs and stays. The group
+    /// starts empty for the new one.
+    pub fn move_to_machine<R: CmuxRunner>(
+        &mut self,
+        runner: &mut R,
+        machine: &Machine,
+    ) -> Result<(), MirrorError> {
+        self.close(runner, &mut |_| Ok(()))?;
+        self.target = Some(machine.target.clone());
+        self.workspaces.clear();
+        self.boot_id.clear();
+        // A group that stayed for the workspaces of a person is found again.
+        let listing = CmuxListing::read(runner)?;
+        if listing.find_group(&self.external_id()).is_none() {
+            self.group_id = None;
+            self.icon.clear();
+        }
+        Ok(())
+    }
+
     /// Close everything that the plugin made, and say what stays and why.
     pub fn close<R: CmuxRunner>(
         &mut self,
@@ -559,6 +596,8 @@ impl MachineGroup {
         let Some(shown) = listing.find_workspace(&row.workspace_id, &row.surface_id) else {
             return Ok(None);
         };
+        // A workspace that a person renamed is theirs: only its viewer may go.
+        let was_renamed = shown.title != row.title;
         let is_ours = match listing.find_command(&row.surface_id) {
             Some(Some(command)) => self.is_viewer(command, &row.pane_id),
             Some(None) => is_free_shell(runner, &row.surface_id),
@@ -568,8 +607,12 @@ impl MachineGroup {
             return Ok(Some("another program runs in it".into()));
         }
         let mut reason = None;
-        let result = if shown.surfaces.len() > 1 {
-            reason = Some("it has other tabs".to_string());
+        let result = if shown.surfaces.len() > 1 || was_renamed {
+            reason = Some(if was_renamed {
+                "the person renamed it".to_string()
+            } else {
+                "it has other tabs".to_string()
+            });
             let args = ["close-surface", "--surface", &row.surface_id, "--force"];
             let args = args.map(str::to_string);
             cmux_json_with(runner, &args, Some(&row.workspace_id))

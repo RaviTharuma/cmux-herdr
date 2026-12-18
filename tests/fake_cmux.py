@@ -212,6 +212,8 @@ class Cmux:
         return found
 
     def replace(self, node, pane, new):
+        if node is None:
+            return None
         if isinstance(node, str):
             return new if node == pane else node
         node["children"] = [self.replace(child, pane, new) for child in node["children"]]
@@ -219,6 +221,8 @@ class Cmux:
         return node if len(kept) == 2 else (kept[0] if kept else None)
 
     def layout(self, node):
+        if node is None:
+            return None
         if isinstance(node, str):
             return {"pane": {"id": uuid(node), "ref": node}}
         return {"direction": node["direction"], "split": node["split"], "children": [self.layout(c) for c in node["children"]]}
@@ -286,8 +290,27 @@ class Cmux:
             else:
                 del s["panes"][pane]
                 s["tree"] = self.replace(s["tree"], pane, None)
-            if s["focused"] == surface:
-                s["focused"] = s["panes"][next(iter(s["panes"])) if not left else pane]["selected"]
+            owner = next((space for space in s["extra"] if uuid(space["workspace"]) == uuid(s["workspace"])), None)
+            if not s["panes"]:
+                # cmux closes a workspace with its last surface. The state of an
+                # extra workspace stands in the main keys while it is in use.
+                if owner:
+                    # Hand the empty keys back, then drop the workspace itself.
+                    swap(s, owner)
+                    self.close_workspace(s, owner)
+                    if s["extra"]:
+                        swap(s, s["extra"][0])
+                s["focused"] = "surface:1"
+            else:
+                # Where the keys belong to an extra workspace, take the empty
+                # pane out of its own copy too, or its tree keeps a dead pane.
+                if owner and not left:
+                    swap(s, owner)
+                    owner["panes"].pop(pane, None)
+                    owner["tree"] = self.replace(owner["tree"], pane, None)
+                    swap(s, owner)
+                if s["focused"] == surface:
+                    s["focused"] = s["panes"][next(iter(s["panes"])) if not left else pane]["selected"]
             return {"ok": True}
         if command == "reorder-surface":
             opts, _ = self.options(args, ["--surface", "--index", "--before", "--after", "--workspace", "--focus"])
@@ -466,14 +489,17 @@ class Cmux:
                 raise CmuxError("protected: Pinned workspace")
             if any(surface["command"] for surface in space["surfaces"].values()) and not params.get("force"):
                 raise CmuxError("confirmation_required: Workspace has a running process; retry with --force")
-            s["extra"].remove(space)
-            # cmux takes the untouched header away with the last member.
-            group = next((g for g in s["groups"] if g["id"] == space["group"]), None)
-            if group and self.members(group["id"]) == [group["anchor"]]:
-                anchor = known[group["anchor"]]
-                if not any(surface["command"] for surface in anchor["surfaces"].values()):
-                    self.remove_group(group)
+            self.close_workspace(s, space)
         return {"workspace_id": params["workspace_id"], "window_id": uuid("window:1")}
+
+    def close_workspace(self, s, space):
+        s["extra"].remove(space)
+        # cmux takes the untouched header away with the last member.
+        group = next((g for g in s["groups"] if g["id"] == space["group"]), None)
+        if group and self.members(group["id"]) == [group["anchor"]]:
+            anchor = next((x for x in s["extra"] if uuid(x["workspace"]) == group["anchor"]), None)
+            if anchor and not any(surface["command"] for surface in anchor["surfaces"].values()):
+                self.remove_group(group)
 
     def add_space(self, title, group):
         s = self.state
@@ -513,7 +539,7 @@ class Cmux:
 
     def visible_tree(self, command):
         def visit(node):
-            if isinstance(node, str):
+            if node is None or isinstance(node, str):
                 return node
             split = node["split"]
             if command in node.get("stale_for", []):

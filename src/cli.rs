@@ -925,7 +925,16 @@ fn use_named_machine(
         command == "attach-pane" && std::env::var("CMUX_HERDR_KEEP_VIEWER").as_deref() == Ok("1");
     let connect = || {
         let machine = match std::env::var("CMUX_HERDR_MACHINE_SESSION") {
-            Ok(session) if is_group_viewer => crate::machine::find_machine_session(name, &session)?,
+            Ok(session) if is_group_viewer => {
+                match std::env::var("CMUX_HERDR_MACHINE_TARGET") {
+                    // A new address in Herdr is not this viewer's machine: what
+                    // it types must never run where it was not started for.
+                    Ok(target) => {
+                        crate::machine::find_machine_target(name, &session, &target)?
+                    }
+                    Err(_) => crate::machine::find_machine_session(name, &session)?,
+                }
+            }
             _ => crate::machine::find_machine(name)?,
         };
         // A viewer waits for a machine that is away. Every other command says so.
@@ -936,7 +945,20 @@ fn use_named_machine(
         .map_err(|failure| format!("machine {name:?}: {failure}. Nothing was sent."))
     };
     let link = if is_group_viewer {
-        let Some(link) = crate::mirror::wait_for_machine(connect)? else {
+        // A viewer whose machine does not exist any more ends instead of
+        // waiting forever. An away machine is waited for.
+        let viewer_machine = || {
+            match std::env::var("CMUX_HERDR_MACHINE_SESSION") {
+                Ok(session) => match std::env::var("CMUX_HERDR_MACHINE_TARGET") {
+                    Ok(target) => {
+                        crate::machine::find_machine_target(name, &session, &target)
+                    }
+                    Err(_) => crate::machine::find_machine_session(name, &session),
+                },
+                Err(_) => crate::machine::find_machine(name),
+            }
+        };
+        let Some(link) = crate::mirror::wait_for_machine(connect, viewer_machine)? else {
             return Ok(None);
         };
         link

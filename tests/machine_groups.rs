@@ -1078,35 +1078,42 @@ fn watch_reads_the_new_address_of_a_machine() {
     assert_eq!(network.find_uuid("docs"), original);
 }
 
-/// A new address in Herdr never redirects a running viewer: what is typed must
-/// never run on the machine the viewer did not start for. The viewer ends, and
-/// watch puts one for the new address in its place.
+/// A new address in Herdr never redirects a running viewer: watch closes what
+/// the old address showed and puts a viewer for the new one in its place, so
+/// nothing is typed under the title of one machine into the other.
 #[test]
 fn a_new_address_never_redirects_the_input_of_a_viewer() {
     let mut network = Network::start();
     let alpha = network.add_with_server("alpha", &["api"]);
     let beta = network.add_with_server("beta", &["api"]);
     network.machines(&["open", "alpha"]);
-    let mut viewer = network.view("alpha", "api");
+    let _viewer = network.view("alpha", "api");
     wait_for_viewer(&alpha);
     let _watch = network.watch();
     network.wait_for_state("alpha", "server.rack", "idle");
+    let for_alpha = || {
+        network
+            .rows("alpha")
+            .first()
+            .is_some_and(|row| row.command.contains("CMUX_HERDR_MACHINE_TARGET=alpha"))
+    };
+    assert!(wait_until(SOON, for_alpha), "{:?}", network.rows("alpha"));
 
     // Herdr saves another address for alpha: the one where beta answers.
     network.saved[0]["target"] = json!("beta");
     network.save(&[]);
-    // The viewer of the old alpha ends instead of sending anything there.
-    assert!(
-        wait_until(SOON, || !viewer.is_running()),
-        "the viewer of the old target still runs"
-    );
-    // Whatever was typed while it wound down never reaches either machine.
-    viewer.type_text("must never run\n");
-    std::thread::sleep(Duration::from_secs(2));
-    assert!(!typed(&alpha).contains("must never run"), "{}", typed(&alpha));
+    // The viewer of the old address goes, and one for the new address comes.
+    let for_beta = || {
+        network
+            .rows("alpha")
+            .first()
+            .is_some_and(|row| row.command.contains("CMUX_HERDR_MACHINE_TARGET=beta"))
+    };
+    assert!(wait_until(3 * SOON, for_beta), "{:?}", network.rows("alpha"));
+    assert_eq!(network.titles("alpha"), ["api"]);
+    // What was typed into the old viewer meanwhile never reaches the new machine.
     assert!(!typed(&beta).contains("must never run"), "{}", typed(&beta));
-    // Watch replaces it with a viewer for the new address, and input goes there.
-    wait_for_viewer(&beta);
+    // The new viewer is the one that answers, and input goes to the new machine.
     let mut viewer = network.view("alpha", "api");
     wait_for_viewer(&beta);
     viewer.type_text("only beta\n");
@@ -1190,4 +1197,25 @@ fn a_missing_boot_id_is_no_proof_of_a_restart() {
     // The viewer stands.
     let rows = || network.rows(THIS_COMPUTER);
     assert!(rows()[0].command.contains("attach-pane"), "{:?}", rows());
+}
+
+/// A workspace that a person renamed is theirs. `machines close` must leave it,
+/// even when the viewer is its only surface.
+#[test]
+fn close_leaves_a_workspace_that_the_person_renamed() {
+    let network = Network::start();
+    network.default.set_snapshot(snapshot(&["api"]));
+    network.machines(&["open", THIS_COMPUTER]);
+    let _watch = network.watch();
+    network.wait_for_state(THIS_COMPUTER, "server.rack", "idle");
+    // The person renames the workspace in cmux, and Herdr still shows "api".
+    let params = json!({"workspace_id": network.find_uuid("api"), "title": "my api"});
+    network.ask_cmux(&["rpc", "workspace.rename", &params.to_string()]);
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(network.titles(THIS_COMPUTER), ["my api"]);
+
+    network.machines(&["close", THIS_COMPUTER]);
+    std::thread::sleep(Duration::from_secs(2));
+    // The renamed workspace stays; only the viewer in it may go.
+    assert_eq!(network.titles(THIS_COMPUTER), ["my api"]);
 }
