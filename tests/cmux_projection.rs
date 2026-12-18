@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 mod strict_fakes;
-use strict_fakes::{install_fake_cmux, write_executable, FakeHerdr};
+use strict_fakes::{describe, install_fake_cmux, snapshot, viewer, write_executable, FakeHerdr};
 
 /// Commands that earlier versions of the plugin called and cmux 0.65.2 refuses.
 const UNKNOWN: [&str; 10] = [
@@ -169,111 +169,6 @@ impl Projection {
         let cmux = self.cmux();
         describe(&cmux, &cmux["tree"])
     }
-}
-
-fn describe(cmux: &Value, node: &Value) -> String {
-    if let Some(pane) = node.as_str() {
-        let surfaces = cmux["panes"][pane]["surfaces"].as_array().unwrap();
-        let shown: Vec<String> = surfaces
-            .iter()
-            .filter_map(|surface| viewer(&cmux["surfaces"][surface.as_str()?]))
-            .collect();
-        return shown.join("+");
-    }
-    format!(
-        "{}{:.2}({},{})",
-        if node["direction"] == "horizontal" {
-            "H"
-        } else {
-            "V"
-        },
-        node["split"].as_f64().unwrap(),
-        describe(cmux, &node["children"][0]),
-        describe(cmux, &node["children"][1])
-    )
-}
-
-/// The Herdr pane whose viewer runs in this cmux surface.
-fn viewer(surface: &Value) -> Option<String> {
-    let command = surface["command"].as_str()?;
-    command.split('\'').rev().nth(1).map(str::to_string)
-}
-
-/// One tab as Herdr 0.9.5 reports it. `tree` is a pane id or
-/// `[direction, ratio, first, second]`.
-fn tab_layout(tab_id: &str, tree: &Value) -> Value {
-    fn visit(
-        node: &Value,
-        path: &str,
-        area: [f64; 4],
-        panes: &mut Vec<Value>,
-        splits: &mut Vec<Value>,
-    ) {
-        let rect = json!({"x": area[0].round() as i64, "y": area[1].round() as i64,
-            "width": area[2].round() as i64, "height": area[3].round() as i64});
-        if let Some(pane_id) = node.as_str() {
-            panes.push(json!({"pane_id": pane_id, "focused": panes.is_empty(), "rect": rect}));
-            return;
-        }
-        let ratio = node[1].as_f64().unwrap();
-        // Herdr keeps ratios as f32 and reports them as f64.
-        let id = format!(
-            "split_{}_{}",
-            splits.len(),
-            if path.is_empty() { "root" } else { path }
-        );
-        splits.push(
-            json!({"id": id, "direction": node[0], "ratio": f64::from(ratio as f32), "rect": rect}),
-        );
-        let [x, y, width, height] = area;
-        let (first, second) = if node[0] == "right" {
-            let cut = (width * ratio).round();
-            ([x, y, cut, height], [x + cut, y, width - cut, height])
-        } else {
-            let cut = (height * ratio).round();
-            ([x, y, width, cut], [x, y + cut, width, height - cut])
-        };
-        visit(&node[2], &format!("{path}0"), first, panes, splits);
-        visit(&node[3], &format!("{path}1"), second, panes, splits);
-    }
-    let (mut panes, mut splits) = (Vec::new(), Vec::new());
-    visit(tree, "", [0.0, 0.0, 120.0, 40.0], &mut panes, &mut splits);
-    json!({"workspace_id": "w1", "tab_id": tab_id, "zoomed": false, "focused_pane_id": panes[0]["pane_id"],
-        "area": {"x": 0, "y": 0, "width": 120, "height": 40}, "panes": panes, "splits": splits})
-}
-
-/// A Herdr 0.9.5 snapshot with one workspace and the given tabs in this order.
-fn snapshot(tabs: &[(&str, Value)]) -> Value {
-    let layouts: Vec<Value> = tabs.iter().map(|(id, tree)| tab_layout(id, tree)).collect();
-    let panes: Vec<Value> = layouts
-        .iter()
-        .flat_map(|layout| {
-            // The pane list is not in layout order: it follows creation.
-            let mut ids: Vec<&Value> = layout["panes"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|p| &p["pane_id"])
-                .collect();
-            ids.sort_by_key(|id| id.to_string());
-            ids.into_iter()
-                .map(|id| {
-                    json!({"pane_id": id, "tab_id": layout["tab_id"], "workspace_id": "w1",
-                "focused": id == &layouts[0]["focused_pane_id"], "agent_status": "unknown"})
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    let tab_rows: Vec<Value> = tabs.iter().map(|(id, _)| {
-        // Herdr numbers a tab when it creates it and keeps the number on a move.
-        let number: i64 = id.rsplit('t').next().unwrap().parse().unwrap();
-        json!({"tab_id": id, "workspace_id": "w1", "number": number, "label": id, "pane_count": 1})
-    }).collect();
-    json!({
-        "version": "0.9.5", "protocol": 22,
-        "workspaces": [{"workspace_id": "w1", "number": 1, "label": "work", "focused": true, "tab_count": tabs.len()}],
-        "tabs": tab_rows, "panes": panes, "layouts": layouts
-    })
 }
 
 /// A Herdr that has no workspace.

@@ -24,7 +24,7 @@ Legend: **Yes** in the plugin column is shipped userspace. **Yes** in the Native
 | Pane create-order: outer split before the splits inside it | Yes | Snapshot order | Yes |
 | Split direction from tree (not alternate right/down) | Yes | n/a | Yes — `split-window` analogue = `pane.split` |
 | Divider **ratio** | `cmux resize-pane` to the ratio in Herdr's `splits[]`; cell fractions (tmux +1 cell) when Herdr sends none | n/a | Yes — `RemoteHerdrImpose.plan` → host `imposeDividerPlan()` |
-| User **divider drag** → inner `resize-pane` | Session model only (`begin`/`resolve`/`end`); no Bonsplit owner | n/a | Yes — same drag-end → `pane.resize` round trip |
+| User **divider drag** → inner `resize-pane` | `watch` finds the new ratio in `cmux tree` and sends `layout.set_split_ratio`; no drag event | n/a | Yes — same drag-end → `pane.resize` round trip |
 | Feed-forward sizing (claim size, inner mux owns grid) | No one-shot claim: `pane.resize` is split-edge only; `terminal session --cols/--rows` is a live stream | n/a | Target: copy tmux `updateClientSize`; do not invent `pane.resize` cols/rows |
 | Event-driven reconcile + snapshot resync | Persistent `events.subscribe` + SessionHost pump (`watch --tmux-parity`) | `events.subscribe` | Yes — events + snapshot after gaps |
 | Output stream into the surface | Pump `pane.read` → isolated `route_read_snapshot` (never cross-pane; strip `ESC k` titles) | Read API later | Yes — `routeOutput(paneId, data)` into that Ghostty only |
@@ -114,7 +114,7 @@ This is the plugin ceiling. Further depth is AppKit, not more Rust.
 
 - No Ghostty PTY theft; `attach-pane` is a second client, like `tmux attach` from another terminal. Reads and sends use the same Unix-socket RPC as native SessionHost, then CLI fallback.
 - No true `%output` byte stream; poll `pane.read` + incremental delta when the snapshot extends. Subscribe gaps force a snapshot resync. Timeout ticks paint only (no chrome remirror).
-- No Bonsplit divider-drag → `resize-pane` (the plugin has no Bonsplit owner). Native [RaviTharuma/cmux#17](https://github.com/RaviTharuma/cmux/pull/17) owns that host path.
+- No Bonsplit divider-drag event: the plugin has no Bonsplit owner and looks at `cmux tree` instead. Native [RaviTharuma/cmux#17](https://github.com/RaviTharuma/cmux/pull/17) owns that host path.
 - cmux CLI verbs differ across builds; the bridge uses `resize-pane`, `reorder-surface` and `focus-panel`, which every release since 0.60.0 has, and records errors. Without a `layout` in `cmux tree` (before 0.64.23, or while a Dock is open) it derives the dividers from the pane frames.
 - The live apply machine runs `make_panel` / output / drag / focus / size / attach in-process. Surfaces are in-memory Ghostty analogues — the plugin cannot open a real `TerminalPanel`.
 

@@ -60,6 +60,7 @@ Runtime modules live in `src/*.rs`; `bin/*` only resolves and execs the binary.
 | `src/api.rs`, `src/socket.rs`, `src/pump.rs` | Allowlisted RPC and event pump |
 | `src/state.rs`, `src/handoff.rs` | State store and writer lease |
 | `src/viewers.rs`, `src/plain_shell.rs`, `src/viewer_writer.rs` | Viewers after a cmux restart, proof of an idle shell, one writer per workspace |
+| `src/divider.rs`, `src/divider_sync.rs` | Place and move of one cmux divider, and dividers moved in cmux |
 | `src/update.rs` | Opt-in `update-service` and platform registration |
 
 Version comes from the `VERSION` file at the repo root.
@@ -112,6 +113,33 @@ answer about a pane is one of three:
 `bridge::fetch_snapshot` refuses a snapshot without its panes or their tabs. An empty
 pane list is valid there; `confirm_empty_herdr` closes viewers only when a later run finds
 Herdr still empty.
+
+### Divider sizes in both directions
+
+One writer per side. The projection alone moves cmux dividers (`set_split_ratio_with`),
+and `DividerSync` alone calls `layout.set_split_ratio`. Both compare with what was last
+agreed, which is kept with the viewer behind the divider in the association file:
+
+| Field | Meaning |
+|---|---|
+| `split_ratio` | The ratio as Herdr reports it. The projection acts when Herdr reports another one. `null` asks it to set the divider again |
+| `cmux_ratio` | Where cmux said that its divider is |
+| `cmux_ratio_pane` | The cmux pane behind it. cmux gives its panes new ids when it starts, so another id means: Herdr wins |
+| `cmux_ratio_ms`, `cmux_ratio_before` | When the plugin moved it, and from where |
+
+`DividerSync::look` reads `tree` once. When the workspace is the same as at the last look,
+that is all. Otherwise it reads a Herdr snapshot and takes each divider in turn:
+
+1. Less than 1 second after a move by the plugin, or up to 10 seconds while cmux shows the
+   position from before it: unknown, look again.
+2. Both sides are equal within 0.01: note it, write nothing.
+3. cmux or Herdr (its socket file) is another one than before, or Herdr moved too: the
+   projection brings cmux to the ratio of Herdr.
+4. Only cmux moved: send it to Herdr once. After a lost answer the next look reads what
+   became of it.
+
+Splits are matched by the panes on each side, through the cmux pane of each viewer. A
+resize in cmux runs once, since a failed command may have been carried out.
 
 ### When cmux restarts
 
@@ -172,8 +200,8 @@ finds out before it writes a lease (`StateLock::is_held`).
 
 `watch` asks cmux with `ping` only after a turn failed. While cmux is away it keeps its
 leases and tries again after 0.5 to 5 seconds. A steady and a wall clock that drift apart
-by more than 5 seconds mean sleep; a wait that took 5 seconds too long means that the
-process stood still. Both lead to a new subscription and one full read.
+by more than 5 seconds mean sleep. A second thread sleeps for a second at a time; when that
+takes 5 seconds too long, the process stood still, whatever it was doing. Both lead to a new subscription and one full read.
 
 ## Runtime data (stays on your machine)
 

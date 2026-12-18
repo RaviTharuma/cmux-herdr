@@ -74,9 +74,7 @@ Cross-links: PR and issue reference each other; both point back here as the fall
    brings the viewer back; a record from another cmux workspace is not used; when
    cmux hangs so long that a new tab, its viewer and the clean-up all fail, one empty tab
    stays. A real sleep of the computer was not tested, only a stopped process and the
-   comparison of the two clocks. A `watch` that was stopped outside its wait for events
-   should catch up only with its next regular full read; this follows from the code and was
-   not measured. That a person emptied a viewer tab while cmux ran was only tested with the
+   comparison of the two clocks. That a person emptied a viewer tab while cmux ran was only tested with the
    fake cmux: the real one keeps the tab and shows "Press any key to close the window".
 
 3. **Live apply runs in the plugin; Ghostty panels are still native.**
@@ -128,7 +126,8 @@ Cross-links: PR and issue reference each other; both point back here as the fall
       keys). Not Ghostty PTY theft — extra viewers, like a second tmux client.
 - [x] **Persistent NDJSON session + engine:** `src/pump.rs` and `src/engine.rs`
       provide `watch --tmux-parity` (zoom/close/structure version/sizing/output
-      delta). Remaining plugin gap is PTY theft / divider-drag (native PR7).
+      delta). Remaining plugin gap is PTY theft (native PR7). A divider drag in cmux
+      reaches Herdr through a look at the layout, not through an event.
 - [x] **tmux-parity plugin:** `mirror --tmux-parity` / `watch --tmux-parity` —
       layout tree, ratios, tab order, focus, prune, attach key mode/ANSI.
       `watch --tmux-parity` attaches on start and detaches on stop.

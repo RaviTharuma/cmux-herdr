@@ -61,6 +61,8 @@ cmux-herdr status
   `may wait there for Enter` means an unfinished command: `restore` would drop it.
   `SKIPPED` or `another cmux-herdr` means another process already does the work; a
   `watch` gets the request of `restore` and does it
+- Split sizes follow in both directions while `watch` runs; `watch --no-cmux-ratios` stops the
+  way from cmux to Herdr. The `dividers` line of `doctor` says which ones do not follow
 - Compact agent list: `cmux-herdr agents`
 - Focus helpers: `focus-workspace`, `focus-tab`, `focus-pane`, `focus-agent`
 - Read helpers: `read-pane <pane_id>`, `read-agent <target>`

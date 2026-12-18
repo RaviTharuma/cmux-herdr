@@ -8,14 +8,17 @@ $FAKE_CMUX_LOG. A state with "old": true plays a cmux before 0.64.23: its tree
 has no layout and it closes a surface without asking. "dock": true opens a Dock.
 "fail" lists commands that exist but fail, "shown": false puts another workspace
 in front, "slow": true serves the geometry from before a resize once more, as
-the real app does for up to some 100 ms. "down": true plays a closed app.
+the real app does for up to some 100 ms, and "slow_ms" serves it for that long. "down": true plays a closed app.
 "shell" of a surface is the pid of the process group leader in it, "ready":
 false says that it never started a process, "screen" is the text in it,
 "initial" and "resume" are what cmux itself starts there. "fail_times" counts how
 often a command still times out, "sleep" holds one up for some seconds, "late" is
 the time before which only the host tab is back. "other" is a second workspace.
 Only tests call "fake-restart": the app ends and comes back with its session, like
-the real one after a quit.
+the real one after a quit. "fake-drag" <Herdr pane> <ratio> is the mouse on the
+divider in front of that viewer; like the real app it sends no event.
+"fake-switch" sets one key of the state, "fake-restart-with" <ratio> restarts with an
+older ratio of the outermost divider.
 """
 import fcntl
 import json
@@ -346,6 +349,14 @@ class Cmux:
             if not found:
                 raise CmuxError("not_found: No live delivery target")
             return dict(both("surface", found[0]), **both("workspace", s["workspace"]), source="pid")
+        if command == "fake-switch":
+            s[args[0]] = json.loads(args[1])
+            return None
+        if command == "fake-drag":
+            shows = lambda surface: (surface["command"] or "").split("'")[-2:-1] == [args[0]]
+            pane = self.pane_of(next(ref for ref, surface in s["surfaces"].items() if shows(surface)))
+            self.divider_before(s["tree"], pane)["split"] = float(args[1])
+            return None
         if command == "ping":
             return "PONG"
         if command == "events":
@@ -385,6 +396,17 @@ class Cmux:
             return dict(both("surface", "surface:99"), **both("workspace", "workspace:99"))
         return dict(both("surface", self.state["focused"]), **both("workspace", self.state["workspace"]))
 
+    def divider_before(self, node, pane):
+        """The split whose second child starts with this pane."""
+        if isinstance(node, str):
+            return None
+        first = node["children"][1]
+        while not isinstance(first, str):
+            first = first["children"][0]
+        if first == pane:
+            return node
+        return self.divider_before(node["children"][0], pane) or self.divider_before(node["children"][1], pane)
+
     def visible_tree(self, command):
         def visit(node):
             if isinstance(node, str):
@@ -393,13 +415,15 @@ class Cmux:
             if command in node.get("stale_for", []):
                 node["stale_for"].remove(command)
                 split = node["split_before"]
+            if node.get("stale_until", 0) > time.time():
+                split = node["split_before"]
             return dict(node, split=split, children=[visit(child) for child in node["children"]])
 
         return visit(self.state["tree"])
 
     def workspace_node(self):
         s = self.state
-        node = {"id": uuid(s["workspace"]), "ref": s["workspace"], "title": "test"}
+        node = {"id": uuid(s["workspace"]), "ref": s["workspace"], "title": "test", "selected": s["shown"]}
         if not s["old"]:
             node["layout"] = None if s.get("dock") else self.layout(self.visible_tree("tree"))
         node["panes"] = [
@@ -418,6 +442,16 @@ class Cmux:
         return node
 
     def resize(self, params):
+        # Real cmux applies the resize before it answers; an empty reply is the
+        # answer that got lost, never a resize that did not happen. A number
+        # counts down: that many replies in a row are lost.
+        empty_reply = self.state.pop("empty_resize_reply", False)
+        if isinstance(empty_reply, (int, float)) and not isinstance(empty_reply, bool):
+            if empty_reply > 0:
+                self.state["empty_resize_reply"] = empty_reply - 1
+                empty_reply = True
+            else:
+                empty_reply = False
         self.resolve("workspace", params.get("workspace_id", self.state["workspace"]))
         pane = self.resolve("pane", params.get("pane_id"))
         ancestors = self.ancestors(pane)
@@ -441,7 +475,15 @@ class Cmux:
             wanted = split["split"] + (1 if in_first else -1) * params["amount"] / axis
         if self.state.get("slow"):
             split.update(split_before=split["split"], stale_for=["tree", "list-panes"])
+        if self.state.get("slow_ms"):
+            # A move that lands before cmux caught up with the one before keeps
+            # the older picture: the tree never shows the position in between.
+            if split.get("stale_until", 0) <= time.time():
+                split["split_before"] = split["split"]
+            split["stale_until"] = time.time() + self.state["slow_ms"] / 1000
         old, split["split"] = split["split"], min(max(wanted, 0.1), 0.9)
+        if empty_reply:
+            return {}
         return dict(both("pane", pane), old_divider_position=old, new_divider_position=split["split"])
 
 
@@ -467,15 +509,29 @@ def main(argv):
             args.append(argv[index])
         index += 1
     path = os.environ["FAKE_CMUX_STATE"]
-    if os.path.exists(path):
-        with open(path) as file:
-            time.sleep(json.load(file).get("sleep", {}).get(args[0] if args else "", 0))
     with open(path + ".lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         state = new_state()
         if os.path.exists(path):
             with open(path) as file:
                 state.update(json.load(file))
+        # "sleep" holds a command up for some seconds: a plain number on every
+        # call, [seconds, times] only the first that many.
+        hold = state.get("sleep", {}).get(args[0] if args else "", 0)
+        if isinstance(hold, list):
+            seconds, times = hold
+            spent = state.setdefault("sleep_spent", {})
+            key = args[0] if args else ""
+            if spent.get(key, 0) < times:
+                spent[key] = spent.get(key, 0) + 1
+                hold = seconds
+            else:
+                hold = 0
+            if os.path.exists(path):
+                with open(path, "w") as file:
+                    json.dump(state, file)
+        if hold:
+            time.sleep(hold)
         global BOOT
         BOOT = state["boot"]
         UUIDS.update(state["uuids"])
@@ -489,7 +545,7 @@ def main(argv):
             command = "events of a later version"
         known = {"tree", "identify", "close-surface", "log", "set-status", "clear-status", "list-status",
                  "set-progress", "clear-progress", "reorder-surface", "focus-panel", "resize-pane",
-                 "list-panes", "list-panels", "rpc", "ping", "events", "fake-restart"} | set(HELP)
+                 "list-panes", "list-panels", "rpc", "ping", "events", "fake-restart", "fake-restart-with", "fake-drag", "fake-switch"} | set(HELP)
         if command not in known:
             raise CmuxError("Unknown command '%s'. Run 'cmux --help' for the full command list." % command, 2)
         if "--help" in args:
@@ -504,8 +560,10 @@ def main(argv):
         if is_late:
             state["fail_times"][command] -= 1
             result = None
-        elif command == "fake-restart":
+        elif command in ("fake-restart", "fake-restart-with"):
             result = restart(state)
+            if len(args) > 1:
+                state["tree"]["split"] = float(args[1])
         else:
             if is_other:
                 swap(state)

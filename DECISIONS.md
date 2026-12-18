@@ -3,7 +3,17 @@
 Locked choices for this repository, newest first.
 
 ```toon
-decisions[39]{date,choice,why}:
+decisions[49]{date,choice,why}:
+  2026-12-18,"A write whose answer never came is looked up before any repeat, and a repeat only matches what it looks up","An uncertain Herdr write or cmux resize sent twice moves the divider twice; a repeat after the person moved on would undo their drag"
+  2026-12-18,"A failed live read aborts the resize instead of reusing the ratio from the snapshot","The snapshot can be a drag the mouse has left behind; a write on it would put the divider back"
+  2026-12-18,"Every position a chain of fast drags left behind counts as a drag position for ten seconds, not only the first one","cmux reports old geometry for a while and a middle position of two fast drags is neither the start nor the end"
+  2026-12-18,"A difference inside the 0.01 tolerance plans no cmux resize, however many points it rounds to","On a wide pane six points of noise became a visible move and an answer in the other direction"
+  2026-12-17,"cmux cannot link split sizes to Herdr by itself; we use its tree and resize-pane and build the comparison and the Herdr call","cmux ssh-tmux links dividers both ways but only over tmux control mode, which Herdr does not speak; local-tmux hands a terminal to tmux; CmuxHerdrResume on cmux main only starts herdr again; pane.resized comes only for a resize by command, and device.workspace.layout.changed goes only to a paired Mac, not to cmux events"
+  2026-12-17,Only the projection moves cmux dividers and only DividerSync moves Herdr dividers,Two writers on one side would answer each other
+  2026-12-17,The last agreed ratio lives with the viewer in the association file,The projection already kept one there; mirror and watch and a second watch share it
+  2026-12-17,A divider without the same panes on both sides still follows Herdr but never goes back,Not setting it at all would take away sizes that mirror and watch set today
+  2026-12-17,"After a move by the plugin an old cmux position is unknown for up to 10 seconds, and any position for 1 second","cmux showed old values for up to 0.9 s, once for more than 5 s"
+  2026-12-17,"The way back is on by default, with --no-cmux-ratios to turn it off",watch already promised equal ratios
   2026-12-17,"cmux restores its tabs and their UUIDs and we use that; we only start our viewers in them again","restore-session gives plain shells; session restore covers only its own agent sessions; surface resume set runs a command by itself only after the person approved it in a cmux dialog, for one folder; restore --surface replaces the program that calls it, so it reaches no other tab; cmux pull request 20293 (not in 0.65.2) reattaches programs named herdr, not our viewers"
   2026-12-17,A tab where cmux has an initial_command or resume_binding is never replaced,cmux or a person started that program on purpose
   2026-12-17,A run that cannot read the whole cmux workspace ends with an error,"The old fallback saw no tabs, took no lease and opened second viewers"
