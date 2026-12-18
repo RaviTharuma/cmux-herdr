@@ -8,6 +8,7 @@ use std::fs::{self, DirBuilder, File};
 use std::io::ErrorKind;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use rustix::fs::{flock, FlockOperation};
 use serde_json::{json, Value};
@@ -23,8 +24,12 @@ pub struct MachineRecord {
     _lock: File,
 }
 
+/// How long a command waits for another that changes the groups now. A stopped
+/// process must not hang every later one.
+const LOCK_LIMIT: Duration = Duration::from_secs(5);
+
 impl MachineRecord {
-    /// Waits for another process that changes the groups now.
+    /// Waits for another process that changes the groups now, but never forever.
     pub fn open() -> Result<Self, String> {
         let directory = state_dir(&SystemEnv);
         let path = directory.join("machines.json");
@@ -33,7 +38,23 @@ impl MachineRecord {
         let created = builder.recursive(true).mode(0o700).create(&directory);
         created.map_err(failed)?;
         let lock = File::create(directory.join("machines.lock")).map_err(failed)?;
-        flock(&lock, FlockOperation::LockExclusive).map_err(|error| failed(error.into()))?;
+        let deadline = Instant::now() + LOCK_LIMIT;
+        loop {
+            match flock(&lock, FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => break,
+                Err(rustix::io::Errno::WOULDBLOCK) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(rustix::io::Errno::WOULDBLOCK) => {
+                    return Err(
+                        "another cmux-herdr process holds the machine record; \
+                         if it is stuck, end it and try again"
+                            .into(),
+                    );
+                }
+                Err(error) => return Err(failed(error.into())),
+            }
+        }
         let groups = match fs::read(&path) {
             Ok(text) => {
                 read_groups(&text).map_err(|error| format!("{}: {error}", path.display()))?

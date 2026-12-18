@@ -1105,3 +1105,26 @@ fn watch_refuses_an_interval_that_is_not_a_number() {
     let output = network.run(&["machines", "watch", "--interval", "inf"]);
     assert!(!output.status.success(), "{output:?}");
 }
+
+/// A stopped process that holds the record must not hang every other command.
+#[test]
+fn a_held_record_lock_lets_other_commands_answer() {
+    let network = Network::start();
+    network.default.set_snapshot(snapshot(&["api"]));
+    network.machines(&["open", THIS_COMPUTER]);
+    let mut watch = network.watch();
+    network.wait_for_state(THIS_COMPUTER, "server.rack", "idle");
+    // Hold the lock, as a frozen watch process would.
+    let lock = File::open(network.path("state/cmux-herdr/machines.lock")).unwrap();
+    flock(&lock, FlockOperation::LockExclusive).unwrap();
+    let output = network.run(&["machines", "go", THIS_COMPUTER, "api"]);
+    assert!(
+        output.status.code().is_some(),
+        "machines go hung on the held lock"
+    );
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(error.contains("holds the machine record"), "{error}");
+    drop(lock);
+    watch.kill();
+}
