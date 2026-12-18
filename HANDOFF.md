@@ -1,6 +1,6 @@
 # Handoff
 
-Last updated: 2026-12-17. Read docs/superpowers/specs/2026-12-16-native-sync-design.md first.
+Last updated: 2026-12-18. Read docs/superpowers/specs/2026-12-16-native-sync-design.md first.
 
 ```toon
 work[6]{order,item,branch,state}:
@@ -16,6 +16,10 @@ work[6]{order,item,branch,state}:
 
 - An empty cmux resize reply does not establish agreement. The next projection
   reads the divider again before deciding whether another resize is needed.
+- The snapshot a projection runs on can be seconds old when Herdr sends an event
+  for every step of a drag and cmux answers slowly. Before every divider write
+  the projection re-reads the live ratio and writes that one instead: a write
+  must never put back a position the person has already left behind.
 - Dividers: `src/divider_sync.rs` finds what moved in cmux, the projection moves cmux. The
   failure cases are tests in `tests/divider_sync.rs`. `tree` in cmux shows an old position
   for a while after a resize, so a position only counts as a change when it is neither the
