@@ -158,7 +158,7 @@ error. They do not guess a server.
 | `sync` | One-shot status pills |
 | `mirror` | Project Herdr tabs/panes into cmux tabs/splits (`--all`, `--prune`, `--dry-run`) |
 | `attach-pane` | Follow one Herdr pane in this terminal |
-| `attach` / `detach` / `restore` | Live apply host; detach leaves Herdr running; restore never replays a stale tree. `restore` also brings the recorded viewers back into their cmux tabs |
+| `attach` / `detach` / `restore` | Live apply host; detach leaves Herdr running; restore never replays a stale tree. `restore` also brings the recorded viewers back into their cmux tabs (unreleased) |
 | `associations` | Read the pane → status-key cache |
 | `lock-title` / `unlock-title` | Pin a pill display name |
 | `lease` | Inspect the plugin ↔ native writer lease |
