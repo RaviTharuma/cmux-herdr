@@ -237,11 +237,8 @@ impl SocketClient {
         };
         // A valid, id-matched remote error is authoritative (Remote stage):
         // no reconnect retry, no CLI fallback.
-        // Herdr 0.8 answers an unreadable request with an empty id.
-        let is_error = obj.get("error").is_some_and(Value::is_object);
         match obj.get("id").and_then(Value::as_str) {
             Some(id) if id == req_id => {}
-            Some("") | None if is_error => {}
             Some(id) => {
                 self.close();
                 return Err(SocketError::new(format!(
@@ -256,6 +253,11 @@ impl SocketClient {
             }
         }
         if let Some(error) = obj.get("error").filter(|e| e.is_object()) {
+            if !obj["result"].is_null() {
+                self.close();
+                return Err(SocketError::new("response contains both result and error")
+                    .at(ErrorStage::AfterSend));
+            }
             let message = error
                 .get("message")
                 .and_then(Value::as_str)

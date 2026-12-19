@@ -7,8 +7,13 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-20
+
 The cmux side of these changes was checked with a simulated cmux and with a
 modified, isolated copy of cmux 0.65.2, not with the untouched app.
+This maintenance release includes compatibility with Herdr 0.9.5 and cmux
+0.65.2. The newer reconnect and restoration enhancements are held back
+pending safety fixes.
 
 ### Fixed
 
@@ -50,6 +55,9 @@ modified, isolated copy of cmux 0.65.2, not with the untouched app.
   viewers of an older version again in place, when they belong to such a session.
 - Text and keys that Herdr did not confirm are not sent a second time. The viewer
   shows `delivery uncertain`.
+- A named key falls back to a terminal sequence only if Herdr returns a matching
+  request ID and the explicit `invalid_key` refusal. Unrelated, missing, or
+  ambiguous replies cannot trigger a second write.
 - The viewer sends every key at once instead of a line at a time, and Enter
   arrives as Enter. Pasted emoji stay intact.
 - On macOS the viewer shows new output without waiting for a key press.
@@ -374,7 +382,8 @@ Works today without any cmux upstream merge.
 - Native nested topology ([#8737](https://github.com/manaflow-ai/cmux/issues/8737)) is
   intentionally out of scope for the plugin.
 
-[Unreleased]: https://github.com/RaviTharuma/cmux-herdr/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/RaviTharuma/cmux-herdr/compare/v0.8.1...HEAD
+[0.8.1]: https://github.com/RaviTharuma/cmux-herdr/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/RaviTharuma/cmux-herdr/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/RaviTharuma/cmux-herdr/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/RaviTharuma/cmux-herdr/compare/v0.6.0...v0.6.1

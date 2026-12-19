@@ -163,9 +163,10 @@ fn watch_follows_status_new_panes_and_a_lost_stream() {
         run.cmux(),
         run.watch_log()
     );
-    assert_eq!(
-        run.herdr.status_panes(),
-        ids(&["w1:p1", "w1:p2"]),
+    // The initial projection can finish before the event stream has been retried.
+    assert!(
+        wait_until(EVENT_DELAY, || run.herdr.status_panes()
+            == ids(&["w1:p1", "w1:p2"])),
         "every live pane needs its own agent status subscription; requests: {:?}",
         run.herdr.requests("events.subscribe")
     );
@@ -241,10 +242,20 @@ fn doctor_reports_a_rejected_stream_until_it_opens() {
     });
     assert_eq!(stream["mode"], "polling", "{stream}");
     assert_eq!(stream["ok"], false, "{stream}");
-    assert_eq!(stream["last_rejection"], refusal, "{stream}");
+    assert!(
+        stream["last_rejection"]
+            .as_str()
+            .unwrap()
+            .contains("response id"),
+        "{stream}"
+    );
     assert!(stream["last_refresh_ms"].as_i64().unwrap() > 0, "{stream}");
-    assert!(stream["detail"].as_str().unwrap().contains("pane.moved"));
-    assert!(run.watch_log().contains(refusal), "{}", run.watch_log());
+    assert!(stream["detail"].as_str().unwrap().contains("response id"));
+    assert!(
+        run.watch_log().contains("response id"),
+        "{}",
+        run.watch_log()
+    );
 
     run.herdr.reject_subscriptions(None);
     assert!(

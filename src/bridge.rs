@@ -78,11 +78,24 @@ impl CliRunner for ProcessCliRunner {
             };
             // Herdr refuses with a JSON error and exits with 2 for wrong
             // arguments. After anything else the request may have arrived.
+            let reply = parse_json_payload(detail).ok();
             let is_refusal = proc.returncode == 2
-                || parse_json_payload(detail).is_ok_and(|reply| reply.get("error").is_some());
+                || reply
+                    .as_ref()
+                    .is_some_and(|reply| reply.get("error").is_some());
+            // Fallback requires one complete, correlated refusal without competing output.
+            let code = if proc.stdout.trim().is_empty() || proc.stderr.trim().is_empty() {
+                serde_json::from_str::<Value>(detail)
+                    .ok()
+                    .filter(|reply| reply["id"] == "cli:request" && reply["result"].is_null())
+                    .and_then(|reply| reply["error"]["code"].as_str().map(str::to_string))
+            } else {
+                None
+            };
             return Err(ApiError {
                 message: detail.to_string(),
                 is_uncertain: !is_refusal,
+                code,
             });
         }
         let text = proc.stdout.trim();

@@ -1,14 +1,20 @@
 # Plugin release checklist
 
-After a version PR is on `main`, **push an annotated tag**. GitHub Actions
+After a version PR is merged to its release branch, **push an annotated tag**. GitHub Actions
 (`.github/workflows/release.yml`) runs the test suite and publishes the
 GitHub Release from `CHANGELOG.md`. You do not need the GitHub UI.
 
-Current version line: **v0.8.0** (tag after this merge). `VERSION` has no `v` prefix; the git tag does.
+Current version line: **v0.8.1** (tag after this merge). `VERSION` has no `v` prefix; the git tag does.
+
+Maintenance exception for v0.8.1: the version PR targets `release/0.8.x`,
+which starts at the merged Herdr 0.9.5 and cmux 0.65.2 compatibility fix.
+Tag the merged maintenance branch, leaving newer reconnect and restoration
+changes on main for a later release. The default-branch plugin installer
+must select the published maintenance version for ordinary plugin updates.
 
 ## Preconditions
 
-- Version PR is merged to `main`
+- Version PR is merged to the release branch (normally `main`).
 - `VERSION` contains `X.Y.Z`
 - `CHANGELOG.md` has a `## [X.Y.Z]` section
 - `./scripts/test.sh` is green
@@ -20,6 +26,9 @@ Current version line: **v0.8.0** (tag after this merge). `VERSION` has no `v` pr
   not establish native runtime support.
 
 ## Publish
+
+For v0.8.1, substitute `release/0.8.x` for `main` in the checkout and pull
+commands below.
 
 ```bash
 ./scripts/test.sh

@@ -1,15 +1,15 @@
 # Handoff
 
-Last updated: 2026-12-16. Read docs/superpowers/specs/2026-12-16-native-sync-design.md first.
+Last updated: 2026-12-20 (maintenance release preparation). Read docs/superpowers/specs/2026-12-16-native-sync-design.md first.
 
 ```toon
 work[6]{order,item,branch,state}:
-  1,Compatibility with Herdr 0.9.5 and cmux 0.65.2,fix/herdr-095-compat,in progress
-  2,Reconnect and restore,feat/reconnect,not started
+  1,Compatibility with Herdr 0.9.5 and cmux 0.65.2,fix/herdr-095-compat,merged
+  2,Reconnect and restore,feat/reconnect,held back pending safety fixes
   3,Divider resizing,feat/divider-resize,not started
   4,Two-way layout sync,feat/layout-sync,not started
   5,Multi-machine navigation,feat/multi-machine,not started
-  6,Version PR and notes (no tag without the maintainer's go),release/next,not started
+  6,Version PR and notes,release/v0.8.1,in progress
 ```
 
 ## Gotchas

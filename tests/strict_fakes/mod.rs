@@ -39,7 +39,8 @@ struct HerdrState {
     forgotten_pane: Option<String>,
     reply_delay: Duration,
     /// Herdr 0.8.x answers an unreadable request with an empty id.
-    empty_error_ids: bool,
+    error_id: Option<Value>,
+    error_result: Option<Value>,
     /// What `pane.read` returns.
     pane_text: String,
     /// Methods that Herdr carries out without an answer.
@@ -67,7 +68,8 @@ impl FakeHerdr {
             subscription_error: None,
             forgotten_pane: None,
             reply_delay: Duration::ZERO,
-            empty_error_ids: false,
+            error_id: None,
+            error_result: None,
             pane_text: "watch frame".into(),
             lost_replies: HashSet::new(),
             refusals: HashMap::new(),
@@ -115,7 +117,15 @@ impl FakeHerdr {
     }
 
     pub fn use_empty_error_ids(&self) {
-        self.state().empty_error_ids = true;
+        self.use_error_id(json!(""));
+    }
+
+    pub fn use_error_id(&self, id: Value) {
+        self.state().error_id = Some(id);
+    }
+
+    pub fn use_error_result(&self, result: Value) {
+        self.state().error_result = Some(result);
     }
 
     pub fn set_pane_text(&self, text: &str) {
@@ -264,12 +274,15 @@ fn answer_one_request(mut stream: UnixStream, state: &Mutex<HerdrState>) {
     let frame = match reply {
         Ok(result) => json!({"id": request["id"], "result": result}),
         Err((code, message)) => {
-            let id = if state.empty_error_ids {
-                json!("")
-            } else {
-                request["id"].clone()
-            };
-            json!({"id": id, "error": {"code": code, "message": message}})
+            let id = state.error_id.as_ref().unwrap_or(&request["id"]);
+            let mut frame = json!({"id": id, "error": {"code": code, "message": message}});
+            if let Some(result) = &state.error_result {
+                frame["result"] = result.clone();
+            }
+            if id.is_null() {
+                frame.as_object_mut().unwrap().remove("id");
+            }
+            frame
         }
     };
     let subscribed = method == "events.subscribe" && frame.get("result").is_some();

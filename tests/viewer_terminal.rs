@@ -250,7 +250,6 @@ fn keys_for_a_gone_pane_do_not_reach_the_shell() {
 fn a_refusal_is_shown_as_a_refusal() {
     let mut viewer = Viewer::start();
     let herdr = viewer.herdr();
-    herdr.use_empty_error_ids();
     herdr.refuse("pane.send_text", "invalid_request", "invalid request: no");
     viewer.type_bytes(b"x");
     viewer.wait_for_text("invalid request: no");

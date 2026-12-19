@@ -31,6 +31,7 @@ pub struct ApiError {
     pub message: String,
     /// Herdr may have carried the request out, so nothing may send it again.
     pub is_uncertain: bool,
+    pub code: Option<String>,
 }
 
 impl std::fmt::Display for ApiError {
@@ -46,6 +47,7 @@ impl ApiError {
         ApiError {
             message: msg.into(),
             is_uncertain: false,
+            code: None,
         }
     }
 
@@ -53,6 +55,7 @@ impl ApiError {
         ApiError {
             message: msg.into(),
             is_uncertain: true,
+            code: None,
         }
     }
 }
@@ -998,7 +1001,11 @@ impl<'r> HerdrApi<'r> {
 
         // Authoritative remote error: never retry or fall back.
         if socket_error.stage == ErrorStage::Remote {
-            return Err(ApiError::new(socket_error.message));
+            return Err(ApiError {
+                message: socket_error.message,
+                is_uncertain: false,
+                code: socket_error.code,
+            });
         }
 
         // If request bytes may have reached the wire and the method is not
@@ -1061,18 +1068,19 @@ impl<'r> HerdrApi<'r> {
                 result,
                 error: None,
             }),
-            Err(e) => {
+            Err(mut e) => {
                 let detail = if e.message.is_empty() {
                     socket_error_msg
                 } else {
-                    e.message
+                    std::mem::take(&mut e.message)
                 };
                 Err(if e.is_uncertain && !is_read {
                     ApiError::uncertain(format!(
                         "{name}: delivery uncertain, not sent again ({detail})"
                     ))
                 } else {
-                    ApiError::new(format!("{name} failed: {detail}"))
+                    e.message = format!("{name} failed: {detail}");
+                    e
                 })
             }
         }

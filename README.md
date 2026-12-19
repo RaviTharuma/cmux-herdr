@@ -31,7 +31,7 @@ It does not transfer Herdr TTY ownership into Ghostty or implement cmux's
 builtin native tmux integration. Making cmux the native UI of Herdr is a
 roadmap, not a capability shipped by this plugin.
 
-The current source version is **v0.8.0**. This is a plugin for `cmux.app`, not
+The current source version is **v0.8.1**. This is a plugin for `cmux.app`, not
 a patch to it. The plugin manager downloads a checksum-verified Rust binary;
 users need neither Python nor a Rust toolchain.
 
@@ -43,7 +43,7 @@ Native Herdr chrome is roadmap work. The upstream proposals
 [#10045](https://github.com/manaflow-ai/cmux/pull/10045) were closed without a
 merge on 2026-09-24. Native Herdr chrome is not present in the
 audited cmux commit `829c6af45478ef5c2196801824c35f5cb4dc5d69`.
-Native Sidebar issue #75 remains **blocked**, not fixed by v0.8.0.
+Native Sidebar issue #75 remains **blocked**.
 This plugin does not copy a custom `herdr` sidebar into `~/.config/cmux/sidebars/`.
 
 ```bash
