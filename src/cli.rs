@@ -2789,9 +2789,9 @@ fn cmd_send_key(m: &ArgMatches) -> i32 {
                 println!("sent {key} to {pane} via send_keys");
                 return 0;
             }
-            // Only a key that Herdr refused goes out as a terminal sequence.
-            Err(error) if error.is_uncertain => return die(error),
-            Err(_) => {}
+            // Herdr rejects an invalid key before writing any bytes to the pane.
+            Err(error) if !error.is_uncertain && error.code.as_deref() == Some("invalid_key") => {}
+            Err(error) => return die(error),
         }
     }
     if let Some(csi) = input.csi {

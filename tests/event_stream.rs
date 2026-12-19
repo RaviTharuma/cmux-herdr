@@ -242,10 +242,20 @@ fn doctor_reports_a_rejected_stream_until_it_opens() {
     });
     assert_eq!(stream["mode"], "polling", "{stream}");
     assert_eq!(stream["ok"], false, "{stream}");
-    assert_eq!(stream["last_rejection"], refusal, "{stream}");
+    assert!(
+        stream["last_rejection"]
+            .as_str()
+            .unwrap()
+            .contains("response id"),
+        "{stream}"
+    );
     assert!(stream["last_refresh_ms"].as_i64().unwrap() > 0, "{stream}");
-    assert!(stream["detail"].as_str().unwrap().contains("pane.moved"));
-    assert!(run.watch_log().contains(refusal), "{}", run.watch_log());
+    assert!(stream["detail"].as_str().unwrap().contains("response id"));
+    assert!(
+        run.watch_log().contains("response id"),
+        "{}",
+        run.watch_log()
+    );
 
     run.herdr.reject_subscriptions(None);
     assert!(

@@ -331,7 +331,7 @@ fn the_command_line_is_used_once_and_in_its_own_words() {
         assert_eq!(log, "pane send-keys w1:p1 ctrl+up\n");
     }
     // It refused the key, so the terminal sequence is safe.
-    let refusal = r#"case "$2" in send-keys) echo '{"error":{"code":"invalid_key","message":"no"}}' >&2; exit 1;; esac"#;
+    let refusal = r#"case "$2" in send-keys) echo '{"id":"cli:request","error":{"code":"invalid_key","message":"no"}}' >&2; exit 1;; esac"#;
     let (output, log) = run(refusal, &press);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(log.lines().count(), 2, "{log}");
@@ -418,6 +418,38 @@ fn a_named_key_is_sent_once() {
     assert!(stderr(&output).contains("delivery uncertain"), "{output:?}");
     assert_eq!(servers.other.requests("pane.send_keys").len(), 2);
     assert_eq!(servers.other.requests("pane.send_text").len(), 1);
+    assert_eq!(servers.cli_writes(), [""; 0]);
+}
+
+#[test]
+fn a_named_key_does_not_fall_back_after_an_unrelated_error() {
+    let servers = TwoServers::start();
+    let socket = servers.other_socket();
+    let press = [
+        "--socket",
+        socket.to_str().unwrap(),
+        "send-key",
+        "w1:p1",
+        "C-Up",
+    ];
+    servers
+        .other
+        .refuse("pane.send_keys", "pane_send_failed", "delivery failed");
+    let output = servers.run(&press);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(servers.other.requests("pane.send_text").len(), 0);
+
+    servers
+        .other
+        .refuse("pane.send_keys", "invalid_key", "unsupported key ctrl+up");
+    for id in [Value::Null, json!(""), json!("unrelated")] {
+        servers.other.use_error_id(id);
+        let output = servers.run(&press);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(stderr(&output).contains("delivery uncertain"), "{output:?}");
+    }
+    assert_eq!(servers.other.requests("pane.send_keys").len(), 4);
+    assert_eq!(servers.other.requests("pane.send_text").len(), 0);
     assert_eq!(servers.cli_writes(), [""; 0]);
 }
 

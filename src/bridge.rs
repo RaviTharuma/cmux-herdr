@@ -78,11 +78,21 @@ impl CliRunner for ProcessCliRunner {
             };
             // Herdr refuses with a JSON error and exits with 2 for wrong
             // arguments. After anything else the request may have arrived.
+            let reply = parse_json_payload(detail).ok();
             let is_refusal = proc.returncode == 2
-                || parse_json_payload(detail).is_ok_and(|reply| reply.get("error").is_some());
+                || reply
+                    .as_ref()
+                    .is_some_and(|reply| reply.get("error").is_some());
+            // Require the request ID before allowing a fallback for named keys.
+            let code = reply
+                .as_ref()
+                .filter(|reply| reply["id"] == "cli:request")
+                .and_then(|reply| reply["error"]["code"].as_str())
+                .map(str::to_string);
             return Err(ApiError {
                 message: detail.to_string(),
                 is_uncertain: !is_refusal,
+                code,
             });
         }
         let text = proc.stdout.trim();
