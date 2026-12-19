@@ -29,24 +29,35 @@ pub struct ViewerWriter {
     pub left_notes: Vec<String>,
     /// When a person asked for the viewers, so also tabs that were given up count.
     pub restore_asked_ms: Option<i64>,
-    /// The newest request that was carried out, or the start of `watch`.
+    /// The newest request that was carried out.
     pub last_request_ms: i64,
+    /// The first look at the request file is done: only that look may drop a
+    /// request as too old, never a later one.
+    has_read_request: bool,
 }
 
-fn request_path() -> std::path::PathBuf {
+/// How long a restore request counts as meant for the watch that starts after it:
+/// long enough to restart a died one, short enough that a tab is probably still as
+/// the person who asked saw it.
+const ASKED_ORPHAN_MS: i64 = 600_000;
+
+/// One file per cmux workspace: two watches that mirror the same Herdr into
+/// different workspaces have a request each, and one does not overwrite the other.
+fn request_path(workspace_uuid: Option<&str>) -> std::path::PathBuf {
     let socket = live::resolve_socket_path().unwrap_or_default();
-    let name = format!("restore-request-{}.json", live::endpoint_hash(&socket));
-    state::state_dir(&SystemEnv).join(name)
+    let endpoint = live::endpoint_hash(&socket);
+    let workspace = workspace_uuid.unwrap_or("none");
+    state::state_dir(&SystemEnv).join(format!("restore-request-{endpoint}-{workspace}.json"))
 }
 
 /// Ask the `watch` that writes to this cmux workspace to bring the viewers back.
 pub fn request_restore(workspace_uuid: Option<&str>) -> std::io::Result<()> {
     let request = json!({"at_ms": now_ms(), "cmux_workspace_uuid": workspace_uuid});
-    handoff::atomic_write(&request_path(), &request)
+    handoff::atomic_write(&request_path(workspace_uuid), &request)
 }
 
-fn load_request() -> Value {
-    let request = std::fs::read_to_string(request_path()).unwrap_or_default();
+fn load_request(workspace_uuid: Option<&str>) -> Value {
+    let request = std::fs::read_to_string(request_path(workspace_uuid)).unwrap_or_default();
     serde_json::from_str(&request).unwrap_or_default()
 }
 
@@ -66,26 +77,46 @@ impl ViewerWriter {
     }
 
     /// Look whether `restore` asked for the viewers in this workspace. A process that
-    /// waits leaves the request to the one that writes, until it takes over.
+    /// waits leaves the request to the one that writes, until it takes over. A request
+    /// predating this process is still honored: it was written because a person asked,
+    /// and this run may be the first one that can carry it out. Only what was asked
+    /// too long before this run started is left alone — a person can have typed in
+    /// the tab since. Once a run honors requests, it honors them whenever they come:
+    /// a slow turn must not drop one.
     pub fn read_request(&mut self) {
         let asked_ms = self.find_request().filter(|_| self.waits_for.is_none());
-        self.restore_asked_ms = asked_ms.filter(|at_ms| *at_ms > self.last_request_ms);
+        // Only the first look of this run may judge a request too old: it can be
+        // all that is left of a crash days ago, and a person can have typed in the
+        // tab since. Once the run goes on, every request is honored whenever it
+        // comes — a slow turn must not drop one.
+        let is_orphaned = !self.has_read_request
+            && asked_ms.is_some_and(|at_ms| now_ms() - at_ms > ASKED_ORPHAN_MS);
+        if is_orphaned {
+            let _ = std::fs::remove_file(request_path(self.workspace_uuid.as_deref()));
+        }
+        self.has_read_request = true;
+        self.restore_asked_ms = asked_ms
+            .filter(|_| !is_orphaned)
+            .filter(|at_ms| *at_ms > self.last_request_ms);
     }
 
     /// When `restore` asked for this workspace.
     fn find_request(&self) -> Option<i64> {
-        let request = load_request();
+        let request = load_request(self.workspace_uuid.as_deref());
         let is_here = request["cmux_workspace_uuid"].as_str() == self.workspace_uuid.as_deref();
         request["at_ms"].as_i64().filter(|_| is_here)
     }
 
     /// The request is carried out, or `restore` did the work itself. Nobody may do it
     /// again after a takeover: by then a person can have typed something in the tab.
+    /// The file is read again right before it is removed, so a request written after
+    /// the first look almost always stays for the next turn instead of being deleted
+    /// unprocessed.
     pub fn finish_request(&mut self) {
         let asked_ms = self.restore_asked_ms.take().unwrap_or_else(now_ms);
         self.last_request_ms = asked_ms;
         if self.find_request().is_some_and(|at_ms| at_ms <= asked_ms) {
-            let _ = std::fs::remove_file(request_path());
+            let _ = std::fs::remove_file(request_path(self.workspace_uuid.as_deref()));
         }
     }
 

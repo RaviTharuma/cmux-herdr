@@ -965,6 +965,11 @@ fn a_command_that_waits_for_enter_is_not_thrown_away() {
         ("if :; then\r", "me@mac ~ % if :; then\nthen> "),
         // Pasted into zsh, which shows no sign of its own before the second line.
         ("cat <<EOF\rfull 100%", "me@mac ~ % cat <<EOF\nfull 100%"),
+        // A custom prompt without a trailing space: what is typed starts right
+        // behind the sign, and no bare sign stands alone as a word.
+        ("echo 5 >", "me@mac ~ %echo 5 >"),
+        ("echo 5 $", "me@mac ~ %echo 5 $"),
+        ("ls", "mac:~ me$ls"),
     ];
     let finished = [
         ("ls\x7f\x7f", "last login\nbash-5.2$ \n"),
@@ -1031,6 +1036,49 @@ fn a_slow_cmux_does_not_hide_that_something_was_typed() {
     assert!(run.viewers().is_empty(), "{report}");
     let reason = report["plan"]["left"][0]["reason"].to_string();
     assert!(reason.contains("may wait there for Enter"), "{report}");
+}
+
+#[test]
+fn a_restore_request_survives_into_a_watch_that_starts_later() {
+    // The first watch dies after `restore` wrote its request but before its next
+    // turn. The lease it leaves is fresh, so `restore` only asks and does not act.
+    // A watch that is started after that has to carry the request out, not drop it
+    // as older than its own start.
+    let run = Run::start(&["p1"]);
+    let _shell = give_tab_up(&run);
+    let first = run.watch_with_lease("host", &[], 60_000);
+    let names_tab = || first.log().contains("the tab of p1");
+    assert!(wait_until(LATE, names_tab), "{}", first.log());
+    first.signal(Signal::KILL);
+    let mut restore = run.plugin("host");
+    let restore = restore.env("CMUX_HERDR_LEASE_TTL_MS", "60000");
+    let told = describe(&restore.arg("restore").output().unwrap());
+    assert!(run.viewers().is_empty(), "{told}");
+    // The request lies in a file of this one workspace, so a request for another
+    // workspace does not overwrite it.
+    let state = run.temp.path().join("state").join("cmux-herdr");
+    let requests = || {
+        fs::read_dir(&state)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .filter(|name| name.starts_with("restore-request-"))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+    assert_eq!(requests().len(), 1, "{}: {told}", requests().join(","));
+    assert!(
+        requests()[0].contains(WORKSPACE_UUID),
+        "{}: {told}",
+        requests()[0]
+    );
+    drop(first);
+    // Only now the replacement starts: the request predates it.
+    let second = run.watch_with_lease("other", &[], 60_000);
+    let is_shown = || run.shown() == ["p1"];
+    assert!(wait_until(LATE, is_shown), "{told}{}", second.log());
 }
 
 #[test]
@@ -1443,6 +1491,9 @@ fn the_end_of_a_test_ends_the_whole_session_of_its_shell() {
             .args(["-eo", "sid=,args="])
             .output()
             .unwrap();
+        // An empty listing is no proof: when `ps` fails, nothing was checked.
+        assert!(listing.status.success(), "ps failed: {listing:?}");
+        assert!(!listing.stdout.is_empty(), "ps listed no process at all");
         let text = String::from_utf8_lossy(&listing.stdout).into_owned();
         text.lines()
             .filter(|line| {

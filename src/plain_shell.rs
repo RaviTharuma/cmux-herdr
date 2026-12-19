@@ -231,7 +231,10 @@ fn ends_with_empty_prompt(screen: &str, user: &str) -> bool {
         // The name of a Python environment can stand in front.
         .skip_while(|word| word.starts_with('('))
         .collect();
-    if words.iter().any(|word| word.ends_with(PROMPT_ENDS)) {
+    // The end of the line is the one sign of a prompt. Another one anywhere in
+    // front of it is typed text — also when a custom prompt has no trailing space
+    // and what was typed starts right behind the sign instead of after a bare one.
+    if before.chars().any(|char| PROMPT_ENDS.contains(&char)) {
         return false;
     }
     let names_shell = |word: &str| {

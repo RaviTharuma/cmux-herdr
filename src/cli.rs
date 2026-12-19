@@ -3228,7 +3228,6 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
     } else {
         ViewerWriter::default()
     };
-    writer.last_request_ms = crate::handoff::now_ms();
     let writes_viewers = (b(m, "mirror") || tmux_parity(m)) && !b(m, "dry-run");
 
     let mut initial = true;
