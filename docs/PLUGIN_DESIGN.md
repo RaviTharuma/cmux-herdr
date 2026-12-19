@@ -66,7 +66,8 @@ When a shell is inside herdr inside cmux, `CMUX_WORKSPACE_ID` is sometimes stale
 
 1. Requires a host fingerprint (`CMUX_SURFACE_ID` + `HERDR_SOCKET_PATH`; optional Herdr server pid)
 2. Loads `parent-<fingerprint>.json` for that invoking environment when still valid
-3. Resolves via `cmux identify --surface <CMUX_SURFACE_ID> --json`, then a validated `CMUX_WORKSPACE_ID`
+   and it has the workspace UUID (a stored short ref is never used: after a cmux restart it can name another workspace)
+3. Resolves via `cmux identify --surface <CMUX_SURFACE_ID> --json`, then a `CMUX_WORKSPACE_ID` that is a UUID
 4. Persists a new binding for that fingerprint only (never probes the bare focused workspace)
 
 Callers can override with `cmux-herdr sync --workspace …`. Missing fingerprint pieces fail loudly on auto-resolve.

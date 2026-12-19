@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 mod strict_fakes;
-use strict_fakes::{install_fake_cmux, wait_until, write_executable, FakeHerdr};
+use strict_fakes::{install_fake_cmux, kill_whole_tree, wait_until, write_executable, FakeHerdr};
 
 fn snapshot() -> Value {
     json!({
@@ -71,8 +71,7 @@ impl ChildGuard {
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_whole_tree(&mut child);
         }
     }
 }

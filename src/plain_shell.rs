@@ -32,8 +32,8 @@ struct Process {
     /// The process group that has the terminal.
     foreground: i64,
     terminal: String,
-    /// Seconds since it started.
-    age: i64,
+    /// When it started, in seconds.
+    started: i64,
     argv: Vec<String>,
 }
 
@@ -53,9 +53,8 @@ impl Process {
     /// macOS also notes a new window size as reading.
     fn has_read_keys(&self) -> bool {
         use std::os::unix::fs::MetadataExt;
-        let now = crate::handoff::now_ms() / 1000;
         std::fs::metadata(Path::new("/dev").join(&self.terminal)).map_or(true, |terminal| {
-            now - terminal.atime() + START_SECONDS < self.age
+            terminal.atime() > self.started + START_SECONDS
         })
     }
 
@@ -118,11 +117,13 @@ impl ShellFinder {
             let owner = self.find_tab(runner, shell.pid).map_err(unknown)?;
             if owner.is_some_and(|owner| owner.eq_ignore_ascii_case(surface)) {
                 if keeps_typed && shell.has_read_keys() {
-                    let params = json!({"surface_id": surface});
+                    // With "lines" it is the end of the text, also after scrolling up.
+                    let params = json!({"surface_id": surface, "lines": 500});
                     let screen = call_cmux(runner, "surface.read_text", params).map_err(unknown)?;
-                    if !ends_with_prompt(screen["text"].as_str().unwrap_or_default()) {
+                    let user = std::env::var("USER").unwrap_or_default();
+                    if !ends_with_empty_prompt(screen["text"].as_str().unwrap_or_default(), &user) {
                         return Err(Refusal::new(
-                            "a command may wait there for Enter; `cmux-herdr restore` drops it",
+                            "something typed may wait there for Enter; `cmux-herdr restore` drops it and brings the viewer back",
                         ));
                     }
                 }
@@ -181,16 +182,19 @@ fn call_cmux<R: CmuxRunner>(
 }
 
 fn list_processes() -> Result<Vec<Process>, String> {
+    // Before `ps`, so that no waiting makes a shell look younger than it is.
+    let now = crate::handoff::now_ms() / 1000;
     let columns = "pid=,ppid=,pgid=,tpgid=,tty=,etime=,args=";
     let output = bridge::run_cmd(&["ps", "-axo", columns], Duration::from_secs(10), None)
         .map_err(|error| format!("ps failed: {error}"))?;
     if output.returncode != 0 {
         return Err(format!("ps failed: {}", output.stderr.trim()));
     }
-    Ok(output.stdout.lines().filter_map(parse_process).collect())
+    let lines = output.stdout.lines();
+    Ok(lines.filter_map(|line| parse_process(line, now)).collect())
 }
 
-fn parse_process(line: &str) -> Option<Process> {
+fn parse_process(line: &str, now: i64) -> Option<Process> {
     let mut words = line.split_whitespace();
     let mut number = || words.next()?.parse().ok();
     let (pid, parent, group, foreground) = (number()?, number()?, number()?, number()?);
@@ -200,7 +204,7 @@ fn parse_process(line: &str) -> Option<Process> {
         group,
         foreground,
         terminal: words.next()?.to_string(),
-        age: parse_age(words.next()?)?,
+        started: now - parse_age(words.next()?)?,
         argv: words.map(str::to_string).collect(),
     })
 }
@@ -214,9 +218,41 @@ fn parse_age(text: &str) -> Option<i64> {
     Some(days.parse::<i64>().ok()? * 86_400 + seconds?)
 }
 
-/// True when nothing stands behind the prompt in the last line on this screen.
-fn ends_with_prompt(screen: &str) -> bool {
-    screen.trim_end().ends_with(PROMPT_ENDS)
+/// True when the last line is a whole prompt with nothing behind it. A shell that waits
+/// for the rest of a quote, a loop or a heredoc shows a sign too, and typed text can end
+/// with one, so only the usual shapes of a prompt count.
+fn ends_with_empty_prompt(screen: &str, user: &str) -> bool {
+    let line = screen.trim_end().lines().last().unwrap_or_default();
+    let Some(before) = line.strip_suffix(PROMPT_ENDS) else {
+        return false;
+    };
+    let words: Vec<&str> = before
+        .split_whitespace()
+        // The name of a Python environment can stand in front.
+        .skip_while(|word| word.starts_with('('))
+        .collect();
+    // The end of the line is the one sign of a prompt. Another one anywhere in
+    // front of it is typed text — also when a custom prompt has no trailing space
+    // and what was typed starts right behind the sign instead of after a bare one.
+    if before.chars().any(|char| PROMPT_ENDS.contains(&char)) {
+        return false;
+    }
+    let names_shell = |word: &str| {
+        let mut versions = SHELLS.iter().filter_map(|shell| word.strip_prefix(shell));
+        versions.any(|version| version.starts_with('-'))
+    };
+    match words[..] {
+        // Most shells continue an open command with a bare `>`.
+        [] => !line.ends_with('>'),
+        [word] if names_shell(word) => true,
+        // `user@host`, or `host:directory user` of bash on macOS.
+        [first, ..] => {
+            first
+                .trim_start_matches('[')
+                .starts_with(&format!("{user}@"))
+                || first.contains(':') && words.last() == Some(&user)
+        }
+    }
 }
 
 fn waits_at_prompt(shell: &Process, processes: &[Process]) -> bool {

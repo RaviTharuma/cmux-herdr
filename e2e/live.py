@@ -495,7 +495,7 @@ class Check:
         """A real shell for each of the two viewer tabs, as cmux starts them."""
         tabs = [uuid for uuid, command in self.tabs().items() if command]
         options = {"bash": "--norc --noprofile -i", "zsh": "-f -i"}
-        shells = [Viewer("env PS1='free> ' %s %s" % (name, options[name]), self.home.env(), b"free> ") for name in ("bash", "zsh" if shutil.which("zsh") else "bash")]
+        shells = [Viewer("env PS1='$ ' %s %s" % (name, options[name]), self.home.env(), b"$ ") for name in ("bash", "zsh" if shutil.which("zsh") else "bash")]
         self.viewers += shells
         return dict(zip(tabs, shells))
 
@@ -509,7 +509,7 @@ class Check:
         def put_shells(cmux):
             for ref, uuid in cmux["uuids"].items():
                 if uuid in owner:
-                    cmux["surfaces"][ref].update(shell=owner[uuid].pid, screen=screens.get(uuid, "free> "))
+                    cmux["surfaces"][ref].update(shell=owner[uuid].pid, screen=screens.get(uuid, "$ "))
 
         self.change_cmux(put_shells)
 
@@ -534,19 +534,20 @@ class Check:
         (idle_tab, _), (typed_tab, typed) = owner.items()
         # What a shell asks the terminal right after its start does not count.
         time.sleep(20)
-        typed.type("rm -r build")
-        time.sleep(0.5)
-        self.restart_cmux(owner, {typed_tab: "free> rm -r build"})
+        typed.type("cat > notes <<EOF\r")
+        waiting = "heredoc> " if shutil.which("zsh") else "> "
+        expect(wait_for(lambda: waiting.encode() in typed.shown.split(b"<<EOF")[-1]), "the shell shows %r" % typed.shown[-200:])
+        self.restart_cmux(owner, {typed_tab: "$ cat > notes <<EOF\n" + waiting})
         expect(wait_for(lambda: self.tabs()[idle_tab] == before[idle_tab], 40), "the empty prompt got no viewer: %s" % self.tabs())
         expect(wait_for(lambda: "wait there for Enter" in self.watch_said()), "the watch said: %s" % self.watch_said()[-500:])
         time.sleep(2 * 3 + 2)
-        expect(self.tabs()[typed_tab] is None, "the typed command is gone")
+        expect(self.tabs()[typed_tab] is None, "the open heredoc is gone")
         # Another cmux tab asks, and the watch does it.
         result = self.plugin("restore", HERDR_SOCKET_PATH=self.herdr.socket, CMUX_SURFACE_ID="surface-other")
         expect(result.returncode == 0 and str(self.watch.pid) in result.stdout, "restore said: %s%s" % (result.stdout, result.stderr))
         expect(wait_for(lambda: self.tabs() == before, 40), "tabs: %s, before: %s" % (self.tabs(), before))
         expect(self.count_new_tabs() == created, "more tabs were opened")
-        return "the watch left the unfinished command alone and said so; restore in another tab brought the viewer back"
+        return "the watch left a shell with an open heredoc alone and said so; restore in another tab brought the viewer back"
 
     def rereads_after_a_pause(self):
         # Pause it while it waits, not while it still writes to cmux.

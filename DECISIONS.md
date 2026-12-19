@@ -3,7 +3,10 @@
 Locked choices for this repository, newest first.
 
 ```toon
-decisions[39]{date,choice,why}:
+decisions[42]{date,choice,why}:
+  2026-12-17,Only the usual prompts count as an empty shell; with any other last line the tab stays and restore is named,"cmux 0.65.2 and its main branch take the shell state (report_shell_state) but give it out nowhere: sidebar-state and debug.terminals show nothing while a heredoc is open, so we read surface.read_text ourselves"
+  2026-12-17,A stored short workspace id is never used and never replaces a known UUID,"cmux keeps the UUID over a restart and gives new short ids; we use its UUID. In 0.65.2 an old id answered not found, so pills were lost"
+  2026-12-17,Who carries out a restore request deletes its file,"cmux has no such request. A watch that takes over must find an open one, and must not repeat a finished one"
   2026-12-17,"cmux restores its tabs and their UUIDs and we use that; we only start our viewers in them again","restore-session gives plain shells; session restore covers only its own agent sessions; surface resume set runs a command by itself only after the person approved it in a cmux dialog, for one folder; restore --surface replaces the program that calls it, so it reaches no other tab; cmux pull request 20293 (not in 0.65.2) reattaches programs named herdr, not our viewers"
   2026-12-17,A tab where cmux has an initial_command or resume_binding is never replaced,cmux or a person started that program on purpose
   2026-12-17,A run that cannot read the whole cmux workspace ends with an error,"The old fallback saw no tabs, took no lease and opened second viewers"
