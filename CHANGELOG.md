@@ -55,6 +55,9 @@ pending safety fixes.
   viewers of an older version again in place, when they belong to such a session.
 - Text and keys that Herdr did not confirm are not sent a second time. The viewer
   shows `delivery uncertain`.
+- A named key falls back to a terminal sequence only if Herdr returns a matching
+  request ID and the explicit `invalid_key` refusal. Unrelated, missing, or
+  ambiguous replies cannot trigger a second write.
 - The viewer sends every key at once instead of a line at a time, and Enter
   arrives as Enter. Pasted emoji stay intact.
 - On macOS the viewer shows new output without waiting for a key press.
