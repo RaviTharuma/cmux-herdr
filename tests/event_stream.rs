@@ -163,9 +163,10 @@ fn watch_follows_status_new_panes_and_a_lost_stream() {
         run.cmux(),
         run.watch_log()
     );
-    assert_eq!(
-        run.herdr.status_panes(),
-        ids(&["w1:p1", "w1:p2"]),
+    // The initial projection can finish before the event stream has been retried.
+    assert!(
+        wait_until(EVENT_DELAY, || run.herdr.status_panes()
+            == ids(&["w1:p1", "w1:p2"])),
         "every live pane needs its own agent status subscription; requests: {:?}",
         run.herdr.requests("events.subscribe")
     );
