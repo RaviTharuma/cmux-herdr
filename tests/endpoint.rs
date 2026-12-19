@@ -454,6 +454,65 @@ fn a_named_key_does_not_fall_back_after_an_unrelated_error() {
 }
 
 #[test]
+fn a_named_key_does_not_fall_back_after_a_contradictory_socket_reply() {
+    let servers = TwoServers::start();
+    let socket = servers.other_socket();
+    servers
+        .other
+        .refuse("pane.send_keys", "invalid_key", "unsupported key ctrl+up");
+    servers.other.use_error_result(json!({"type":"ok"}));
+    let output = servers.run(&[
+        "--socket",
+        socket.to_str().unwrap(),
+        "send-key",
+        "w1:p1",
+        "C-Up",
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(stderr(&output).contains("delivery uncertain"), "{output:?}");
+    assert_eq!(servers.other.requests("pane.send_keys").len(), 1);
+    assert_eq!(servers.other.requests("pane.send_text").len(), 0);
+    assert_eq!(servers.cli_writes(), [""; 0]);
+}
+
+#[test]
+fn a_named_key_does_not_fall_back_after_contradictory_cli_output() {
+    let servers = TwoServers::start();
+    let herdr = servers.temp.path().join("herdr");
+    let socket = servers.temp.path().join("gone.sock");
+    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+    let error = json!({"id":"cli:request","error":{"code":"invalid_key","message":"no"}});
+    let success = json!({"id":"cli:request","result":{"type":"ok"}});
+    let mut mixed = error.clone();
+    mixed["result"] = success["result"].clone();
+    let quotes = char::from(39);
+    for output in [
+        format!("echo {quotes}{mixed}{quotes} >&2"),
+        format!("echo {quotes}{error}{quotes} >&2; echo {quotes}{success}{quotes} >&2"),
+        format!("echo {quotes}{error}{quotes} >&2; echo {quotes}{success}{quotes}"),
+    ] {
+        let _ = fs::remove_file(herdr.with_extension("log"));
+        write_executable(
+            &herdr,
+            &format!(
+                r#"#!/bin/sh
+echo "$*" >> "$0.log"
+case "$2" in send-keys) {output}; exit 1;; esac
+"#
+            ),
+        );
+        let result = servers
+            .plugin(&["send-key", "w1:p1", "C-Up"])
+            .env("HERDR_SOCKET_PATH", &socket)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        let log = fs::read_to_string(herdr.with_extension("log")).unwrap();
+        assert_eq!(log, "pane send-keys w1:p1 ctrl+up\n");
+    }
+}
+
+#[test]
 fn the_live_check_refuses_a_server_that_it_did_not_create() {
     let servers = TwoServers::start();
     let socket = servers.temp.path().join("config/herdr/herdr.sock");

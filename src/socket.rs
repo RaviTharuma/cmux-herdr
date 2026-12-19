@@ -253,6 +253,11 @@ impl SocketClient {
             }
         }
         if let Some(error) = obj.get("error").filter(|e| e.is_object()) {
+            if !obj["result"].is_null() {
+                self.close();
+                return Err(SocketError::new("response contains both result and error")
+                    .at(ErrorStage::AfterSend));
+            }
             let message = error
                 .get("message")
                 .and_then(Value::as_str)
