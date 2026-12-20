@@ -1,6 +1,6 @@
 ---
 name: cmux-herdr
-description: "Use the cmux-herdr integration only when the current process is inside Herdr nested in cmux. Requires HERDR_ENV=1, HERDR_SOCKET_PATH, and CMUX_SOCKET_PATH. Do not use for ordinary Herdr or cmux sessions, generic terminal work, harness titles, delegation, subagents, or parallel work."
+description: "Use the cmux-herdr integration only when the current process is inside Herdr nested in cmux. Requires HERDR_ENV=1, HERDR_SOCKET_PATH, and CMUX_SOCKET_PATH. Do not use merely because a task mentions Herdr, cmux, panes, agents, harness titles, delegation, subagents, or parallel work."
 ---
 
 # cmux-herdr plugin
@@ -13,9 +13,9 @@ plugin CLI is `cmux-herdr`.
 Before issuing any plugin command, verify all three required markers:
 
 ```bash
-test "${HERDR_ENV:-}" = 1
-test -n "${HERDR_SOCKET_PATH:-}"
-test -n "${CMUX_SOCKET_PATH:-}"
+test "${HERDR_ENV:-}" = 1 &&
+  test -n "${HERDR_SOCKET_PATH:-}" &&
+  test -n "${CMUX_SOCKET_PATH:-}"
 ```
 
 If any check fails, stop without running `cmux-herdr`: this skill does not
