@@ -1,6 +1,6 @@
 # Handoff
 
-Last updated: 2026-12-17. Read docs/superpowers/specs/2026-12-16-native-sync-design.md first.
+Last updated: 2026-12-19 (packaging). Read docs/superpowers/specs/2026-12-16-native-sync-design.md first.
 
 ```toon
 work[6]{order,item,branch,state}:
@@ -9,8 +9,10 @@ work[6]{order,item,branch,state}:
   3,Divider resizing,feat/divider-resize,not started
   4,Two-way layout sync,feat/layout-sync,not started
   5,Multi-machine navigation,feat/multi-machine,not started
-  6,Version PR and notes (no tag without the maintainer's go),release/next,not started
+  6,Version PR and notes (no tag without the maintainer's go),release/0.8.x,maintenance release and packaging update in progress
 ```
+
+The maintenance tag v0.8.1 must be published before the main packaging PR is merged. Main reconnect and restore remain unreleased.
 
 ## Gotchas
 
