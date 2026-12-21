@@ -40,6 +40,8 @@ struct HerdrState {
     /// A pane that closed after `pane.list` and before `events.subscribe`.
     forgotten_pane: Option<String>,
     reply_delay: Duration,
+    /// Methods with a delay of their own.
+    slow_replies: HashMap<String, Duration>,
     /// Herdr 0.8.x answers an unreadable request with an empty id.
     empty_error_ids: bool,
     /// What `pane.read` returns.
@@ -68,6 +70,7 @@ impl FakeHerdr {
             subscription_error: None,
             forgotten_pane: None,
             reply_delay: Duration::ZERO,
+            slow_replies: HashMap::new(),
             empty_error_ids: false,
             pane_text: "watch frame".into(),
             lost_replies: HashSet::new(),
@@ -122,6 +125,10 @@ impl FakeHerdr {
 
     pub fn delay_replies(&self, delay: Duration) {
         self.state().reply_delay = delay;
+    }
+
+    pub fn delay_reply(&self, method: &str, delay: Duration) {
+        self.state().slow_replies.insert(method.to_string(), delay);
     }
 
     pub fn use_empty_error_ids(&self) {
@@ -301,7 +308,9 @@ fn answer_one_request(mut stream: UnixStream, state: &Mutex<HerdrState>) {
     let delay = {
         let mut state = state.lock().unwrap();
         state.requests.push(request.clone());
-        state.reply_delay
+        let method = request["method"].as_str().unwrap_or_default();
+        let own = state.slow_replies.get(method).copied();
+        own.unwrap_or(state.reply_delay)
     };
     thread::sleep(delay);
     let method = request["method"].as_str().unwrap_or_default().to_string();

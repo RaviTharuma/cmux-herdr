@@ -62,6 +62,15 @@ impl Viewer {
         is_herdr_up: bool,
         prepare: impl FnOnce(&Path, &mut File),
     ) -> Self {
+        Self::start_viewer(options, is_herdr_up, false, prepare)
+    }
+
+    fn start_viewer(
+        options: &[&str],
+        is_herdr_up: bool,
+        is_machine_viewer: bool,
+        prepare: impl FnOnce(&Path, &mut File),
+    ) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let herdr = is_herdr_up.then(|| {
             FakeHerdr::start(
@@ -85,6 +94,9 @@ impl Viewer {
             .env("HOME", temp.path())
             .env("XDG_STATE_HOME", temp.path().join("state"))
             .env("HERDR_SOCKET_PATH", temp.path().join("herdr.sock"));
+        if is_machine_viewer {
+            command.env("CMUX_HERDR_KEEP_VIEWER", "1");
+        }
         let child = spawn_in_terminal(&mut command, &terminal);
         let screen = Arc::new(Mutex::new(Vec::new()));
         let (mut output, shown) = (keyboard.try_clone().unwrap(), Arc::clone(&screen));
@@ -393,6 +405,51 @@ fn a_viewer_outlives_every_outage_and_sends_nothing_that_was_typed_meanwhile() {
 }
 
 #[test]
+fn keys_that_waited_for_seconds_go_nowhere() {
+    use rustix::process::{kill_process, Pid, Signal};
+    let mut viewer = Viewer::start();
+    // A computer that is too busy for the viewer, or sleeps. No answer of Herdr is slow.
+    let pid = Pid::from_child(&viewer.child);
+    kill_process(pid, Signal::STOP).unwrap();
+    viewer.type_bytes(b"rm\r");
+    thread::sleep(Duration::from_secs(3));
+    kill_process(pid, Signal::CONT).unwrap();
+    viewer.wait_for_text("answered late");
+    thread::sleep(PAUSE);
+    assert_eq!(viewer.sent_text(), "");
+    viewer.type_bytes(b"ls\r");
+    viewer.wait_for_sent_text("ls\r");
+}
+
+#[test]
+fn keys_typed_while_herdr_holds_a_delivery_go_nowhere() {
+    let mut viewer = Viewer::start();
+    let herdr = viewer.herdr();
+    herdr.delay_reply("pane.send_text", Duration::from_secs(3));
+    viewer.type_bytes(b"x");
+    viewer.wait_for_sent_text("x");
+    viewer.type_bytes(b"rm\r");
+    viewer.wait_for_text("answered late");
+    viewer.herdr().delay_reply("pane.send_text", Duration::ZERO);
+    thread::sleep(PAUSE);
+    assert_eq!(viewer.sent_text(), "x");
+    viewer.type_bytes(b"z");
+    viewer.wait_for_sent_text("xz");
+}
+
+#[test]
+fn a_slow_herdr_still_gets_every_key() {
+    let mut viewer = Viewer::start();
+    viewer.herdr().delay_replies(Duration::from_secs(1));
+    for number in 1..=4 {
+        viewer.type_bytes(b"a");
+        viewer.wait_for_sent_text(&"a".repeat(number));
+    }
+    thread::sleep(Duration::from_secs(3));
+    assert_eq!(viewer.count_on_screen("answered late"), 0);
+}
+
+#[test]
 fn a_paste_that_runs_into_the_reconnection_is_thrown_away_whole() {
     let mut viewer = Viewer::start();
     viewer.herdr = None;
@@ -435,6 +492,17 @@ fn keys_for_the_old_program_never_reach_a_new_one_in_the_same_pane() {
     viewer.restart_herdr(&[("w1:p1", "term_3")]);
     let is_told = || viewer.count_on_screen("a new program runs in this pane") > 1;
     assert!(wait_until(SOON, is_told), "{}", viewer.screen());
+}
+
+#[test]
+fn a_machine_viewer_keeps_its_terminal_when_the_shown_pane_closes() {
+    let mut viewer = Viewer::start_viewer(&[], true, true, |_, _| ());
+    viewer.herdr().set_snapshot(panes(&[("w1:p2", "term_2")]));
+    viewer.wait_for_text("pane w1:p1 is gone");
+    viewer.type_bytes(b"must not reach the surviving pane\n");
+    assert!(wait_until(SOON, || viewer.unread_keys() == 0));
+    assert!(viewer.is_running(), "{}", viewer.screen());
+    assert_eq!(viewer.sent_text(), "");
 }
 
 #[test]

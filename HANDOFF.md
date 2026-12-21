@@ -1,6 +1,6 @@
 # Handoff
 
-Last updated: 2026-12-19 (packaging). Read docs/superpowers/specs/2026-12-16-native-sync-design.md first.
+Last updated: 2026-12-19 (packaging, multi-machine merge resolution). Read docs/superpowers/specs/2026-12-16-native-sync-design.md first.
 
 ```toon
 work[6]{order,item,branch,state}:
@@ -8,9 +8,30 @@ work[6]{order,item,branch,state}:
   2,Reconnect and restore,feat/reconnect,done
   3,Divider resizing,feat/divider-resize,not started
   4,Two-way layout sync,feat/layout-sync,not started
-  5,Multi-machine navigation,feat/multi-machine,not started
+  5,Multi-machine navigation,feat/multi-machine,review fixes in progress
   6,Version PR and notes (no tag without the maintainer's go),release/0.8.x,maintenance release and packaging update in progress
 ```
+
+## Multi-machine
+
+`machines open` and `machines watch` make and update the groups
+(`src/machine_group.rs`), `machines.json` in the state directory says which cmux
+workspace belongs to which Herdr workspace. `tests/machine_groups.rs` has the outages,
+with `tests/fake_ssh.py`. The same was run over a real ssh to a Linux machine with a
+disposable session and the isolated copy of cmux 0.65.2.
+
+Open: no service starts `machines watch` by itself. Workspaces keep the order in which
+they were made. The screen of a viewer shows one pane, not the splits of the workspace.
+
+The viewer now keeps its terminal open and drops input after the shown pane closes.
+Otherwise cmux closes the last terminal's workspace before `machines watch` can
+retarget it. Startup also retries an unavailable catalog without accepting a different
+session for the same profile. The PTY regressions and both machine suites passed on
+Linux. Repeat pane close, offline startup and typing, and focus restoration in the
+isolated cmux app on the final commit; these tests do not exercise actual cmux
+child-exit or focus behavior.
+
+## Packaging
 
 The maintenance tag v0.8.1 must be published before the main packaging PR is merged. Main reconnect and restore remain unreleased.
 
@@ -50,6 +71,13 @@ The maintenance tag v0.8.1 must be published before the main packaging PR is mer
   back to the command line after a socket timeout (`ApiError::is_timeout`).
 - A socket read timeout can end a few milliseconds early, and Ctrl-C interrupts the
   read. Recognise a timeout by its error, not by the time that passed.
+- cmux 0.65.2 closes the connection without an answer on about every second request of
+  more than 1 to 2 KB (measured with `respawn-pane` in the isolated copy: 0 of 12 at 1000
+  characters, 4 of 12 at 1500, 8 of 12 at 4500). Keep commands for cmux short. The fake
+  cmux refuses long ones.
+- cmux removes a group with an untouched header when its last workspace closes.
+- `tests/fake_ssh.py` knows only the ssh options in use; a new one fails there first.
+
 - Compatibility part 2 (one named server, no second send, viewer terminal,
   `e2e/live.sh`) is committed on the same branch. The live check passed on Linux and
   macOS with Herdr 0.9.5 and the fake cmux. Viewers, focus, pruning and ratios also
