@@ -12,6 +12,9 @@ modified, isolated copy of cmux 0.65.2, not with the untouched app.
 
 ### Fixed
 
+- The agent skill now requires live Herdr and cmux context before any plugin
+  command. Ordinary Herdr work no longer selects the integration merely because
+  it mentions panes, agents, delegation or parallel work.
 - `watch` receives Herdr events again. Herdr 0.8 and 0.9 refused the old
   subscription list, and the plugin quietly fell back to a resync every 15
   seconds. It now also follows agent status, new panes and lost events.

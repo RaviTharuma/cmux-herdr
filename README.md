@@ -31,9 +31,7 @@ It does not transfer Herdr TTY ownership into Ghostty or implement cmux's
 builtin native tmux integration. Making cmux the native UI of Herdr is a
 roadmap, not a capability shipped by this plugin.
 
-The current source version is **v0.8.0**. This is a plugin for `cmux.app`, not
-a patch to it. The plugin manager downloads a checksum-verified Rust binary;
-users need neither Python nor a Rust toolchain.
+The current published runtime is **v0.8.1**, built from the release/0.8.x maintenance branch. The main branch also contains unreleased reconnect and restore changes. The plugin manager downloads a checksum-verified Rust binary from the published tag. Users need neither Python nor a Rust toolchain. See the [release notes](https://github.com/RaviTharuma/cmux-herdr/releases/tag/v0.8.1) for the published changes.
 
 ## Install
 
@@ -43,7 +41,7 @@ Native Herdr chrome is roadmap work. The upstream proposals
 [#10045](https://github.com/manaflow-ai/cmux/pull/10045) were closed without a
 merge on 2026-09-24. Native Herdr chrome is not present in the
 audited cmux commit `829c6af45478ef5c2196801824c35f5cb4dc5d69`.
-Native Sidebar issue #75 remains **blocked**, not fixed by v0.8.0.
+Native Sidebar issue #75 remains **blocked**.
 This plugin does not copy a custom `herdr` sidebar into `~/.config/cmux/sidebars/`.
 
 ```bash
@@ -209,7 +207,7 @@ this starts by itself and plain `watch` does not touch it.
 | `sync` | One-shot status pills |
 | `mirror` | Project Herdr tabs/panes into cmux tabs/splits (`--all`, `--prune`, `--dry-run`) |
 | `attach-pane` | Follow one Herdr pane in this terminal |
-| `attach` / `detach` / `restore` | Live apply host; detach leaves Herdr running; restore never replays a stale tree. `restore` also brings the recorded viewers back into their cmux tabs |
+| `attach` / `detach` / `restore` | Live apply host; detach leaves Herdr running; restore never replays a stale tree. `restore` also brings the recorded viewers back into their cmux tabs (unreleased) |
 | `associations` | Read the pane → status-key cache |
 | `lock-title` / `unlock-title` | Pin a pill display name |
 | `lease` | Inspect the plugin ↔ native writer lease |
@@ -366,7 +364,7 @@ does not confirm a key or a paste, the viewer shows `delivery uncertain` and doe
 not send it again. The viewer does not resize the Herdr pane: long lines wrap when
 the cmux surface is narrower.
 
-### When Herdr goes away
+### When Herdr goes away (unreleased)
 
 `watch` and the viewers wait for Herdr and go on by themselves. They look again after
 a short pause that grows to 5 seconds. cmux tabs stay open meanwhile.
@@ -379,7 +377,7 @@ a short pause that grows to 5 seconds. cmux tabs stay open meanwhile.
 - When Herdr lists no pane at all, a viewer waits, because a Herdr that lost its session
   looks the same. `watch` closes the tab when a later look finds Herdr still empty.
 
-### When cmux restarts
+### When cmux restarts (unreleased)
 
 cmux brings its tabs back by itself, but as plain shells. `watch`, `mirror` and
 `restore` start each viewer again in the tab it had. They find it by its UUID, because
