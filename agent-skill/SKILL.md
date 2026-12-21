@@ -70,6 +70,7 @@ cmux-herdr status
 - Split sizes follow in both directions while `watch` runs; `watch --no-cmux-ratios` stops the
   way from cmux to Herdr. The `dividers` line of `doctor` says which ones do not follow
 - Compact agent list: `cmux-herdr agents`
+- Other machines saved in Herdr: `cmux-herdr machines --json`, then `cmux-herdr --machine NAME <command>` (an error never falls back to this computer). `cmux-herdr machines open NAME` shows one as a cmux workspace group, `machines go NAME WORKSPACE` selects a workspace (this moves the person's view, so only when asked)
 - Focus helpers: `focus-workspace`, `focus-tab`, `focus-pane`, `focus-agent`
 - Read helpers: `read-pane <pane_id>`, `read-agent <target>`
 - Inner mux control (socket-first, same methods as native): `api`, `new-tab`,
