@@ -7,7 +7,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustix::process::{kill_process, Pid, Signal};
 use serde_json::{json, Value};
@@ -776,13 +776,42 @@ fn a_pause_of_the_process_leads_to_one_full_resync() {
     let streams = run.herdr.requests("events.subscribe").len();
     watch.signal(Signal::CONT);
     assert!(
-        wait_until(Duration::from_secs(5), || run.shown() == ["p1", "p2"]),
+        wait_until(SOON, || run.shown() == ["p1", "p2"]),
         "{}",
         watch.log()
     );
     std::thread::sleep(Duration::from_secs(3));
     assert_eq!(watch.log().matches("slept").count(), 1, "{}", watch.log());
     assert_eq!(run.herdr.requests("events.subscribe").len(), streams + 1);
+}
+
+#[test]
+fn a_pause_in_the_middle_of_a_look_at_cmux_is_noticed_too() {
+    let run = Run::start(&["p1"]);
+    let watch = run.watch("host", &[]);
+    assert!(wait_until(SOON, || run.shown() == ["p1"]
+        && run.herdr.subscriber_count() >= 1));
+    let looks = || {
+        let calls = run.calls("host");
+        calls.iter().filter(|call| call.contains("tree")).count()
+    };
+    for panes in [&["p1", "p2"][..], &["p1", "p2", "p3"]] {
+        let is_seen = || watch.log().matches("slept").count() == panes.len() - 1;
+        // The watch looks for moved dividers, and now waits for the answer of cmux.
+        std::thread::sleep(Duration::from_secs(3));
+        let (before, limit) = (looks(), Instant::now() + SOON);
+        while looks() == before {
+            assert!(Instant::now() < limit, "{}", watch.log());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        watch.signal(Signal::STOP);
+        run.herdr.set_snapshot(snapshot(panes));
+        std::thread::sleep(Duration::from_secs(8));
+        watch.signal(Signal::CONT);
+        assert!(wait_until(SOON, || run.shown() == panes), "{}", watch.log());
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(is_seen(), "{}", watch.log());
+    }
 }
 
 #[test]

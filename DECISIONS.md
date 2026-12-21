@@ -3,7 +3,17 @@
 Locked choices for this repository, newest first.
 
 ```toon
-decisions[54]{date,choice,why}:
+decisions[64]{date,choice,why}:
+  2026-12-18,"A write whose answer never came is looked up before any repeat, and a repeat only matches what it looks up","An uncertain Herdr write or cmux resize sent twice moves the divider twice; a repeat after the person moved on would undo their drag"
+  2026-12-18,"A failed live read aborts the resize instead of reusing the ratio from the snapshot","The snapshot can be a drag the mouse has left behind; a write on it would put the divider back"
+  2026-12-18,"Every position a chain of fast drags left behind counts as a drag position for ten seconds, not only the first one","cmux reports old geometry for a while and a middle position of two fast drags is neither the start nor the end"
+  2026-12-18,"A difference inside the 0.01 tolerance plans no cmux resize, however many points it rounds to","On a wide pane six points of noise became a visible move and an answer in the other direction"
+  2026-12-17,"cmux cannot link split sizes to Herdr by itself; we use its tree and resize-pane and build the comparison and the Herdr call","cmux ssh-tmux links dividers both ways but only over tmux control mode, which Herdr does not speak; local-tmux hands a terminal to tmux; CmuxHerdrResume on cmux main only starts herdr again; pane.resized comes only for a resize by command, and device.workspace.layout.changed goes only to a paired Mac, not to cmux events"
+  2026-12-17,Only the projection moves cmux dividers and only DividerSync moves Herdr dividers,Two writers on one side would answer each other
+  2026-12-17,The last agreed ratio lives with the viewer in the association file,The projection already kept one there; mirror and watch and a second watch share it
+  2026-12-17,A divider without the same panes on both sides still follows Herdr but never goes back,Not setting it at all would take away sizes that mirror and watch set today
+  2026-12-17,"After a move by the plugin an old cmux position is unknown for up to 10 seconds, and any position for 1 second","cmux showed old values for up to 0.9 s, once for more than 5 s"
+  2026-12-17,"The way back is on by default, with --no-cmux-ratios to turn it off",watch already promised equal ratios
   2026-12-17,Group viewers wait for an exact machine profile id and session at startup,A missing catalog or reassigned session must neither end the cmux workspace nor send keys to a different session
   2026-12-17,"Other machines use the workspace groups of cmux (create, icon, ungroup) and its workspaces, pills and workspace.select; we build only the part that knows Herdr","cmux ssh opens one workspace with one remote shell, installs its own daemon there, forwards no Unix socket and keeps typed keys for later; cmux cloud is for rented machines of cmux; cmux remotes lists paired iOS devices; none of them lists Herdr workspaces, panes or agents"
   2026-12-17,The offline state of a machine is the icon of its group and a pill; not workspace.remote.status,That one and workspace.remote.reconnect act only on workspaces that cmux ssh made

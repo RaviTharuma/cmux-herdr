@@ -1127,12 +1127,7 @@ pub fn cmux_json_with<R: CmuxRunner>(
     }
     let output = runner.run(&with_json, workspace)?;
     if output.returncode == 0 {
-        return match parse_cmux_json(&output.stdout)
-            .map_err(|error| MirrorError(error.to_string()))?
-        {
-            Some(parsed) => Ok(parsed),
-            None => Ok(json!({"ok": true, "stdout": output.stdout.trim()})),
-        };
+        return read_reply(&output);
     }
     // Only a read may run again: it changes nothing, so a second one is safe.
     // A mutation whose answer was lost may already have run — respawn-pane that
@@ -1145,6 +1140,24 @@ pub fn cmux_json_with<R: CmuxRunner>(
     if output.returncode != 0 {
         return Err(command_error(args, &output));
     }
+    read_reply(&output)
+}
+
+/// Run a command once. After a failure cmux may have carried it out all the same.
+pub(crate) fn cmux_json_once<R: CmuxRunner>(
+    runner: &mut R,
+    args: &[String],
+    workspace: Option<&str>,
+) -> Result<Value, MirrorError> {
+    let args = [args, &["--json".to_string()]].concat();
+    let output = runner.run(&args, workspace)?;
+    if output.returncode != 0 {
+        return Err(command_error(&args, &output));
+    }
+    read_reply(&output)
+}
+
+fn read_reply(output: &CmdOutput) -> Result<Value, MirrorError> {
     match parse_cmux_json(&output.stdout).map_err(|error| MirrorError(error.to_string()))? {
         Some(parsed) => Ok(parsed),
         None => Ok(json!({"ok": true, "stdout": output.stdout.trim()})),
@@ -1470,17 +1483,20 @@ fn runs_viewer<R: CmuxRunner>(
         .is_some_and(|command| shows_pane(command, pane_id)))
 }
 
-/// Bring the divider in front of `surface` to `ratio`. False when cmux cannot
-/// place it yet or has another divider there, so that a later run tries again.
+/// Bring the divider in front of `surface` to `ratio` and note that in its `viewer`.
+/// False when cmux cannot place it yet or has another divider there, so that a later
+/// run tries again.
 fn set_split_ratio_with<R: CmuxRunner>(
     runner: &mut R,
+    viewer: &mut Value,
+    pane_id: &str,
     surface: &str,
     direction: &str,
     ratio: f64,
     workspace: Option<&str>,
 ) -> Result<bool, MirrorError> {
     // Herdr and cmux both stop a divider at these bounds.
-    let ratio = ratio.clamp(0.1, 0.9);
+    let mut target = ratio.clamp(0.1, 0.9);
     let read =
         |runner: &mut R, command: &str| cmux_json_with(runner, &with_both_ids(command), workspace);
     let listing = read(runner, "list-panes")?;
@@ -1491,16 +1507,47 @@ fn set_split_ratio_with<R: CmuxRunner>(
     else {
         return Ok(false);
     };
+    divider.recall_move(viewer);
     for _ in 0..3 {
-        let Some((points, args)) = divider.plan_move(ratio) else {
+        // The snapshot this projection runs on can be old by now. The live
+        // read is what keeps the write honest, so when it fails there is no
+        // target the write may use: a failed read is no answer and no change.
+        // False lets a later run try again.
+        let Some(newest) = live_ratio(viewer, pane_id) else {
+            return Ok(false);
+        };
+        target = newest.clamp(0.1, 0.9);
+        let Some((points, args)) = divider.plan_move(target) else {
             break;
         };
-        let reply = cmux_json_with(runner, &args, workspace)?;
-        if !divider.note_move(points, &reply) {
-            break;
+        let reply = cmux_json_once(runner, &args, workspace)?;
+        match divider.note_move(points, &reply) {
+            Some(true) => {}
+            Some(false) => break,
+            // cmux applies a resize before it answers, so a reply without a
+            // position is the answer that got lost, not a move that did not
+            // happen. Take the target as where the divider is: a relative
+            // resize is never sent again on a guess, because a second one
+            // moves it twice as far.
+            None => {
+                divider.note_unconfirmed(viewer, target);
+                return Ok(true);
+            }
         }
     }
+    divider.note_moved(viewer, target);
     Ok(true)
+}
+
+/// The ratio Herdr reports for the divider in front of `pane_id` right now,
+/// or `None` when it cannot be read. A failed or empty read is no answer, not a
+/// change.
+fn live_ratio(viewer: &Value, pane_id: &str) -> Option<f64> {
+    let tab_id = viewer["tab_id"].as_str()?;
+    let snapshot = crate::bridge::fetch_snapshot(&mut crate::bridge::herdr_api()).ok()?;
+    let tabs = layouts_by_tab_id(&snapshot.layouts);
+    let tab = tabs.get(tab_id)?;
+    crate::divider::split_before(tab, pane_id)?.ratio
 }
 
 /// Put the cmux tabs of the Herdr tabs in this order. A tab that a person moved
@@ -1978,10 +2025,18 @@ pub fn apply_mirror_plan_with<R: CmuxRunner>(
                         (action.surface_id.as_deref(), action.ratio)
                     {
                         let direction = &action.split_direction;
-                        if set_split_ratio_with(runner, surface, direction, ratio, workspace)? {
-                            mirrors
-                                .entry(action.pane_id.clone())
-                                .or_insert_with(|| json!({}))["split_ratio"] = json!(ratio);
+                        let viewer = mirrors
+                            .entry(action.pane_id.clone())
+                            .or_insert_with(|| json!({}));
+                        if set_split_ratio_with(
+                            runner,
+                            viewer,
+                            &action.pane_id,
+                            surface,
+                            direction,
+                            ratio,
+                            workspace,
+                        )? {
                             ratios.push(action.pane_id.clone());
                         }
                     }
@@ -2127,13 +2182,17 @@ pub fn apply_mirror_plan_with<R: CmuxRunner>(
                     if action.op == "create_split" {
                         if let (Some(surface), Some(ratio)) = (surface.as_deref(), action.ratio) {
                             let direction = &action.split_direction;
-                            match set_split_ratio_with(runner, surface, direction, ratio, workspace)
-                            {
-                                Ok(true) => {
-                                    mirrors.get_mut(&action.pane_id).unwrap()["split_ratio"] =
-                                        json!(ratio);
-                                    ratios.push(action.pane_id.clone());
-                                }
+                            let viewer = mirrors.get_mut(&action.pane_id).unwrap();
+                            match set_split_ratio_with(
+                                runner,
+                                viewer,
+                                &action.pane_id,
+                                surface,
+                                direction,
+                                ratio,
+                                workspace,
+                            ) {
+                                Ok(true) => ratios.push(action.pane_id.clone()),
                                 Ok(false) => {}
                                 Err(error) => {
                                     errors.push(format!("set_ratio {}: {error}", action.pane_id))
@@ -3740,6 +3799,72 @@ mod tests {
         assert!(runner.calls.iter().all(|args| args
             .iter()
             .any(|arg| arg == "identify" || arg == "new-split")));
+    }
+
+    fn two_pane_listing() -> &'static str {
+        r#"{"workspace_id": "10000000-0000-4000-8000-000000000001", "workspace_ref": "workspace:1", "panes": [{"id": "20000000-0000-4000-8000-000000000001", "ref": "pane:1", "surface_ids": ["30000000-0000-4000-8000-000000000001"], "surface_refs": ["surface:1"], "pixel_frame": {"x": 0.0, "y": 0.0, "width": 600.0, "height": 800.0}}, {"id": "20000000-0000-4000-8000-000000000003", "ref": "pane:3", "surface_ids": ["30000000-0000-4000-8000-000000000003"], "surface_refs": ["surface:3"], "pixel_frame": {"x": 600.0, "y": 0.0, "width": 600.0, "height": 800.0}}], "container_frame": {"width": 1200.0, "height": 800.0}}"#
+    }
+
+    fn two_pane_tree() -> &'static str {
+        r#"{"windows": [{"id": "00000000-0000-4000-8000-000000000001", "ref": "window:1", "workspaces": [{"id": "10000000-0000-4000-8000-000000000001", "ref": "workspace:1", "title": "test", "selected": true, "layout": {"direction": "horizontal", "split": 0.5, "children": [{"pane": {"id": "20000000-0000-4000-8000-000000000001", "ref": "pane:1"}}, {"pane": {"id": "20000000-0000-4000-8000-000000000003", "ref": "pane:3"}}]}, "panes": [{"id": "20000000-0000-4000-8000-000000000001", "ref": "pane:1", "surfaces": [{"id": "30000000-0000-4000-8000-000000000001", "ref": "surface:1", "title": "host", "type": "terminal", "selected": true, "pane_id": "20000000-0000-4000-8000-000000000001", "pane_ref": "pane:1"}]}, {"id": "20000000-0000-4000-8000-000000000003", "ref": "pane:3", "surfaces": [{"id": "30000000-0000-4000-8000-000000000003", "ref": "surface:3", "title": "w1:t1", "type": "terminal", "selected": true, "pane_id": "20000000-0000-4000-8000-000000000003", "pane_ref": "pane:3"}]}]}]}]}"#
+    }
+
+    #[test]
+    fn a_move_inside_the_tolerance_is_not_planned() {
+        // 0.005 on 1,200 points is six of them and still inside the
+        // tolerance the design gives the divider: it is no change.
+        let listing: Value = serde_json::from_str(two_pane_listing()).unwrap();
+        let tree: Value = serde_json::from_str(two_pane_tree()).unwrap();
+        let divider =
+            crate::divider::find_divider(&tree, &listing, "surface:3").expect("a divider");
+        assert!(divider.plan_move(0.5).is_none());
+        assert!(divider.plan_move(0.505).is_none());
+        assert!(divider.plan_move(0.495).is_none());
+        assert!(divider.plan_move(0.52).is_some());
+    }
+
+    #[test]
+    fn a_failed_live_read_aborts_the_resize() {
+        // The projection starts with a ratio from before, and the live read
+        // cannot confirm it: a failed read is no answer and no change, so the
+        // resize must not run.
+        let socket = std::env::temp_dir().join("cmux-herdr-no-such-herdr.sock");
+        let _ = std::fs::remove_file(&socket);
+        std::env::set_var("HERDR_SOCKET_PATH", &socket);
+        let mut runner = FakeCmuxRunner::default();
+        runner
+            .replies
+            .push_back(Ok(command_output(0, two_pane_listing(), "")));
+        runner
+            .replies
+            .push_back(Ok(command_output(0, two_pane_tree(), "")));
+        // What a resize would be answered with, so the write can run its
+        // course and the assertion catches it.
+        runner.replies.push_back(Ok(command_output(
+            0,
+            r#"{"old_divider_position": 0.5, "new_divider_position": 0.7}"#,
+            "",
+        )));
+        let mut viewer = json!({"tab_id": "w1:t1"});
+        let written = set_split_ratio_with(
+            &mut runner,
+            &mut viewer,
+            "p2",
+            "surface:3",
+            "right",
+            0.7,
+            Some("workspace:1"),
+        );
+        assert_eq!(written.ok(), Some(false));
+        assert!(
+            runner
+                .calls
+                .iter()
+                .all(|args| !args.iter().any(|arg| arg == "resize-pane")),
+            "a resize ran on a failed read: {:?}",
+            runner.calls
+        );
+        std::env::remove_var("HERDR_SOCKET_PATH");
     }
 
     // Swift CLI 829c6a: reject aliases/flags absent from actual dispatch.

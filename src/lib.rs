@@ -9,6 +9,7 @@ pub mod cli;
 pub mod cmux_listing;
 pub mod control;
 pub mod divider;
+pub mod divider_sync;
 pub mod engine;
 pub mod event_stream;
 pub mod guarded_ssh;

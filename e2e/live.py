@@ -281,10 +281,10 @@ class Check:
         self.viewers.append(viewer)
         return viewer
 
-    def stream(self):
+    def stream(self, name="event_stream"):
         output = self.plugin("doctor", "--json", HERDR_SOCKET_PATH=self.herdr.socket).stdout
         checks = json.loads(output[output.index("{\n"):])["checks"]
-        return next(check for check in checks if check["name"] == "event_stream")
+        return next(check for check in checks if check["name"] == name)
 
     # --- checks, in this order ---
     def refuses_unknown_session(self):
@@ -583,6 +583,93 @@ class Check:
             expect(mode() == termios.ICANON | termios.ECHO, "the terminal stayed in the mode of the viewer")
         return "Ctrl-C ended the viewer"
 
+    def drag_in_herdr(self, columns):
+        """Drag the divider in a window of Herdr, as a person does. Returns the steps."""
+        client = Viewer("%s --session %s" % (HERDR, self.herdr.name), self.herdr.env, b"\x1b[")
+        try:
+            layout = lambda: next(tab for tab in self.herdr.call("session.snapshot")["snapshot"]["layouts"] if tab["tab_id"] == self.tab)
+            # The window is 100 wide, the list of workspaces takes the rest.
+            expect(wait_for(lambda: layout()["area"]["width"] < 100), "Herdr did not take the size of its window")
+            time.sleep(1)
+            now = layout()
+            before = [(pane["rect"]["width"], pane["rect"]["height"]) for pane in now["panes"]]
+            x = 100 - now["area"]["width"] + now["panes"][0]["rect"]["width"] + 1
+            client.type("\x1b[<0;%d;15M" % x)
+            for step in range(1, abs(columns) + 1):
+                client.type("\x1b[<32;%d;15M" % (x + (step if columns > 0 else -step)))
+                time.sleep(0.03)
+            client.type("\x1b[<0;%d;15m" % (x + columns))
+            time.sleep(0.5)
+            after = [(pane["rect"]["width"], pane["rect"]["height"]) for pane in layout()["panes"]]
+            expect(len(before) == len(after) == 2 and before[0][0] + columns == after[0][0]
+                   and before[1][0] - columns == after[1][0]
+                   and all(old[1] == new[1] for old, new in zip(before, after)),
+                   "Herdr pane dimensions before and after drag: %s -> %s" % (before, after))
+        finally:
+            os.kill(client.pid, signal.SIGKILL)
+            os.waitpid(client.pid, 0)
+        return abs(columns), before, after
+
+    def count_layout_events(self, seconds):
+        """Herdr sends one for every write, also for an unchanged ratio. The last one is our own, as a proof."""
+        ratio = self.herdr.call("layout.export", tab_id=self.tab)["layout"]["root"]["ratio"]
+        frames, rest = [], b""
+        with socket.socket(socket.AF_UNIX) as stream:
+            stream.connect(self.herdr.socket)
+            stream.settimeout(0.5)
+            request = {"id": "e2e", "method": "events.subscribe", "params": {"subscriptions": [{"type": "layout.updated"}]}}
+            stream.sendall(json.dumps(request).encode() + b"\n")
+            time.sleep(seconds)
+            self.herdr.call("layout.set_split_ratio", tab_id=self.tab, path=[], ratio=ratio)
+            # One recv is not one frame and need not hold them all: read
+            # complete lines until the socket has been quiet for a moment,
+            # which means the echo of the own write is in.
+            quiet = time.monotonic() + 1
+            end = time.monotonic() + 6
+            while time.monotonic() < end:
+                try:
+                    chunk = stream.recv(1 << 16)
+                except socket.timeout:
+                    if time.monotonic() >= quiet:
+                        break
+                    continue
+                if not chunk:
+                    break
+                quiet = time.monotonic() + 1
+                lines = (rest + chunk).split(b"\n")
+                rest = lines.pop()
+                frames.extend(line for line in lines if line.strip())
+        events = sum(b'"layout_updated"' in frame for frame in frames)
+        expect(events, "Herdr did not report a write: %r" % frames[:2])
+        return events - 1
+
+    def moves_dividers_both_ways(self):
+        ratio = lambda: self.herdr.call("layout.export", tab_id=self.tab)["layout"]["root"]["ratio"]
+        split = lambda: self.cmux()["tree"]["split"]
+        resizes = lambda: sum(call.startswith("resize-pane") for call in self.cmux_calls())
+        before = resizes()
+        # As a drag does it: the divider is still moving when the watch looks.
+        for step in ("0.58", "0.62", "0.66", "0.7"):
+            self.ask_cmux("fake-drag", self.second, step)
+            time.sleep(0.7)
+        start = time.monotonic()
+        expect(wait_for(lambda: abs(ratio() - 0.7) < 0.001), "Herdr has %s, the watch said %s" % (ratio(), self.watch_said()[-500:]))
+        delay = time.monotonic() - start
+        time.sleep(2)
+        expect(resizes() == before, "the echo moved the cmux divider")
+        steps, dimensions_before, dimensions_after = self.drag_in_herdr(-20)
+        moved = ratio()
+        expect(moved < 0.6, "the drag did not move the Herdr divider: %s" % moved)
+        expect(wait_for(lambda: abs(split() - moved) < 0.002), "cmux has %s, Herdr %s" % (split(), moved))
+        time.sleep(2)
+        calls = resizes()
+        events = self.count_layout_events(10)
+        expect((events, resizes()) == (0, calls), "still writing: %d events, %d calls" % (events, resizes() - calls))
+        doctor = self.stream("dividers")
+        expect((doctor["state"], doctor.get("both_ways")) == ("both_ways", 1), "doctor: %s" % doctor)
+        expect(abs(split() - ratio()) < 0.002 and abs(ratio() - moved) < 0.001, "cmux has %s, Herdr %s" % (split(), ratio()))
+        return "cmux to Herdr after %.1f s; %d drag steps changed Herdr pane sizes %s -> %s; %d cmux call(s), same end; then 10 s without a write" % (delay, steps, dimensions_before, dimensions_after, calls - before)
+
     def start_shells(self):
         """A real shell for each of the two viewer tabs, as cmux starts them."""
         tabs = [uuid for uuid, command in self.tabs().items() if command]
@@ -641,11 +728,7 @@ class Check:
         return "the watch left the unfinished command alone and said so; restore in another tab brought the viewer back"
 
     def rereads_after_a_pause(self):
-        # Pause it while it waits, not while it still writes to cmux.
-        calls = -1
-        while calls != len(self.cmux_calls()):
-            calls = len(self.cmux_calls())
-            time.sleep(2)
+        time.sleep(2)
         self.watch.send_signal(signal.SIGSTOP)
         try:
             pane = self.herdr.call("pane.split", target_pane_id=self.pane, direction="down")["pane"]["pane_id"]
@@ -711,6 +794,7 @@ class Check:
         self.run("a saved machine is reached by name", self.reaches_a_machine)
         self.run("a machine is a group that outlives its link", self.shows_a_machine_as_a_group)
         self.run("terminal mode comes back", self.gives_terminal_back)
+        self.run("dividers move both ways and come to rest", self.moves_dividers_both_ways)
         self.run("viewers return after a cmux restart", self.survives_cmux_restart)
         self.run("a typed line stays until restore", self.keeps_a_typed_line)
         self.run("paused watch reads everything again", self.rereads_after_a_pause)

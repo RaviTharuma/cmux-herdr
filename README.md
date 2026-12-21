@@ -98,6 +98,7 @@ not additional features shipped by the plugin.
 | **Live watch and mirror** | Shipped plugin path | Userspace tab/split, layout, focus, order and prune projection; not builtin ssh-tmux output streaming or native TTY takeover. |
 | **Return after a Herdr stop, crash or hang** | Plugin path, unreleased | Viewers and `watch` wait and go on; keys typed meanwhile are dropped. Programs in the panes do not survive a Herdr restart. |
 | **Return after a cmux restart** | Plugin path, unreleased | cmux brings back its tabs; the plugin starts its viewers again in them, only where an idle shell is. Needs a `watch` outside cmux, or one run of `watch`, `mirror` or `restore` after the start. Not native session restore. |
+| **Split sizes in both directions** | Plugin path, unreleased | `watch` carries a divider move over to the other side. From cmux it looks every 1 to 5 seconds, since cmux reports no drag. Not a native divider link. |
 | **Status pills** | Shipped plugin path | Agent status chips and session progress on the containing cmux workspace. |
 | **CLI and agent skill** | Shipped plugin path | Topology, control, external viewers and the allowlisted Herdr socket API; never `server.stop`. |
 | **Other machines** | Plugin path, unreleased | `machines` and `--machine NAME` over your own `ssh`. `machines open` shows a machine as a cmux workspace group with one external viewer per Herdr workspace. Needs cmux 0.64.23 or newer. |
@@ -355,7 +356,7 @@ are not release guarantees.
 |---|---|
 | Tab | cmux tab (first pane is the tab root); order follows Herdr |
 | Extra panes | cmux splits from the layout tree (`horizontal` → right, `vertical` → down) |
-| Split ratios | `cmux resize-pane` to the ratio Herdr reports |
+| Split ratios | `cmux resize-pane` to the ratio Herdr reports; `watch` also takes a divider that you move in cmux back to Herdr ([limits](#divider-sizes)) |
 | Focused pane | matching cmux surface |
 | Pane contents | `cmux-herdr attach-pane` follower (`herdr pane read` + `pane send-text`) |
 
@@ -363,6 +364,31 @@ Each viewer carries the socket of its Herdr server in its command. When Herdr
 does not confirm a key or a paste, the viewer shows `delivery uncertain` and does
 not send it again. The viewer does not resize the Herdr pane: long lines wrap when
 the cmux surface is narrower.
+
+### Divider sizes (unreleased)
+
+While `watch` runs, a divider has the same place in Herdr and in cmux, whichever side you
+move it on. A drag in Herdr follows while it lasts. cmux tells nobody about a drag, so
+`watch` looks at its layout: every second while the workspace is selected, every 3 seconds
+after a quiet minute, and every 5 seconds while it is not. Herdr follows with the next look,
+which took 1 to 4 seconds in the checks. A divider that goes back to exactly where it was
+before Herdr moved it can take 10 seconds, because cmux also shows old positions for a while.
+
+- When both sides move the same divider, Herdr wins. After a restart of either side the
+  sizes of Herdr count too.
+- A divider goes from cmux to Herdr only when the same panes lie on both sides of it. When
+  several Herdr tabs have splits, cmux nests them into each other, and some dividers have
+  no partner. These still follow Herdr. `cmux-herdr doctor` says how many there are.
+- Both stop at 10% and 90%. cmux moves by whole points, so the two can differ by a
+  fraction of a percent. Less than one percent is no change at all: a drag that small
+  stays where it is, and an answer that never came is looked up before it is sent again,
+  so a lost answer never moves the divider twice.
+- It needs a cmux that reports its layout (0.64.23 or later) and a Herdr with
+  `layout.set_split_ratio` (0.8 or later). It pauses while a cmux Dock is open. `doctor` says so.
+- `watch --no-cmux-ratios` keeps the old behaviour: only from Herdr to cmux. `mirror` sets
+  the sizes once, from Herdr to cmux.
+- This was checked with Herdr 0.9.5 and a modified copy of cmux 0.65.2. On the cmux side a
+  command moved the dividers that sends no event either; nobody dragged with a real mouse.
 
 ### When Herdr goes away (unreleased)
 
@@ -420,6 +446,7 @@ Reconcile is idempotent: each pane is keyed `herdr-mirror:<pane_id>`. A second
 ```bash
 cmux-herdr watch                  # product path: live tabs/splits + pills
 cmux-herdr watch --pills-only     # pills, no projection
+cmux-herdr watch --no-cmux-ratios # a divider moved in cmux does not move in Herdr
 cmux-herdr mirror                 # current $HERDR_TAB_ID only (safe one-shot)
 cmux-herdr mirror --all           # full Herdr session
 cmux-herdr mirror --tmux-parity
