@@ -41,7 +41,7 @@ Es ist **kein** Bestandteil von `cmux.app`. Du installierst das Plugin selbst.
 Der Plugin-Manager lädt eine checksum-verifizierte Rust-Binärdatei; Nutzer
 brauchen weder Python noch eine Rust-Toolchain.
 
-Aktuelle Version: **v0.8.0**.
+Aktuelle veröffentlichte Version: **v0.8.1** aus dem Wartungsbranch release/0.8.x. Main enthält unveröffentlichte Änderungen für die Wiederverbindung und Wiederherstellung. Der Plugin-Manager lädt die veröffentlichte Binärdatei.
 
 ## Installation
 
