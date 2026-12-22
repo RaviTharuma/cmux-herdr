@@ -138,9 +138,9 @@ impl ShellFinder {
             if shell.is_at(terminal) {
                 (0, 0)
             } else if known_terminals.iter().any(|known| shell.is_at(known)) {
-                (1, shell.age)
+                (1, -shell.started)
             } else {
-                (2, shell.age)
+                (2, -shell.started)
             }
         };
         shells.sort_by_key(|shell| rank(shell));
