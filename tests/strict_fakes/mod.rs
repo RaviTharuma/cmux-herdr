@@ -719,23 +719,34 @@ pub fn kill_whole_tree(child: &mut Child) {
             let _ = child.wait();
             return;
         }
-        let session = session.as_raw_pid().to_string();
+        let session = session.as_raw_pid();
         for shot in [rustix::process::Signal::TERM, rustix::process::Signal::KILL] {
-            let Ok(listing) = Command::new("ps").args(["-eo", "sid=,pid="]).output() else {
+            // Not `ps -eo sid=`: macOS has no `sid` keyword, so the listing
+            // fails and every session member would survive the test. Ask for
+            // pids and let the kernel say which session each belongs to. Not
+            // `rustix::process::getsid` either: the kernel reports the session
+            // of a process in another pid namespace as 0, and rustix turns
+            // that 0 into a panic in a debug build. The raw call answers -1
+            // for a dead process and 0 for a foreign one; neither is this
+            // session.
+            let Ok(listing) = Command::new("ps").args(["-eo", "pid="]).output() else {
                 break;
             };
             let text = String::from_utf8_lossy(&listing.stdout).into_owned();
             for line in text.lines() {
-                let mut words = line.split_whitespace();
-                let sid = words.next().unwrap_or_default();
-                let member = words
+                let Some(member) = line
+                    .split_whitespace()
                     .next()
                     .and_then(|word| word.parse::<i32>().ok())
-                    .filter(|raw| *raw > 0 && *raw as u32 != child.id());
-                if sid == session {
-                    if let Some(member) = member.and_then(rustix::process::Pid::from_raw) {
-                        let _ = rustix::process::kill_process(member, shot);
-                    }
+                    .filter(|raw| *raw > 0 && *raw as u32 != child.id())
+                else {
+                    continue;
+                };
+                if unsafe { libc::getsid(member) } != session {
+                    continue;
+                }
+                if let Some(member) = rustix::process::Pid::from_raw(member) {
+                    let _ = rustix::process::kill_process(member, shot);
                 }
             }
         }
