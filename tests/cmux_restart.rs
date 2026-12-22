@@ -1571,7 +1571,6 @@ fn the_end_of_a_test_ends_the_whole_session_of_its_shell() {
         text.lines()
             .filter(|line| {
                 let pid = line
-                    .trim_start()
                     .split_whitespace()
                     .next()
                     .and_then(|digits| digits.parse::<i32>().ok())
