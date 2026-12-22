@@ -12,6 +12,9 @@ modified, isolated copy of cmux 0.65.2, not with the untouched app.
 
 ### Fixed
 
+- The agent skill now requires live Herdr and cmux context before any plugin
+  command. Ordinary Herdr work no longer selects the integration merely because
+  it mentions panes, agents, delegation or parallel work.
 - `watch` receives Herdr events again. Herdr 0.8 and 0.9 refused the old
   subscription list, and the plugin quietly fell back to a resync every 15
   seconds. It now also follows agent status, new panes and lost events.
@@ -53,6 +56,8 @@ modified, isolated copy of cmux 0.65.2, not with the untouched app.
   shows `delivery uncertain`.
 - The viewer sends every key at once instead of a line at a time, and Enter
   arrives as Enter. Pasted emoji stay intact.
+- The viewer drops what was typed when Herdr gave no answer for 2 seconds or longer,
+  and says so. Over a frozen connection such keys ran when it came back.
 - On macOS the viewer shows new output without waiting for a key press.
 - The terminal gets its normal mode back after Ctrl-C or an error, and keys typed
   for a pane that is gone do not reach your shell.
@@ -99,6 +104,13 @@ modified, isolated copy of cmux 0.65.2, not with the untouched app.
 
 ### Added
 
+- `watch` also takes a divider that you move in cmux over to Herdr, so split sizes stay
+  the same on both sides. `--no-cmux-ratios` turns that off. cmux has no event for a
+  drag, so Herdr follows with the next look, mostly within 1 to 4 seconds. `doctor` has
+  a `dividers` line. A drag in Herdr ends where the mouse ends, also when cmux answers
+  slowly: a resize never puts back a position the drag has already left behind, and a
+  write whose answer never came is looked up before it is sent again, so a lost answer
+  never moves a divider twice. Smaller than one percent is no change.
 - After a restart of cmux, `watch`, `mirror` and `restore` start the viewers again in
   the tabs they had, from any tab of the same workspace. They replace only a shell that
   waits at an empty prompt. A tab with anything else in it is left alone and reported,
@@ -115,6 +127,14 @@ modified, isolated copy of cmux 0.65.2, not with the untouched app.
   and the last refresh.
 - `release-agent --source` and `--agent`.
 - `--socket PATH` works with every command.
+- `machines` lists this computer and the machines saved in Herdr, with their state
+  and workspaces. `--machine NAME` sends a command to one of them over ssh.
+- `machines open` shows a machine as a group of cmux workspaces, one for each Herdr
+  workspace, with the focused pane in it. `machines watch` keeps the groups current and
+  shows an offline machine, `machines go` selects a workspace and `machines close`
+  removes what the plugin made. Losing the connection or the pane being shown does not
+  close the cmux workspace while the Herdr workspace remains. Needs cmux 0.64.23 or
+  newer; nothing of it happens without these commands.
 - `e2e/live.sh` checks the plugin against a real Herdr server of its own.
 
 ### Changed

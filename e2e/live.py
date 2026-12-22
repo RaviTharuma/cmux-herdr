@@ -281,10 +281,10 @@ class Check:
         self.viewers.append(viewer)
         return viewer
 
-    def stream(self):
+    def stream(self, name="event_stream"):
         output = self.plugin("doctor", "--json", HERDR_SOCKET_PATH=self.herdr.socket).stdout
         checks = json.loads(output[output.index("{\n"):])["checks"]
-        return next(check for check in checks if check["name"] == "event_stream")
+        return next(check for check in checks if check["name"] == name)
 
     # --- checks, in this order ---
     def refuses_unknown_session(self):
@@ -481,6 +481,98 @@ class Check:
         expect(result.returncode == 0 and name == "reviewer", "Herdr has %r: %s" % (name, result.stderr))
         return "agent.get returns the new name"
 
+    def reaches_a_machine(self):
+        """The second server stands for another computer. Only the ssh is a fake."""
+        there = self.home.file("ssh/devbox")
+        for path in (there + "/.local/bin", self.home.file("run"), self.home.file("state/herdr/client")):
+            os.makedirs(path, exist_ok=True)
+        shutil.copy(os.path.join(ROOT, "tests/fake_ssh.py"), self.home.file("bin/ssh"))
+        with open(there + "/.local/bin/herdr", "w") as script:
+            script.write('#!/bin/sh\nXDG_CONFIG_HOME=%s exec %s "$@"\n' % (self.home.file("config"), HERDR))
+        for path in (self.home.file("bin/ssh"), there + "/.local/bin/herdr"):
+            os.chmod(path, 0o755)
+        names = {"devbox": self.other.name, "empty": self.other.name + "-none"}
+        saved = [{"id": str(index) * 32, "label": label, "target": "devbox", "session": session, "enabled": True} for index, (label, session) in enumerate(names.items())]
+        with open(self.home.file("state/herdr/client/endpoints.json"), "w") as catalog:
+            json.dump({"version": 1, "ssh": saved}, catalog)
+        os.chmod(catalog.name, 0o600)
+        env = {"HERDR_SOCKET_PATH": self.herdr.socket, "FAKE_SSH_ROOT": self.home.file("ssh"), "XDG_RUNTIME_DIR": self.home.file("run")}
+
+        self.other.call("workspace.create", cwd="/tmp", label="over-there")
+        result = self.plugin("machines", "--json", **env)
+        rows = {row["name"]: row for row in json.loads(result.stdout)}
+        states = [(rows[name]["state"], rows[name]["workspaces"] is None) for name in names]
+        expect(states == [("online", False), ("server stopped", True)], "machines: %s" % rows)
+        labels = [row["label"] for row in rows["devbox"]["workspaces"]]
+        expect("over-there" in labels, "workspaces: %s" % labels)
+
+        count = lambda marker: [server.text(self.pane).count(marker) for server in (self.other, self.herdr)]
+        send = lambda marker: self.plugin("--machine", "devbox", "send", self.pane, "echo %s$((30+3))\r" % marker, **env)
+        sent = send("VIA-")
+        expect(sent.returncode == 0 and wait_for(lambda: count("VIA-33") == [1, 0]), "%s %s" % (count("VIA-33"), sent.stderr))
+        with open(there + "/mode", "w") as mode:
+            mode.write("offline")
+        refused = send("LOST-")
+        expect(refused.returncode == 1 and "offline" in refused.stderr, "offline: %s" % refused.stderr)
+        expect(count("LOST-") == [0, 0], "a refused text arrived: %s" % count("LOST-"))
+        left = [file for _, _, files in os.walk(self.home.file("run")) for file in files if file not in ("lock", "failure")]
+        expect(not left, "still there: %s" % left)
+        return "marker in pane %s of the machine only; offline: exit 1 and nothing sent" % self.pane
+
+    def machine_group(self):
+        """Title -> (status, command) of the workspaces in the group of the machine."""
+        cmux = self.cmux()
+        group = next((group for group in cmux["groups"] if group["name"] == "devbox"), None)
+        spaces = [space for space in cmux["extra"] if group and space["group"] == group["id"] and space["title"] != "devbox"]
+        commands = {space["title"]: next(iter(space["surfaces"].values()))["command"] for space in spaces}
+        return group and group["icon"], commands
+
+    def shows_a_machine_as_a_group(self):
+        """The same simulated ssh. Both servers have a pane with the id of this viewer."""
+        mode = self.home.file("ssh/devbox/mode")
+        env = {"HERDR_SOCKET_PATH": self.herdr.socket, "FAKE_SSH_ROOT": self.home.file("ssh"), "XDG_RUNTIME_DIR": self.home.file("run")}
+
+        def set_mode(name):
+            with open(mode + ".new", "w") as file:
+                file.write(name)
+            os.replace(mode + ".new", mode)
+
+        set_mode("online")
+        opened = self.plugin("machines", "open", "devbox", **env)
+        icon, before = self.machine_group()
+        expect(opened.returncode == 0 and icon == "server.rack" and {"live", "over-there"} <= set(before), "%s %s%s" % (before, opened.stdout, opened.stderr))
+        command = [self.home.file("bin/cmux-herdr"), "machines", "watch", "--interval", "1"]
+        with open(self.home.file("machines.log"), "w") as said:
+            watch = subprocess.Popen(command, env=self.home.env(**env), stdin=subprocess.DEVNULL, stdout=said, stderr=said)
+        viewer = Viewer(before["live"], self.home.env(FAKE_SSH_ROOT=self.home.file("ssh")))
+        self.viewers.append(viewer)
+        count = lambda marker: [server.text(self.pane).count(marker) for server in (self.other, self.herdr)]
+        try:
+            self.other.call("workspace.create", cwd="/tmp", label="later")
+            expect(wait_for(lambda: "later" in self.machine_group()[1]), "no new workspace: %s" % self.machine_group()[1])
+            viewer.type("echo GROUP-$((30+3))\r")
+            expect(wait_for(lambda: count("GROUP-33") == [1, 0]), "marker: %s" % count("GROUP-33"))
+            set_mode("frozen")
+            for _ in range(30):
+                viewer.type("echo BLIND-$((30+3))\r")
+                time.sleep(0.1)
+            expect(wait_for(lambda: self.machine_group()[0] == "wifi.slash", 2 * SOON), "the machine still looks online")
+            expect(set(before) <= set(self.machine_group()[1]), "workspaces are gone: %s" % self.machine_group()[1])
+            viewer.type("echo BLIND-$((30+3))\r")
+            set_mode("online")
+            expect(wait_for(lambda: self.machine_group()[0] == "server.rack", 4 * SOON), "the machine did not come back")
+            expect(wait_for(lambda: b"answers again" in viewer.shown, 2 * SOON), "the viewer did not come back")
+            time.sleep(1)
+            viewer.type("echo AGAIN-$((30+3))\r")
+            expect(wait_for(lambda: count("AGAIN-33") == [1, 0]), "after the outage: %s" % count("AGAIN-33"))
+            expect(count("BLIND") == [0, 0], "keys of the outage ran: %s" % count("BLIND"))
+        finally:
+            watch.terminate()
+            watch.wait(20)
+        closed = self.plugin("machines", "close", "devbox", **env)
+        expect(closed.returncode == 0 and self.machine_group() == (None, {}), "close: %s%s %s" % (closed.stdout, closed.stderr, self.machine_group()))
+        return "a new workspace appeared; group, workspaces and viewer outlived a frozen link; keys typed meanwhile never ran"
+
     def gives_terminal_back(self):
         mode = lambda: termios.tcgetattr(self.viewer.keyboard)[3] & (termios.ICANON | termios.ECHO)
         expect(mode() == 0, "the viewer did not take the keys")
@@ -490,6 +582,93 @@ class Check:
         if platform.system() != "Darwin":
             expect(mode() == termios.ICANON | termios.ECHO, "the terminal stayed in the mode of the viewer")
         return "Ctrl-C ended the viewer"
+
+    def drag_in_herdr(self, columns):
+        """Drag the divider in a window of Herdr, as a person does. Returns the steps."""
+        client = Viewer("%s --session %s" % (HERDR, self.herdr.name), self.herdr.env, b"\x1b[")
+        try:
+            layout = lambda: next(tab for tab in self.herdr.call("session.snapshot")["snapshot"]["layouts"] if tab["tab_id"] == self.tab)
+            # The window is 100 wide, the list of workspaces takes the rest.
+            expect(wait_for(lambda: layout()["area"]["width"] < 100), "Herdr did not take the size of its window")
+            time.sleep(1)
+            now = layout()
+            before = [(pane["rect"]["width"], pane["rect"]["height"]) for pane in now["panes"]]
+            x = 100 - now["area"]["width"] + now["panes"][0]["rect"]["width"] + 1
+            client.type("\x1b[<0;%d;15M" % x)
+            for step in range(1, abs(columns) + 1):
+                client.type("\x1b[<32;%d;15M" % (x + (step if columns > 0 else -step)))
+                time.sleep(0.03)
+            client.type("\x1b[<0;%d;15m" % (x + columns))
+            time.sleep(0.5)
+            after = [(pane["rect"]["width"], pane["rect"]["height"]) for pane in layout()["panes"]]
+            expect(len(before) == len(after) == 2 and before[0][0] + columns == after[0][0]
+                   and before[1][0] - columns == after[1][0]
+                   and all(old[1] == new[1] for old, new in zip(before, after)),
+                   "Herdr pane dimensions before and after drag: %s -> %s" % (before, after))
+        finally:
+            os.kill(client.pid, signal.SIGKILL)
+            os.waitpid(client.pid, 0)
+        return abs(columns), before, after
+
+    def count_layout_events(self, seconds):
+        """Herdr sends one for every write, also for an unchanged ratio. The last one is our own, as a proof."""
+        ratio = self.herdr.call("layout.export", tab_id=self.tab)["layout"]["root"]["ratio"]
+        frames, rest = [], b""
+        with socket.socket(socket.AF_UNIX) as stream:
+            stream.connect(self.herdr.socket)
+            stream.settimeout(0.5)
+            request = {"id": "e2e", "method": "events.subscribe", "params": {"subscriptions": [{"type": "layout.updated"}]}}
+            stream.sendall(json.dumps(request).encode() + b"\n")
+            time.sleep(seconds)
+            self.herdr.call("layout.set_split_ratio", tab_id=self.tab, path=[], ratio=ratio)
+            # One recv is not one frame and need not hold them all: read
+            # complete lines until the socket has been quiet for a moment,
+            # which means the echo of the own write is in.
+            quiet = time.monotonic() + 1
+            end = time.monotonic() + 6
+            while time.monotonic() < end:
+                try:
+                    chunk = stream.recv(1 << 16)
+                except socket.timeout:
+                    if time.monotonic() >= quiet:
+                        break
+                    continue
+                if not chunk:
+                    break
+                quiet = time.monotonic() + 1
+                lines = (rest + chunk).split(b"\n")
+                rest = lines.pop()
+                frames.extend(line for line in lines if line.strip())
+        events = sum(b'"layout_updated"' in frame for frame in frames)
+        expect(events, "Herdr did not report a write: %r" % frames[:2])
+        return events - 1
+
+    def moves_dividers_both_ways(self):
+        ratio = lambda: self.herdr.call("layout.export", tab_id=self.tab)["layout"]["root"]["ratio"]
+        split = lambda: self.cmux()["tree"]["split"]
+        resizes = lambda: sum(call.startswith("resize-pane") for call in self.cmux_calls())
+        before = resizes()
+        # As a drag does it: the divider is still moving when the watch looks.
+        for step in ("0.58", "0.62", "0.66", "0.7"):
+            self.ask_cmux("fake-drag", self.second, step)
+            time.sleep(0.7)
+        start = time.monotonic()
+        expect(wait_for(lambda: abs(ratio() - 0.7) < 0.001), "Herdr has %s, the watch said %s" % (ratio(), self.watch_said()[-500:]))
+        delay = time.monotonic() - start
+        time.sleep(2)
+        expect(resizes() == before, "the echo moved the cmux divider")
+        steps, dimensions_before, dimensions_after = self.drag_in_herdr(-20)
+        moved = ratio()
+        expect(moved < 0.6, "the drag did not move the Herdr divider: %s" % moved)
+        expect(wait_for(lambda: abs(split() - moved) < 0.002), "cmux has %s, Herdr %s" % (split(), moved))
+        time.sleep(2)
+        calls = resizes()
+        events = self.count_layout_events(10)
+        expect((events, resizes()) == (0, calls), "still writing: %d events, %d calls" % (events, resizes() - calls))
+        doctor = self.stream("dividers")
+        expect((doctor["state"], doctor.get("both_ways")) == ("both_ways", 1), "doctor: %s" % doctor)
+        expect(abs(split() - ratio()) < 0.002 and abs(ratio() - moved) < 0.001, "cmux has %s, Herdr %s" % (split(), ratio()))
+        return "cmux to Herdr after %.1f s; %d drag steps changed Herdr pane sizes %s -> %s; %d cmux call(s), same end; then 10 s without a write" % (delay, steps, dimensions_before, dimensions_after, calls - before)
 
     def start_shells(self):
         """A real shell for each of the two viewer tabs, as cmux starts them."""
@@ -550,11 +729,7 @@ class Check:
         return "the watch left a shell with an open heredoc alone and said so; restore in another tab brought the viewer back"
 
     def rereads_after_a_pause(self):
-        # Pause it while it waits, not while it still writes to cmux.
-        calls = -1
-        while calls != len(self.cmux_calls()):
-            calls = len(self.cmux_calls())
-            time.sleep(2)
+        time.sleep(2)
         self.watch.send_signal(signal.SIGSTOP)
         try:
             pane = self.herdr.call("pane.split", target_pane_id=self.pane, direction="down")["pane"]["pane_id"]
@@ -617,7 +792,10 @@ class Check:
         self.run("lost acknowledgement is not sent again", self.sends_a_lost_one_once)
         self.run("a link to the socket works", self.follows_a_link)
         self.run("agent rename reads back", self.renames_agent)
+        self.run("a saved machine is reached by name", self.reaches_a_machine)
+        self.run("a machine is a group that outlives its link", self.shows_a_machine_as_a_group)
         self.run("terminal mode comes back", self.gives_terminal_back)
+        self.run("dividers move both ways and come to rest", self.moves_dividers_both_ways)
         self.run("viewers return after a cmux restart", self.survives_cmux_restart)
         self.run("a typed line stays until restore", self.keeps_a_typed_line)
         self.run("paused watch reads everything again", self.rereads_after_a_pause)

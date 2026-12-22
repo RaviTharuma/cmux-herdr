@@ -11,7 +11,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustix::termios::{
     tcflush, tcgetattr, tcsetattr, InputModes, LocalModes, OptionalActions, QueueSelector,
@@ -48,6 +48,9 @@ const FIRST_RETRY: Duration = Duration::from_millis(250);
 const LAST_RETRY: Duration = Duration::from_secs(5);
 /// After a pause this long, the user has stopped the typing that went nowhere.
 const KEY_PAUSE: Duration = Duration::from_millis(300);
+/// What was typed after a longer time without an answer of Herdr was typed blind.
+const LATE_ANSWER: Duration = Duration::from_secs(2);
+const LATE_NOTICE: &str = "! Herdr answered late. What was typed meanwhile was not sent.\n";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MirrorError(pub String);
@@ -1124,21 +1127,57 @@ pub fn cmux_json_with<R: CmuxRunner>(
     }
     let output = runner.run(&with_json, workspace)?;
     if output.returncode == 0 {
-        return match parse_cmux_json(&output.stdout)
-            .map_err(|error| MirrorError(error.to_string()))?
-        {
-            Some(parsed) => Ok(parsed),
-            None => Ok(json!({"ok": true, "stdout": output.stdout.trim()})),
-        };
+        return read_reply(&output);
+    }
+    // Only a read may run again: it changes nothing, so a second one is safe.
+    // A mutation whose answer was lost may already have run — respawn-pane that
+    // timed out can still have started its viewer, and a second run would kill
+    // it. What changes cmux is tried once; the error says the outcome is unknown.
+    if !is_cmux_read(args) {
+        return Err(command_error(&with_json, &output));
     }
     let output = runner.run(args, workspace)?;
     if output.returncode != 0 {
         return Err(command_error(args, &output));
     }
+    read_reply(&output)
+}
+
+/// Run a command once. After a failure cmux may have carried it out all the same.
+pub(crate) fn cmux_json_once<R: CmuxRunner>(
+    runner: &mut R,
+    args: &[String],
+    workspace: Option<&str>,
+) -> Result<Value, MirrorError> {
+    let args = [args, &["--json".to_string()]].concat();
+    let output = runner.run(&args, workspace)?;
+    if output.returncode != 0 {
+        return Err(command_error(&args, &output));
+    }
+    read_reply(&output)
+}
+
+fn read_reply(output: &CmdOutput) -> Result<Value, MirrorError> {
     match parse_cmux_json(&output.stdout).map_err(|error| MirrorError(error.to_string()))? {
         Some(parsed) => Ok(parsed),
         None => Ok(json!({"ok": true, "stdout": output.stdout.trim()})),
     }
+}
+
+/// The command only reads cmux. Everything that creates, changes or closes
+/// something is a mutation whose repetition is not safe.
+fn is_cmux_read(args: &[String]) -> bool {
+    const READS: [&str; 7] = [
+        "tree",
+        "identify",
+        "list-panes",
+        "list-panels",
+        "capabilities",
+        "events",
+        "ping",
+    ];
+    // rpc is never a pure read here: close and group changes go through it.
+    args.iter().any(|arg| READS.contains(&arg.as_str())) && !args.iter().any(|arg| arg == "rpc")
 }
 
 pub fn cmux_json(args: &[String], workspace: Option<&str>) -> Result<Value, MirrorError> {
@@ -1313,7 +1352,7 @@ fn create_terminal_with<R: CmuxRunner>(
     }))
 }
 
-fn launch_surface_with<R: CmuxRunner>(
+pub(crate) fn launch_surface_with<R: CmuxRunner>(
     runner: &mut R,
     surface: &str,
     name: &str,
@@ -1450,17 +1489,20 @@ fn runs_viewer<R: CmuxRunner>(
         .is_some_and(|command| shows_pane(command, pane_id)))
 }
 
-/// Bring the divider in front of `surface` to `ratio`. False when cmux cannot
-/// place it yet or has another divider there, so that a later run tries again.
+/// Bring the divider in front of `surface` to `ratio` and note that in its `viewer`.
+/// False when cmux cannot place it yet or has another divider there, so that a later
+/// run tries again.
 fn set_split_ratio_with<R: CmuxRunner>(
     runner: &mut R,
+    viewer: &mut Value,
+    pane_id: &str,
     surface: &str,
     direction: &str,
     ratio: f64,
     workspace: Option<&str>,
 ) -> Result<bool, MirrorError> {
     // Herdr and cmux both stop a divider at these bounds.
-    let ratio = ratio.clamp(0.1, 0.9);
+    let mut target = ratio.clamp(0.1, 0.9);
     let read =
         |runner: &mut R, command: &str| cmux_json_with(runner, &with_both_ids(command), workspace);
     let listing = read(runner, "list-panes")?;
@@ -1471,16 +1513,47 @@ fn set_split_ratio_with<R: CmuxRunner>(
     else {
         return Ok(false);
     };
+    divider.recall_move(viewer);
     for _ in 0..3 {
-        let Some((points, args)) = divider.plan_move(ratio) else {
+        // The snapshot this projection runs on can be old by now. The live
+        // read is what keeps the write honest, so when it fails there is no
+        // target the write may use: a failed read is no answer and no change.
+        // False lets a later run try again.
+        let Some(newest) = live_ratio(viewer, pane_id) else {
+            return Ok(false);
+        };
+        target = newest.clamp(0.1, 0.9);
+        let Some((points, args)) = divider.plan_move(target) else {
             break;
         };
-        let reply = cmux_json_with(runner, &args, workspace)?;
-        if !divider.note_move(points, &reply) {
-            break;
+        let reply = cmux_json_once(runner, &args, workspace)?;
+        match divider.note_move(points, &reply) {
+            Some(true) => {}
+            Some(false) => break,
+            // cmux applies a resize before it answers, so a reply without a
+            // position is the answer that got lost, not a move that did not
+            // happen. Take the target as where the divider is: a relative
+            // resize is never sent again on a guess, because a second one
+            // moves it twice as far.
+            None => {
+                divider.note_unconfirmed(viewer, target);
+                return Ok(true);
+            }
         }
     }
+    divider.note_moved(viewer, target);
     Ok(true)
+}
+
+/// The ratio Herdr reports for the divider in front of `pane_id` right now,
+/// or `None` when it cannot be read. A failed or empty read is no answer, not a
+/// change.
+fn live_ratio(viewer: &Value, pane_id: &str) -> Option<f64> {
+    let tab_id = viewer["tab_id"].as_str()?;
+    let snapshot = crate::bridge::fetch_snapshot(&mut crate::bridge::herdr_api()).ok()?;
+    let tabs = layouts_by_tab_id(&snapshot.layouts);
+    let tab = tabs.get(tab_id)?;
+    crate::divider::split_before(tab, pane_id)?.ratio
 }
 
 /// Put the cmux tabs of the Herdr tabs in this order. A tab that a person moved
@@ -1583,7 +1656,7 @@ fn focus_surface_with<R: CmuxRunner>(
 
 /// Give a person their place back after a command started in `surface`, which
 /// cmux then focuses. `tab` is the tab that its pane showed before.
-fn restore_focus_with<R: CmuxRunner>(
+pub(crate) fn restore_focus_with<R: CmuxRunner>(
     runner: &mut R,
     surface: &str,
     focus_before: &HashSet<String>,
@@ -1958,10 +2031,18 @@ pub fn apply_mirror_plan_with<R: CmuxRunner>(
                         (action.surface_id.as_deref(), action.ratio)
                     {
                         let direction = &action.split_direction;
-                        if set_split_ratio_with(runner, surface, direction, ratio, workspace)? {
-                            mirrors
-                                .entry(action.pane_id.clone())
-                                .or_insert_with(|| json!({}))["split_ratio"] = json!(ratio);
+                        let viewer = mirrors
+                            .entry(action.pane_id.clone())
+                            .or_insert_with(|| json!({}));
+                        if set_split_ratio_with(
+                            runner,
+                            viewer,
+                            &action.pane_id,
+                            surface,
+                            direction,
+                            ratio,
+                            workspace,
+                        )? {
                             ratios.push(action.pane_id.clone());
                         }
                     }
@@ -2107,13 +2188,17 @@ pub fn apply_mirror_plan_with<R: CmuxRunner>(
                     if action.op == "create_split" {
                         if let (Some(surface), Some(ratio)) = (surface.as_deref(), action.ratio) {
                             let direction = &action.split_direction;
-                            match set_split_ratio_with(runner, surface, direction, ratio, workspace)
-                            {
-                                Ok(true) => {
-                                    mirrors.get_mut(&action.pane_id).unwrap()["split_ratio"] =
-                                        json!(ratio);
-                                    ratios.push(action.pane_id.clone());
-                                }
+                            let viewer = mirrors.get_mut(&action.pane_id).unwrap();
+                            match set_split_ratio_with(
+                                runner,
+                                viewer,
+                                &action.pane_id,
+                                surface,
+                                direction,
+                                ratio,
+                                workspace,
+                            ) {
+                                Ok(true) => ratios.push(action.pane_id.clone()),
                                 Ok(false) => {}
                                 Err(error) => {
                                     errors.push(format!("set_ratio {}: {error}", action.pane_id))
@@ -2198,7 +2283,10 @@ pub fn resolve_cmux_workspace(explicit: Option<&str>) -> Option<String> {
 }
 
 /// Every id of the surface that has the focus in cmux, as UUID and as ref.
-fn focused_surface_ids<R: CmuxRunner>(runner: &mut R, workspace: Option<&str>) -> HashSet<String> {
+pub(crate) fn focused_surface_ids<R: CmuxRunner>(
+    runner: &mut R,
+    workspace: Option<&str>,
+) -> HashSet<String> {
     let mut found = HashSet::new();
     for args in [vec!["--id-format", "both", "identify"], vec!["identify"]] {
         let args: Vec<String> = args.into_iter().map(str::to_string).collect();
@@ -3257,6 +3345,17 @@ fn discard_typed_bytes() -> io::Result<bool> {
     }
 }
 
+/// Note that an answer arrived just now. True when the one before it is so old that
+/// the screen showed nothing of what happened since. The time between the requests
+/// counts in the same 2 seconds: the computer can be too busy or asleep. The cutoff
+/// is exactly 2 seconds from the last answer — it must never grow with the polling
+/// interval, or keys typed blind would run long after what CHANGELOG promises.
+fn note_answer(heard: &mut Instant) -> bool {
+    let is_late = heard.elapsed() >= LATE_ANSWER;
+    *heard = Instant::now();
+    is_late
+}
+
 /// Look for the pane until Herdr gives an answer about it, and throw away every
 /// key meanwhile. The outer `None`: the terminal of the viewer is gone.
 fn wait_for_pane(
@@ -3298,6 +3397,47 @@ fn wait_for_pane(
     }
 }
 
+/// A workspace must not lose its last terminal if the viewer cannot start yet.
+pub(crate) fn wait_for_machine<T, M>(
+    mut connect: impl FnMut() -> Result<T, String>,
+    mut machine: impl FnMut() -> Result<Option<M>, String>,
+) -> Result<Option<T>, String> {
+    use std::io::IsTerminal;
+    let reads_keys = io::stdin().is_terminal();
+    let _mode = reads_keys
+        .then(KeyMode::enter)
+        .transpose()
+        .map_err(|error| error.to_string())?;
+    let mut last = None;
+    loop {
+        match connect() {
+            Ok(link) => return Ok(Some(link)),
+            Err(reason) if last.as_ref() != Some(&reason) => {
+                eprintln!("cmux-herdr: {reason} Typing is ignored. Trying again.");
+                last = Some(reason);
+            }
+            Err(_) => {}
+        }
+        // A viewer ends when its machine is gone — never when it is away, and
+        // never while the machine list itself cannot be read: a Herdr that
+        // does not answer proves nothing about the machine behind it.
+        match machine() {
+            Ok(Some(_)) | Ok(None) => {}
+            Err(_) => return Ok(None),
+        }
+        let until = Instant::now() + Duration::from_secs(1);
+        if !reads_keys {
+            std::thread::sleep(Duration::from_secs(1));
+            continue;
+        }
+        while Instant::now() < until {
+            if !read_typed_bytes(&mut Vec::new(), KEY_PAUSE).map_err(|error| error.to_string())? {
+                return Ok(None);
+            }
+        }
+    }
+}
+
 /// Show one pane and send it what the user types, until Herdr says that the pane
 /// is gone or the user leaves. A Herdr that does not answer is waited for.
 pub fn attach_pane_loop(
@@ -3328,8 +3468,10 @@ pub fn attach_pane_loop(
     if reads_keys && !discard_typed_bytes().map_err(failed)? {
         return Ok(0);
     }
+    let mut heard = Instant::now();
     let mut answer = view_pane(socket, pane_id, lines, ansi);
     loop {
+        let is_late = note_answer(&mut heard);
         if let Err(reason) = &answer {
             let ignored = if reads_keys {
                 " Typing is ignored."
@@ -3350,6 +3492,18 @@ pub fn attach_pane_loop(
             notice = "Herdr answers again.\n".to_string();
             last = None;
             answer = Ok(view);
+            heard = Instant::now();
+        } else if is_late && reads_keys {
+            typed.clear();
+            if !discard_typed_bytes().map_err(failed)? {
+                return Ok(0);
+            }
+            heard = Instant::now();
+            // An error of Herdr stays on the screen.
+            if !notice.starts_with('!') {
+                notice = LATE_NOTICE.to_string();
+                last = None;
+            }
         }
         let Ok(Some(view)) = answer else {
             if reads_keys {
@@ -3357,6 +3511,19 @@ pub fn attach_pane_loop(
                 let _ = tcflush(io::stdin(), QueueSelector::IFlush);
             }
             writeln!(stdout, "\ncmux-herdr: pane {pane_id} is gone").map_err(failed)?;
+            if env::var("CMUX_HERDR_KEEP_VIEWER").as_deref() == Ok("1") {
+                // cmux closes the workspace when its last terminal exits. Keep
+                // this terminal until machines watch can replace its viewer.
+                stdout.flush().map_err(failed)?;
+                if reads_keys {
+                    while read_typed_bytes(&mut Vec::new(), KEY_PAUSE).map_err(failed)? {}
+                } else {
+                    loop {
+                        std::thread::park();
+                    }
+                }
+                return Ok(0);
+            }
             return Ok(1);
         };
         if terminal_id.is_some() && terminal_id != view.terminal_id {
@@ -3383,13 +3550,20 @@ pub fn attach_pane_loop(
         if !text.is_empty() {
             // Herdr restarts faster than this loop turns, and gives the id of a
             // lost pane to another one.
-            match find_terminal(socket, pane_id) {
-                Ok(Some(found)) if found == terminal_id => {}
+            let found = find_terminal(socket, pane_id);
+            let is_late = note_answer(&mut heard);
+            match found {
+                Ok(Some(found)) if found == terminal_id && !is_late => {}
                 found => {
+                    if is_late {
+                        notice = LATE_NOTICE.to_string();
+                        last = None;
+                    }
                     typed.clear();
                     if found.is_ok() && !discard_typed_bytes().map_err(failed)? {
                         return Ok(0);
                     }
+                    heard = Instant::now();
                     answer = match found {
                         Err(reason) => Err(reason),
                         Ok(_) => view_pane(socket, pane_id, lines, ansi),
@@ -3397,15 +3571,18 @@ pub fn attach_pane_loop(
                     continue;
                 }
             }
-            let outcome = match send_pane_text(socket, pane_id, &text) {
-                Ok(()) => String::new(),
-                Err(error) => {
+            let sent = send_pane_text(socket, pane_id, &text);
+            let is_late = note_answer(&mut heard);
+            let outcome = match sent {
+                Ok(()) if !is_late => String::new(),
+                sent => {
                     // What was typed while Herdr did not answer was typed blind.
                     typed.clear();
                     if !discard_typed_bytes().map_err(failed)? {
                         return Ok(0);
                     }
-                    format!("! {error}\n")
+                    heard = Instant::now();
+                    sent.map_or_else(|error| format!("! {error}\n"), |()| LATE_NOTICE.to_string())
                 }
             };
             if outcome != notice {
@@ -3631,6 +3808,72 @@ mod tests {
         assert!(runner.calls.iter().all(|args| args
             .iter()
             .any(|arg| arg == "identify" || arg == "new-split")));
+    }
+
+    fn two_pane_listing() -> &'static str {
+        r#"{"workspace_id": "10000000-0000-4000-8000-000000000001", "workspace_ref": "workspace:1", "panes": [{"id": "20000000-0000-4000-8000-000000000001", "ref": "pane:1", "surface_ids": ["30000000-0000-4000-8000-000000000001"], "surface_refs": ["surface:1"], "pixel_frame": {"x": 0.0, "y": 0.0, "width": 600.0, "height": 800.0}}, {"id": "20000000-0000-4000-8000-000000000003", "ref": "pane:3", "surface_ids": ["30000000-0000-4000-8000-000000000003"], "surface_refs": ["surface:3"], "pixel_frame": {"x": 600.0, "y": 0.0, "width": 600.0, "height": 800.0}}], "container_frame": {"width": 1200.0, "height": 800.0}}"#
+    }
+
+    fn two_pane_tree() -> &'static str {
+        r#"{"windows": [{"id": "00000000-0000-4000-8000-000000000001", "ref": "window:1", "workspaces": [{"id": "10000000-0000-4000-8000-000000000001", "ref": "workspace:1", "title": "test", "selected": true, "layout": {"direction": "horizontal", "split": 0.5, "children": [{"pane": {"id": "20000000-0000-4000-8000-000000000001", "ref": "pane:1"}}, {"pane": {"id": "20000000-0000-4000-8000-000000000003", "ref": "pane:3"}}]}, "panes": [{"id": "20000000-0000-4000-8000-000000000001", "ref": "pane:1", "surfaces": [{"id": "30000000-0000-4000-8000-000000000001", "ref": "surface:1", "title": "host", "type": "terminal", "selected": true, "pane_id": "20000000-0000-4000-8000-000000000001", "pane_ref": "pane:1"}]}, {"id": "20000000-0000-4000-8000-000000000003", "ref": "pane:3", "surfaces": [{"id": "30000000-0000-4000-8000-000000000003", "ref": "surface:3", "title": "w1:t1", "type": "terminal", "selected": true, "pane_id": "20000000-0000-4000-8000-000000000003", "pane_ref": "pane:3"}]}]}]}]}"#
+    }
+
+    #[test]
+    fn a_move_inside_the_tolerance_is_not_planned() {
+        // 0.005 on 1,200 points is six of them and still inside the
+        // tolerance the design gives the divider: it is no change.
+        let listing: Value = serde_json::from_str(two_pane_listing()).unwrap();
+        let tree: Value = serde_json::from_str(two_pane_tree()).unwrap();
+        let divider =
+            crate::divider::find_divider(&tree, &listing, "surface:3").expect("a divider");
+        assert!(divider.plan_move(0.5).is_none());
+        assert!(divider.plan_move(0.505).is_none());
+        assert!(divider.plan_move(0.495).is_none());
+        assert!(divider.plan_move(0.52).is_some());
+    }
+
+    #[test]
+    fn a_failed_live_read_aborts_the_resize() {
+        // The projection starts with a ratio from before, and the live read
+        // cannot confirm it: a failed read is no answer and no change, so the
+        // resize must not run.
+        let socket = std::env::temp_dir().join("cmux-herdr-no-such-herdr.sock");
+        let _ = std::fs::remove_file(&socket);
+        std::env::set_var("HERDR_SOCKET_PATH", &socket);
+        let mut runner = FakeCmuxRunner::default();
+        runner
+            .replies
+            .push_back(Ok(command_output(0, two_pane_listing(), "")));
+        runner
+            .replies
+            .push_back(Ok(command_output(0, two_pane_tree(), "")));
+        // What a resize would be answered with, so the write can run its
+        // course and the assertion catches it.
+        runner.replies.push_back(Ok(command_output(
+            0,
+            r#"{"old_divider_position": 0.5, "new_divider_position": 0.7}"#,
+            "",
+        )));
+        let mut viewer = json!({"tab_id": "w1:t1"});
+        let written = set_split_ratio_with(
+            &mut runner,
+            &mut viewer,
+            "p2",
+            "surface:3",
+            "right",
+            0.7,
+            Some("workspace:1"),
+        );
+        assert_eq!(written.ok(), Some(false));
+        assert!(
+            runner
+                .calls
+                .iter()
+                .all(|args| !args.iter().any(|arg| arg == "resize-pane")),
+            "a resize ran on a failed read: {:?}",
+            runner.calls
+        );
+        std::env::remove_var("HERDR_SOCKET_PATH");
     }
 
     // Swift CLI 829c6a: reject aliases/flags absent from actual dispatch.

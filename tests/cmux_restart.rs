@@ -7,7 +7,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustix::fs::{flock, FlockOperation};
 use rustix::process::{kill_process, Pid, Signal};
@@ -211,7 +211,10 @@ impl Run {
         self.change_cmux(|cmux| {
             let found = cmux["uuids"].as_object().unwrap().iter();
             let surface = found.clone().find(|(_, id)| *id == uuid).unwrap().0.clone();
-            cmux["surfaces"][surface]["shell"] = json!(shell.child.id());
+            cmux["surfaces"][surface.as_str()]["shell"] = json!(shell.child.id());
+            // As the real cmux does after its shell integration answers: the
+            // terminal of the tab, for `debug.terminals`.
+            cmux["surfaces"][surface.as_str()]["tty"] = json!(tty_of(shell.child.id()));
         });
     }
 
@@ -361,6 +364,15 @@ impl Drop for Watch {
     fn drop(&mut self) {
         kill_whole_tree(&mut self.child);
     }
+}
+
+/// The terminal a process is at, as `ps` and cmux name it: `pts/4`, not `/dev/pts/4`.
+fn tty_of(pid: u32) -> String {
+    let output = Command::new("ps")
+        .args(["-o", "tty=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
 fn read_report(command: &mut Command) -> Value {
@@ -774,13 +786,42 @@ fn a_pause_of_the_process_leads_to_one_full_resync() {
     let streams = run.herdr.requests("events.subscribe").len();
     watch.signal(Signal::CONT);
     assert!(
-        wait_until(Duration::from_secs(5), || run.shown() == ["p1", "p2"]),
+        wait_until(SOON, || run.shown() == ["p1", "p2"]),
         "{}",
         watch.log()
     );
     std::thread::sleep(Duration::from_secs(3));
     assert_eq!(watch.log().matches("slept").count(), 1, "{}", watch.log());
     assert_eq!(run.herdr.requests("events.subscribe").len(), streams + 1);
+}
+
+#[test]
+fn a_pause_in_the_middle_of_a_look_at_cmux_is_noticed_too() {
+    let run = Run::start(&["p1"]);
+    let watch = run.watch("host", &[]);
+    assert!(wait_until(SOON, || run.shown() == ["p1"]
+        && run.herdr.subscriber_count() >= 1));
+    let looks = || {
+        let calls = run.calls("host");
+        calls.iter().filter(|call| call.contains("tree")).count()
+    };
+    for panes in [&["p1", "p2"][..], &["p1", "p2", "p3"]] {
+        let is_seen = || watch.log().matches("slept").count() == panes.len() - 1;
+        // The watch looks for moved dividers, and now waits for the answer of cmux.
+        std::thread::sleep(Duration::from_secs(3));
+        let (before, limit) = (looks(), Instant::now() + SOON);
+        while looks() == before {
+            assert!(Instant::now() < limit, "{}", watch.log());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        watch.signal(Signal::STOP);
+        run.herdr.set_snapshot(snapshot(panes));
+        std::thread::sleep(Duration::from_secs(8));
+        watch.signal(Signal::CONT);
+        assert!(wait_until(SOON, || run.shown() == panes), "{}", watch.log());
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(is_seen(), "{}", watch.log());
+    }
 }
 
 #[test]
@@ -925,6 +966,34 @@ fn only_looks_at_a_program_count_towards_giving_up() {
     std::thread::sleep(Duration::from_millis(500));
     let report = run.mirror(&[]);
     assert_eq!(run.shown(), ["p1"], "{report}");
+}
+
+/// A computer full of other people's shells — a shared host, a busy builder —
+/// must not slow the scan for the one shell of a tab down so much that the
+/// restore never lands: the answer to `restore` comes while the person waits.
+#[test]
+fn restore_is_not_held_up_by_shells_that_belong_to_nobody() {
+    // Idle shells at prompts, none of them in a cmux tab. A scan that asks cmux
+    // about every one of them never finishes while the person waits.
+    let crowd: Vec<Shell> = (0..30).map(|_| Shell::start()).collect();
+    let run = Run::start(&["p1"]);
+    let _shell = give_tab_up(&run);
+    let watch = run.watch("host", &[]);
+    let names_tab = || watch.log().contains("the tab of p1");
+    assert!(wait_until(SOON, names_tab), "{}", watch.log());
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(run.viewers().is_empty());
+
+    // Every question to cmux costs what a slow answer costs on a loaded host.
+    // Who asks once per foreign shell never comes back inside the wait.
+    run.change_cmux(|cmux| cmux["sleep"] = json!({"rpc": 0.4}));
+
+    let output = run.try_plugin("host", &["restore"]);
+    let told = describe(&output);
+    assert!(output.status.success(), "{told}");
+    let is_shown = || run.shown() == ["p1"];
+    assert!(wait_until(SOON, is_shown), "{told}{}", watch.log());
+    drop(crowd);
 }
 
 #[test]

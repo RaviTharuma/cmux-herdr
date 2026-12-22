@@ -31,9 +31,7 @@ It does not transfer Herdr TTY ownership into Ghostty or implement cmux's
 builtin native tmux integration. Making cmux the native UI of Herdr is a
 roadmap, not a capability shipped by this plugin.
 
-The current source version is **v0.8.0**. This is a plugin for `cmux.app`, not
-a patch to it. The plugin manager downloads a checksum-verified Rust binary;
-users need neither Python nor a Rust toolchain.
+The current published runtime is **v0.8.1**, built from the release/0.8.x maintenance branch. The main branch also contains unreleased reconnect and restore changes. The plugin manager downloads a checksum-verified Rust binary from the published tag. Users need neither Python nor a Rust toolchain. See the [release notes](https://github.com/RaviTharuma/cmux-herdr/releases/tag/v0.8.1) for the published changes.
 
 ## Install
 
@@ -43,7 +41,7 @@ Native Herdr chrome is roadmap work. The upstream proposals
 [#10045](https://github.com/manaflow-ai/cmux/pull/10045) were closed without a
 merge on 2026-09-24. Native Herdr chrome is not present in the
 audited cmux commit `829c6af45478ef5c2196801824c35f5cb4dc5d69`.
-Native Sidebar issue #75 remains **blocked**, not fixed by v0.8.0.
+Native Sidebar issue #75 remains **blocked**.
 This plugin does not copy a custom `herdr` sidebar into `~/.config/cmux/sidebars/`.
 
 ```bash
@@ -100,8 +98,10 @@ not additional features shipped by the plugin.
 | **Live watch and mirror** | Shipped plugin path | Userspace tab/split, layout, focus, order and prune projection; not builtin ssh-tmux output streaming or native TTY takeover. |
 | **Return after a Herdr stop, crash or hang** | Plugin path, unreleased | Viewers and `watch` wait and go on; keys typed meanwhile are dropped. Programs in the panes do not survive a Herdr restart. |
 | **Return after a cmux restart** | Plugin path, unreleased | cmux brings back its tabs; the plugin starts its viewers again in them, only where an idle shell is. Needs a `watch` outside cmux, or one run of `watch`, `mirror` or `restore` after the start. Not native session restore. |
+| **Split sizes in both directions** | Plugin path, unreleased | `watch` carries a divider move over to the other side. From cmux it looks every 1 to 5 seconds, since cmux reports no drag. Not a native divider link. |
 | **Status pills** | Shipped plugin path | Agent status chips and session progress on the containing cmux workspace. |
 | **CLI and agent skill** | Shipped plugin path | Topology, control, external viewers and the allowlisted Herdr socket API; never `server.stop`. |
+| **Other machines** | Plugin path, unreleased | `machines` and `--machine NAME` over your own `ssh`. `machines open` shows a machine as a cmux workspace group with one external viewer per Herdr workspace. Needs cmux 0.64.23 or newer. |
 | **Writer coordination** | Shipped protocol | Instance-owned leases and recognition of native ownership records; a record does not prove a native controller exists. |
 | **Native Herdr attach / window mirror** | Planned, not shipped | Requires upstream AppKit/Bonsplit/Ghostty integration; plugin lifecycle models are not native attachment. |
 | **Integrated multi-workspace native sidebars** | Planned, blocked | Native Sidebar issue #75 remains blocked. The plugin sidebar TUI and experimental custom sidebars are not this integration. |
@@ -133,6 +133,52 @@ cmux-herdr --socket /path/to/herdr.sock send w1:p1 "hello"
 read use Herdr's default session, and commands that change something stop with an
 error. They do not guess a server.
 
+### Other machines
+
+Save a machine in Herdr once (`herdr machine add user@host --remote-session NAME`).
+Then:
+
+```bash
+cmux-herdr machines                          # state and workspaces of each one
+cmux-herdr --machine devbox tree
+cmux-herdr --machine devbox send w1:p1 "hello"
+```
+
+`machines` asks all of them at the same time and says `online`, `offline`,
+`sign-in needed`, `server stopped` or `turned off`. One that does not answer is
+listed as such after about 10 seconds. `--machine` takes the name or the id. An
+unknown, ambiguous or unreachable machine is an error; the command never goes to
+another server instead.
+
+The plugin reads Herdr's list and never writes it. It starts one `ssh` per machine
+that never asks for a password, so sign in once with `ssh` or
+`herdr machine reconnect NAME` first. `watch --machine` connects again after a
+lost link; its viewers work as long as it runs. `mirror`, `attach`, `restore` and
+`rail` do not take `--machine`, because the link ends with the command.
+
+Machines can also be groups in the cmux sidebar. Run this in a cmux terminal:
+
+```bash
+cmux-herdr machines open devbox        # or --all, which includes "This Mac"
+cmux-herdr machines watch              # keeps the open groups current until Ctrl-C
+cmux-herdr machines go devbox api      # select a workspace
+cmux-herdr machines close devbox       # or --all
+```
+
+A group has one cmux workspace for each Herdr workspace. It shows the pane that had the
+focus in Herdr when it was opened, not the splits. `machines watch` adds new workspaces,
+follows renames, removes closed ones and shows the agent status. When a machine is away,
+its group gets another icon and its workspaces say `offline`, `sign-in needed` or
+`server stopped`. Nothing closes, the viewers connect again by themselves, and what you
+type meanwhile is dropped. If the pane being shown closes but its Herdr workspace
+remains open, watch switches the viewer to a remaining pane without closing the cmux
+workspace. A viewer waits for its original machine profile and session, even if the
+machine list is temporarily unavailable when it starts.
+
+`machines close` removes only what the plugin made. Workspaces that you closed, renamed
+or added stay as you left them; `machines open` brings a closed one back. Nothing of
+this starts by itself and plain `watch` does not touch it.
+
 
 ## Sidebar philosophy (cmux-native)
 
@@ -154,13 +200,15 @@ error. They do not guess a server.
 |---|---|
 | `doctor` | Diagnose plugin install, host fingerprint, LaunchAgent |
 | `status` | Show nested cmux + Herdr context |
+| `machines` | This computer and the machines saved in Herdr, with state and workspaces |
+| `machines open` / `watch` / `go` / `close` | Machines as workspace groups in cmux |
 | `tree` / `agents` | Inner topology, compact agent list (`agents --rail` → right-rail JSON) |
 | `rail` | Project deduped agents into cmux right-rail JSON + `rail-<fp>.json` |
 | `watch` | Live pills + real cmux tabs/panes (`--pills-only` skips projection) |
 | `sync` | One-shot status pills |
 | `mirror` | Project Herdr tabs/panes into cmux tabs/splits (`--all`, `--prune`, `--dry-run`) |
 | `attach-pane` | Follow one Herdr pane in this terminal |
-| `attach` / `detach` / `restore` | Live apply host; detach leaves Herdr running; restore never replays a stale tree. `restore` also brings the recorded viewers back into their cmux tabs |
+| `attach` / `detach` / `restore` | Live apply host; detach leaves Herdr running; restore never replays a stale tree. `restore` also brings the recorded viewers back into their cmux tabs (unreleased) |
 | `associations` | Read the pane → status-key cache |
 | `lock-title` / `unlock-title` | Pin a pill display name |
 | `lease` | Inspect the plugin ↔ native writer lease |
@@ -308,7 +356,7 @@ are not release guarantees.
 |---|---|
 | Tab | cmux tab (first pane is the tab root); order follows Herdr |
 | Extra panes | cmux splits from the layout tree (`horizontal` → right, `vertical` → down) |
-| Split ratios | `cmux resize-pane` to the ratio Herdr reports |
+| Split ratios | `cmux resize-pane` to the ratio Herdr reports; `watch` also takes a divider that you move in cmux back to Herdr ([limits](#divider-sizes)) |
 | Focused pane | matching cmux surface |
 | Pane contents | `cmux-herdr attach-pane` follower (`herdr pane read` + `pane send-text`) |
 
@@ -317,7 +365,32 @@ does not confirm a key or a paste, the viewer shows `delivery uncertain` and doe
 not send it again. The viewer does not resize the Herdr pane: long lines wrap when
 the cmux surface is narrower.
 
-### When Herdr goes away
+### Divider sizes (unreleased)
+
+While `watch` runs, a divider has the same place in Herdr and in cmux, whichever side you
+move it on. A drag in Herdr follows while it lasts. cmux tells nobody about a drag, so
+`watch` looks at its layout: every second while the workspace is selected, every 3 seconds
+after a quiet minute, and every 5 seconds while it is not. Herdr follows with the next look,
+which took 1 to 4 seconds in the checks. A divider that goes back to exactly where it was
+before Herdr moved it can take 10 seconds, because cmux also shows old positions for a while.
+
+- When both sides move the same divider, Herdr wins. After a restart of either side the
+  sizes of Herdr count too.
+- A divider goes from cmux to Herdr only when the same panes lie on both sides of it. When
+  several Herdr tabs have splits, cmux nests them into each other, and some dividers have
+  no partner. These still follow Herdr. `cmux-herdr doctor` says how many there are.
+- Both stop at 10% and 90%. cmux moves by whole points, so the two can differ by a
+  fraction of a percent. Less than one percent is no change at all: a drag that small
+  stays where it is, and an answer that never came is looked up before it is sent again,
+  so a lost answer never moves the divider twice.
+- It needs a cmux that reports its layout (0.64.23 or later) and a Herdr with
+  `layout.set_split_ratio` (0.8 or later). It pauses while a cmux Dock is open. `doctor` says so.
+- `watch --no-cmux-ratios` keeps the old behaviour: only from Herdr to cmux. `mirror` sets
+  the sizes once, from Herdr to cmux.
+- This was checked with Herdr 0.9.5 and a modified copy of cmux 0.65.2. On the cmux side a
+  command moved the dividers that sends no event either; nobody dragged with a real mouse.
+
+### When Herdr goes away (unreleased)
 
 `watch` and the viewers wait for Herdr and go on by themselves. They look again after
 a short pause that grows to 5 seconds. cmux tabs stay open meanwhile.
@@ -330,7 +403,7 @@ a short pause that grows to 5 seconds. cmux tabs stay open meanwhile.
 - When Herdr lists no pane at all, a viewer waits, because a Herdr that lost its session
   looks the same. `watch` closes the tab when a later look finds Herdr still empty.
 
-### When cmux restarts
+### When cmux restarts (unreleased)
 
 cmux brings its tabs back by itself, but as plain shells. `watch`, `mirror` and
 `restore` start each viewer again in the tab it had. They find it by its UUID, because
@@ -375,6 +448,7 @@ Reconcile is idempotent: each pane is keyed `herdr-mirror:<pane_id>`. A second
 ```bash
 cmux-herdr watch                  # product path: live tabs/splits + pills
 cmux-herdr watch --pills-only     # pills, no projection
+cmux-herdr watch --no-cmux-ratios # a divider moved in cmux does not move in Herdr
 cmux-herdr mirror                 # current $HERDR_TAB_ID only (safe one-shot)
 cmux-herdr mirror --all           # full Herdr session
 cmux-herdr mirror --tmux-parity
@@ -393,6 +467,8 @@ the live Herdr session — the same idea as attaching a second tmux client.
 ## Limitations
 
 - Extra viewers, not TTY takeover. `RemoteHerdrWindowMirror` is roadmap work, absent from the audited cmux source. Native Sidebar issue #75 remains blocked.
+- `--machine` needs a saved machine with a Unix Herdr. If your ssh configuration has a `LocalForward` for that host and its port is in use, the link does not start.
+- Machine groups: without `machines watch` the icons and pills keep the last state. New workspaces go to the end of the group; the order is not changed later. After a start of cmux without its session restore, run `machines open` again. Less than 2 seconds without an answer count as a slow connection, so keys typed meanwhile still arrive.
 - Nested shells can carry stale outer cmux IDs. The plugin re-resolves the live containing workspace before writing status.
 - Multi-parent hosts need a complete fingerprint (`CMUX_SURFACE_ID` + `HERDR_SOCKET_PATH`).
 - The plugin does not inject a fake `tmux` binary; see [shims/README.md](shims/README.md).

@@ -40,12 +40,18 @@ struct HerdrState {
     /// A pane that closed after `pane.list` and before `events.subscribe`.
     forgotten_pane: Option<String>,
     reply_delay: Duration,
+    /// Methods with a delay of their own.
+    slow_replies: HashMap<String, Duration>,
     /// Herdr 0.8.x answers an unreadable request with an empty id.
     empty_error_ids: bool,
     /// What `pane.read` returns.
     pane_text: String,
     /// Methods that Herdr carries out without an answer.
     lost_replies: HashSet<String>,
+    /// Methods that never reach Herdr: the connection drops before it can act.
+    dropped: HashSet<String>,
+    /// Requests that arrived while their method was dropped, for test counting.
+    dropped_requests: Vec<Value>,
     /// Methods that Herdr refuses, with code and message.
     refusals: HashMap<String, (String, String)>,
 }
@@ -68,9 +74,12 @@ impl FakeHerdr {
             subscription_error: None,
             forgotten_pane: None,
             reply_delay: Duration::ZERO,
+            slow_replies: HashMap::new(),
             empty_error_ids: false,
             pane_text: "watch frame".into(),
             lost_replies: HashSet::new(),
+            dropped: HashSet::new(),
+            dropped_requests: Vec::new(),
             refusals: HashMap::new(),
         }));
         let stop = Arc::new(AtomicBool::new(false));
@@ -124,6 +133,10 @@ impl FakeHerdr {
         self.state().reply_delay = delay;
     }
 
+    pub fn delay_reply(&self, method: &str, delay: Duration) {
+        self.state().slow_replies.insert(method.to_string(), delay);
+    }
+
     pub fn use_empty_error_ids(&self) {
         self.state().empty_error_ids = true;
     }
@@ -135,6 +148,16 @@ impl FakeHerdr {
     /// Carry `method` out, but close the connection instead of the answer.
     pub fn lose_replies(&self, method: &str) {
         self.state().lost_replies.insert(method.to_string());
+    }
+
+    /// Close the connection before `method` reaches Herdr: it never runs.
+    pub fn drop_requests(&self, method: &str) {
+        self.state().dropped.insert(method.to_string());
+    }
+
+    /// Let `method` reach Herdr again after `drop_requests`.
+    pub fn pass_requests(&self, method: &str) {
+        self.state().dropped.remove(method);
     }
 
     pub fn refuse(&self, method: &str, code: &str, message: &str) {
@@ -167,6 +190,16 @@ impl FakeHerdr {
             .collect()
     }
 
+    /// Requests that arrived but never reached Herdr, newest last.
+    pub fn dropped_requests(&self, method: &str) -> Vec<Value> {
+        self.state()
+            .dropped_requests
+            .iter()
+            .filter(|request| request["method"] == method)
+            .map(|request| request["params"].clone())
+            .collect()
+    }
+
     /// Open event streams that the plugin still reads.
     pub fn subscriber_count(&self) -> usize {
         self.state().subscribers.len()
@@ -181,12 +214,27 @@ impl FakeHerdr {
             .unwrap_or_default()
     }
 
+    /// What a person does who drags a divider: the ratio changes and an event follows.
+    pub fn drag(&self, tab_id: &str, path: &[bool], ratio: f64) {
+        let layout = set_ratio(&mut self.state().snapshot, tab_id, path, ratio).unwrap();
+        self.publish("layout.updated", json!({ "layout": layout }));
+    }
+
+    /// The ratio of this split, as a reader of the snapshot sees it.
+    pub fn ratio(&self, tab_id: &str, path: &[bool]) -> f64 {
+        let mut state = self.state();
+        let split = find_split(&mut state.snapshot, tab_id, path).unwrap();
+        split["ratio"].as_f64().unwrap()
+    }
+
     /// Send a global event. `kind` is the dotted subscription name.
     pub fn publish(&self, kind: &str, mut data: Value) -> usize {
         let wire_name = kind.replace('.', "_");
         data["type"] = json!(wire_name);
         let frame = json!({"event": wire_name, "data": data});
-        self.send(&frame, |subscriber| subscriber.kinds.contains(kind))
+        send(&mut self.state(), &frame, |subscriber| {
+            subscriber.kinds.contains(kind)
+        })
     }
 
     /// Send an agent status to the streams that asked for this pane.
@@ -195,25 +243,9 @@ impl FakeHerdr {
             "event": "pane.agent_status_changed",
             "data": {"agent": "pi", "agent_status": status, "pane_id": pane_id, "workspace_id": workspace_id}
         });
-        self.send(&frame, |subscriber| {
+        send(&mut self.state(), &frame, |subscriber| {
             subscriber.status_panes.contains(pane_id)
         })
-    }
-
-    fn send(&self, frame: &Value, wants: impl Fn(&Subscriber) -> bool) -> usize {
-        let mut sent = 0;
-        self.state().subscribers.retain_mut(|subscriber| {
-            if !wants(subscriber) {
-                return true;
-            }
-            // One write for each frame. A write for each piece of it fills the socket
-            // after a few events, and this thread then holds the lock for seconds.
-            let line = format!("{frame}\n");
-            let delivered = subscriber.stream.write_all(line.as_bytes()).is_ok();
-            sent += usize::from(delivered);
-            delivered
-        });
-        sent
     }
 
     /// Tell every stream that it fell behind, then close it.
@@ -237,6 +269,42 @@ impl Drop for FakeHerdr {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+fn send(state: &mut HerdrState, frame: &Value, wants: impl Fn(&Subscriber) -> bool) -> usize {
+    let mut sent = 0;
+    state.subscribers.retain_mut(|subscriber| {
+        if !wants(subscriber) {
+            return true;
+        }
+        // One write for each frame. A write for each piece of it fills the socket
+        // after a few events, and this thread then holds the lock for seconds.
+        let line = format!("{frame}\n");
+        let delivered = subscriber.stream.write_all(line.as_bytes()).is_ok();
+        sent += usize::from(delivered);
+        delivered
+    });
+    sent
+}
+
+fn find_split<'a>(snapshot: &'a mut Value, tab_id: &str, path: &[bool]) -> Option<&'a mut Value> {
+    let hops: String = path
+        .iter()
+        .map(|hop| if *hop { '1' } else { '0' })
+        .collect();
+    let suffix = format!("_{}", if hops.is_empty() { "root" } else { &hops });
+    let mut layouts = snapshot["layouts"].as_array_mut()?.iter_mut();
+    let layout = layouts.find(|layout| layout["tab_id"] == tab_id)?;
+    let mut splits = layout["splits"].as_array_mut()?.iter_mut();
+    splits.find(|split| split["id"].as_str().unwrap().ends_with(&suffix))
+}
+
+/// Move a divider like Herdr: bounded, kept as f32. Returns the new layout.
+fn set_ratio(snapshot: &mut Value, tab_id: &str, path: &[bool], ratio: f64) -> Option<Value> {
+    let ratio = f64::from(ratio.clamp(0.1, 0.9) as f32);
+    find_split(snapshot, tab_id, path)?["ratio"] = json!(ratio);
+    let mut layouts = snapshot["layouts"].as_array()?.iter();
+    layouts.find(|layout| layout["tab_id"] == tab_id).cloned()
 }
 
 /// Listen at `path`. The file appears there with its final mode: the plugin refuses a
@@ -298,13 +366,23 @@ fn answer_one_request(mut stream: UnixStream, state: &Mutex<HerdrState>) {
         return;
     }
     let request: Value = serde_json::from_str(&line).unwrap();
+    let method = request["method"].as_str().unwrap_or_default().to_string();
+    {
+        // The connection dies before Herdr can act: the write never happens.
+        let mut state = state.lock().unwrap();
+        if state.dropped.contains(&method) {
+            state.dropped_requests.push(request.clone());
+            return;
+        }
+    }
     let delay = {
         let mut state = state.lock().unwrap();
         state.requests.push(request.clone());
-        state.reply_delay
+        let method = request["method"].as_str().unwrap_or_default();
+        let own = state.slow_replies.get(method).copied();
+        own.unwrap_or(state.reply_delay)
     };
     thread::sleep(delay);
-    let method = request["method"].as_str().unwrap_or_default().to_string();
     let params = &request["params"];
     let mut state = state.lock().unwrap();
     let reply = match check_request(&method, params) {
@@ -314,6 +392,7 @@ fn answer_one_request(mut stream: UnixStream, state: &Mutex<HerdrState>) {
         )),
         Ok(()) => match state.refusals.get(&method) {
             Some(error) => Err(error.clone()),
+            None if method == "layout.set_split_ratio" => move_divider(params, &mut state),
             None => reply_to(&method, params, &state),
         },
     };
@@ -358,6 +437,24 @@ fn find_pane<'a>(state: &'a HerdrState, pane_id: &str) -> Option<&'a Value> {
         .as_array()?
         .iter()
         .find(|pane| pane["pane_id"] == pane_id)
+}
+
+/// Herdr sends the event also when the ratio stays the same.
+fn move_divider(params: &Value, state: &mut HerdrState) -> Reply {
+    let path: Vec<bool> = serde_json::from_value(params["path"].clone()).unwrap_or_default();
+    // Without a target it is the tab in front.
+    let target = [&params["tab_id"], &state.snapshot["layouts"][0]["tab_id"]];
+    let tab_id = target.iter().find_map(|id| id.as_str()).unwrap_or_default();
+    let tab_id = tab_id.to_string();
+    let ratio = params["ratio"].as_f64().unwrap();
+    let layout = set_ratio(&mut state.snapshot, &tab_id, &path, ratio)
+        .ok_or_else(|| ("split_not_found".to_string(), "split not found".to_string()))?;
+    let data = json!({"type": "layout_updated", "layout": layout});
+    let frame = json!({"event": "layout_updated", "data": data});
+    send(state, &frame, |subscriber| {
+        subscriber.kinds.contains("layout.updated")
+    });
+    Ok(json!({"type": "layout_split_ratio_set", "layout": layout}))
 }
 
 fn reply_to(method: &str, params: &Value, state: &HerdrState) -> Reply {
@@ -656,4 +753,111 @@ pub fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> boo
         thread::sleep(Duration::from_millis(10));
     }
     condition()
+}
+
+/// The cmux split tree with Herdr pane ids as leaves and tabs joined by "+":
+/// "V0.30(H0.50(a,b+d),c)".
+pub fn describe(cmux: &Value, node: &Value) -> String {
+    if let Some(pane) = node.as_str() {
+        let surfaces = cmux["panes"][pane]["surfaces"].as_array().unwrap();
+        let shown: Vec<String> = surfaces
+            .iter()
+            .filter_map(|surface| viewer(&cmux["surfaces"][surface.as_str()?]))
+            .collect();
+        return shown.join("+");
+    }
+    format!(
+        "{}{:.2}({},{})",
+        if node["direction"] == "horizontal" {
+            "H"
+        } else {
+            "V"
+        },
+        node["split"].as_f64().unwrap(),
+        describe(cmux, &node["children"][0]),
+        describe(cmux, &node["children"][1])
+    )
+}
+
+/// The Herdr pane whose viewer runs in this cmux surface.
+pub fn viewer(surface: &Value) -> Option<String> {
+    let command = surface["command"].as_str()?;
+    command.split('\'').rev().nth(1).map(str::to_string)
+}
+
+/// One tab as Herdr 0.9.5 reports it. `tree` is a pane id or
+/// `[direction, ratio, first, second]`.
+fn tab_layout(tab_id: &str, tree: &Value) -> Value {
+    fn visit(
+        node: &Value,
+        path: &str,
+        area: [f64; 4],
+        panes: &mut Vec<Value>,
+        splits: &mut Vec<Value>,
+    ) {
+        let rect = json!({"x": area[0].round() as i64, "y": area[1].round() as i64,
+            "width": area[2].round() as i64, "height": area[3].round() as i64});
+        if let Some(pane_id) = node.as_str() {
+            panes.push(json!({"pane_id": pane_id, "focused": panes.is_empty(), "rect": rect}));
+            return;
+        }
+        let ratio = node[1].as_f64().unwrap();
+        // Herdr keeps ratios as f32 and reports them as f64.
+        let id = format!(
+            "split_{}_{}",
+            splits.len(),
+            if path.is_empty() { "root" } else { path }
+        );
+        splits.push(
+            json!({"id": id, "direction": node[0], "ratio": f64::from(ratio as f32), "rect": rect}),
+        );
+        let [x, y, width, height] = area;
+        let (first, second) = if node[0] == "right" {
+            let cut = (width * ratio).round();
+            ([x, y, cut, height], [x + cut, y, width - cut, height])
+        } else {
+            let cut = (height * ratio).round();
+            ([x, y, width, cut], [x, y + cut, width, height - cut])
+        };
+        visit(&node[2], &format!("{path}0"), first, panes, splits);
+        visit(&node[3], &format!("{path}1"), second, panes, splits);
+    }
+    let (mut panes, mut splits) = (Vec::new(), Vec::new());
+    visit(tree, "", [0.0, 0.0, 120.0, 40.0], &mut panes, &mut splits);
+    json!({"workspace_id": "w1", "tab_id": tab_id, "zoomed": false, "focused_pane_id": panes[0]["pane_id"],
+        "area": {"x": 0, "y": 0, "width": 120, "height": 40}, "panes": panes, "splits": splits})
+}
+
+/// A Herdr 0.9.5 snapshot with one workspace and the given tabs in this order.
+pub fn snapshot(tabs: &[(&str, Value)]) -> Value {
+    let layouts: Vec<Value> = tabs.iter().map(|(id, tree)| tab_layout(id, tree)).collect();
+    let panes: Vec<Value> = layouts
+        .iter()
+        .flat_map(|layout| {
+            // The pane list is not in layout order: it follows creation.
+            let mut ids: Vec<&Value> = layout["panes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| &p["pane_id"])
+                .collect();
+            ids.sort_by_key(|id| id.to_string());
+            ids.into_iter()
+                .map(|id| {
+                    json!({"pane_id": id, "tab_id": layout["tab_id"], "workspace_id": "w1",
+                "focused": id == &layouts[0]["focused_pane_id"], "agent_status": "unknown"})
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let tab_rows: Vec<Value> = tabs.iter().map(|(id, _)| {
+        // Herdr numbers a tab when it creates it and keeps the number on a move.
+        let number: i64 = id.rsplit('t').next().unwrap().parse().unwrap();
+        json!({"tab_id": id, "workspace_id": "w1", "number": number, "label": id, "pane_count": 1})
+    }).collect();
+    json!({
+        "version": "0.9.5", "protocol": 22,
+        "workspaces": [{"workspace_id": "w1", "number": 1, "label": "work", "focused": true, "tab_count": tabs.len()}],
+        "tabs": tab_rows, "panes": panes, "layouts": layouts
+    })
 }

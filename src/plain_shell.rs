@@ -18,6 +18,12 @@ use crate::mirror::{parse_cmux_json, CmuxRunner, MirrorError};
 
 /// While it starts, a shell may itself ask the terminal something.
 const START_SECONDS: i64 = 10;
+
+/// The longest one look at the shells of a computer may take. One question to
+/// cmux is one call, so on a loaded host not every shell is asked; what stays
+/// unproven is unknown, and the next turn asks again.
+const SCAN_BUDGET: Duration = Duration::from_secs(4);
+
 /// How the prompts of common shells end.
 const PROMPT_ENDS: [char; 8] = ['$', '%', '#', '>', '❯', '➜', 'λ', '»'];
 
@@ -98,8 +104,13 @@ impl ShellFinder {
             Refusal::new(format!("cmux does not say what runs there ({error})"))
         };
         let listing = call_cmux(runner, "debug.terminals", json!({})).map_err(unknown)?;
-        let mut rows = listing["terminals"].as_array().into_iter().flatten();
+        let rows: Vec<&Value> = listing["terminals"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .collect();
         let row = rows
+            .iter()
             .find(|row| is_same(&row["surface_id"], surface))
             .ok_or_else(|| Refusal::new("cmux does not list its terminal"))?;
         if row["runtime_surface_ready"] == json!(false) {
@@ -112,8 +123,36 @@ impl ShellFinder {
             .collect();
         // Often right, but it can be from before the restart: only a first guess.
         let terminal = row["tty"].as_str().unwrap_or_default();
-        shells.sort_by_key(|shell| !shell.is_at(terminal));
+        // Only a shell at the live terminal of this tab can ever resolve to it —
+        // cmux compares kernel terminals — but after a restart the tty that cmux
+        // lists can be the one from before it, so every shell at a prompt is a
+        // candidate. Asking cmux about one shell is one call, and on a computer
+        // full of foreign shells one call per shell runs a `restore` out of
+        // time. The likely few come first: this terminal, then the terminals of
+        // the other tabs, then the rest with the youngest first — a shell that
+        // cmux started in a restored tab is young. What the budget leaves
+        // unasked only delays the answer: the next turn asks again.
+        let known_terminals: Vec<&str> =
+            rows.iter().filter_map(|row| row["tty"].as_str()).collect();
+        let rank = |shell: &Process| {
+            if shell.is_at(terminal) {
+                (0, 0)
+            } else if known_terminals.iter().any(|known| shell.is_at(known)) {
+                (1, shell.age)
+            } else {
+                (2, shell.age)
+            }
+        };
+        shells.sort_by_key(|shell| rank(shell));
+        let budget = std::time::Instant::now() + SCAN_BUDGET;
         for shell in shells {
+            // The budget is for the crowd of foreign shells. A shell on this
+            // terminal or on a tty of another tab is always asked, however full
+            // the computer is: it is the few that cmux can know, and only they
+            // can resolve to this tab while its own tty is up to date.
+            if rank(shell).0 == 2 && std::time::Instant::now() >= budget {
+                break;
+            }
             let owner = self.find_tab(runner, shell.pid).map_err(unknown)?;
             if owner.is_some_and(|owner| owner.eq_ignore_ascii_case(surface)) {
                 if keeps_typed && shell.has_read_keys() {
@@ -130,6 +169,11 @@ impl ShellFinder {
                 return Ok(());
             }
         }
+        // Whether the look ran out of time or every shell was asked: nothing
+        // proved the tab free, so no viewer takes it. A shell that only the
+        // budget hid sits on a terminal cmux does not list — the tty cmux shows
+        // is fresh within a turn after a restart — so the next turn that reads
+        // the fresh tty asks it first, long before the tab is given up.
         Err(Refusal {
             reason: "something else than an idle shell runs there".into(),
             is_program: true,
@@ -165,7 +209,7 @@ fn is_same(id: &Value, surface: &str) -> bool {
         .is_some_and(|id| id.eq_ignore_ascii_case(surface))
 }
 
-fn call_cmux<R: CmuxRunner>(
+pub(crate) fn call_cmux<R: CmuxRunner>(
     runner: &mut R,
     method: &str,
     params: Value,

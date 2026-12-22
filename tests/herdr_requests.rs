@@ -35,7 +35,7 @@ impl Plugin {
                     {"path": "/repo-feat", "branch": "feat", "open_workspace_id": "w3"},
                     {"path": "/repo-idle", "branch": "idle", "open_workspace_id": null}
                 ],
-                "layouts": []
+                "layouts": [{"tab_id": "w1:t1", "splits": [{"id": "split_0_root"}, {"id": "split_2_01"}]}]
             }),
         );
         // A command must not need the herdr CLI while the socket works.

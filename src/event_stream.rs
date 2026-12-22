@@ -42,6 +42,8 @@ pub struct EventStream {
     retry_delay: Duration,
     last_rejection: Option<(String, i64)>,
     last_refresh_ms: Option<i64>,
+    /// What `DividerSync` found last.
+    dividers: Value,
     record_path: Option<PathBuf>,
     is_hidden: bool,
     /// This process took over from the one that wrote the record.
@@ -62,6 +64,7 @@ impl EventStream {
             retry_delay: FIRST_RETRY,
             last_rejection: None,
             last_refresh_ms: None,
+            dividers: Value::Null,
             record_path,
             is_hidden: false,
             may_replace: false,
@@ -207,6 +210,14 @@ impl EventStream {
         self.write_record();
     }
 
+    /// Remember how the dividers are kept the same, for `doctor`.
+    pub fn note_dividers(&mut self, report: &Value) {
+        if self.dividers != *report {
+            self.dividers = report.clone();
+            self.write_record();
+        }
+    }
+
     fn note_rejection(&mut self, reason: String) {
         if self.last_rejection.as_ref().map(|(last, _)| last) != Some(&reason) {
             eprintln!("cmux-herdr watch: Herdr refused the event stream: {reason}");
@@ -253,6 +264,7 @@ impl EventStream {
             "last_rejection": self.last_rejection.as_ref().map(|(reason, _)| reason),
             "last_rejection_ms": self.last_rejection.as_ref().map(|(_, at)| at),
             "last_refresh_ms": self.last_refresh_ms,
+            "dividers": self.dividers,
         });
         // The record is a diagnostic. A full disk must not stop the mirror.
         let _ = atomic_write(path, &record);
@@ -274,15 +286,15 @@ impl Drop for EventStream {
     }
 }
 
-fn read_record(path: &Path) -> Option<Value> {
+pub(crate) fn read_record(path: &Path) -> Option<Value> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
-type SocketFile = (u64, u64, i64, i64);
+pub(crate) type SocketFile = (u64, u64, i64, i64);
 
 /// Which socket file lies at the path now. A new file can get the inode of the
 /// old one, so its time counts too.
-fn find_socket_file() -> Option<SocketFile> {
+pub(crate) fn find_socket_file() -> Option<SocketFile> {
     use std::os::unix::fs::MetadataExt;
     let file = std::fs::symlink_metadata(socket_path_from_env()?).ok()?;
     Some((file.dev(), file.ino(), file.mtime(), file.mtime_nsec()))

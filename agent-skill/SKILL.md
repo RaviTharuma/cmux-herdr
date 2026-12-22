@@ -1,23 +1,29 @@
 ---
 name: cmux-herdr
-description: cmux-herdr plugin — navigate dual hierarchy when Herdr runs nested inside cmux. Use herdr for inner tabs/panes/agents, cmux for outer window/workspace/surface, and cmux-herdr to sync pills and mirror tabs.
+description: "Use the cmux-herdr integration only when the current process is inside Herdr nested in cmux. Requires HERDR_ENV=1, HERDR_SOCKET_PATH, and CMUX_SOCKET_PATH. Do not use merely because a task mentions Herdr, cmux, panes, agents, harness titles, delegation, subagents, or parallel work."
 ---
 
 # cmux-herdr plugin
 
-Use this skill when Herdr is nested inside cmux. The plugin CLI is `cmux-herdr`.
+Use this skill only when the current process is inside Herdr nested in cmux. The
+plugin CLI is `cmux-herdr`.
 
 ## When this skill applies
 
-You are in a **nested** environment if most of these env vars are set:
+Before issuing any plugin command, verify all three required markers:
 
-```
-HERDR_ENV=1
-HERDR_PANE_ID / HERDR_TAB_ID / HERDR_WORKSPACE_ID / HERDR_SOCKET_PATH
-CMUX_SURFACE_ID / CMUX_WORKSPACE_ID / CMUX_TAB_ID / CMUX_SOCKET_PATH
+```bash
+test "${HERDR_ENV:-}" = 1 &&
+  test -n "${HERDR_SOCKET_PATH:-}" &&
+  test -n "${CMUX_SOCKET_PATH:-}"
 ```
 
-Detect quickly:
+If any check fails, stop without running `cmux-herdr`: this skill does not
+apply. Do not load it merely because a task mentions Herdr, cmux, panes, agents,
+delegation, or parallel work. Use the standalone `herdr` or `cmux` skill only
+when its own trigger matches.
+
+After the checks pass, inspect the nested context when needed:
 
 ```bash
 cmux-herdr status
@@ -62,7 +68,10 @@ cmux-herdr status
   not know: `restore` brings the viewer back and drops what is typed.
   `SKIPPED` or `another cmux-herdr` means another process already does the work; a
   `watch` gets the request of `restore` and does it
+- Split sizes follow in both directions while `watch` runs; `watch --no-cmux-ratios` stops the
+  way from cmux to Herdr. The `dividers` line of `doctor` says which ones do not follow
 - Compact agent list: `cmux-herdr agents`
+- Other machines saved in Herdr: `cmux-herdr machines --json`, then `cmux-herdr --machine NAME <command>` (an error never falls back to this computer). `cmux-herdr machines open NAME` shows one as a cmux workspace group, `machines go NAME WORKSPACE` selects a workspace (this moves the person's view, so only when asked)
 - Focus helpers: `focus-workspace`, `focus-tab`, `focus-pane`, `focus-agent`
 - Read helpers: `read-pane <pane_id>`, `read-agent <target>`
 - Inner mux control (socket-first, same methods as native): `api`, `new-tab`,

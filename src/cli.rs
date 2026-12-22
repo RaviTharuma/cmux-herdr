@@ -15,6 +15,7 @@ use serde_json::{json, Map, Value};
 
 use crate::api::{self, ApiError, ApiOutcome, HerdrApi};
 use crate::bridge::{self, BridgeError, API_TIMEOUT};
+use crate::machine_link::MachineLink;
 use crate::state::{self, SystemEnv};
 use crate::viewer_writer::ViewerWriter;
 
@@ -71,6 +72,17 @@ fn bool_opt(name: &'static str) -> Arg {
 }
 fn direction_arg(name: &'static str) -> Arg {
     Arg::new(name).value_parser(["right", "left", "up", "down"])
+}
+fn machine_names(command: Command) -> Command {
+    command
+        .arg(
+            str_arg("names")
+                .value_name("NAME")
+                .num_args(0..)
+                .conflicts_with("all")
+                .help("Name or id of a machine in Herdr; this computer is \"This Mac\" on a Mac, else \"This computer\""),
+        )
+        .arg(bool_opt("all").help("This computer and every machine that is turned on in Herdr"))
 }
 fn timeout_args(command: Command) -> Command {
     command
@@ -155,6 +167,10 @@ pub fn build_parser() -> Command {
         Arg::new("pills-only")
             .long("pills-only")
             .action(ArgAction::SetTrue),
+    )
+    .arg(
+        bool_opt("no-cmux-ratios")
+            .help("Do not move the Herdr divider when you move its divider in cmux"),
     );
     let mirror = mirror_args(sync_args(Command::new("mirror").about(
         "Project Herdr tabs/panes into real cmux tabs/splits (userspace ssh-tmux analogue)",
@@ -528,6 +544,36 @@ pub fn build_parser() -> Command {
         .subcommand_required(true)
         .arg_required_else_help(true)
         .subcommands([update_install, update_uninstall, update_run, update_status]);
+    let machines = Command::new("machines")
+        .about("List this computer and the machines saved in Herdr, with state and workspaces, or show them in cmux")
+        .arg(json_flag())
+        .args_conflicts_with_subcommands(true)
+        .subcommands([
+            machine_names(Command::new("open").about(
+                "Show each machine as a group of cmux workspaces, one for each Herdr workspace",
+            )),
+            Command::new("watch")
+                .about("Keep the opened machines current until it is stopped")
+                .arg(
+                    opt("interval")
+                        .value_name("SECONDS")
+                        .value_parser(clap::value_parser!(f64))
+                        .default_value("3"),
+                ),
+            machine_names(
+                Command::new("close")
+                    .about("Remove machines from cmux; only what the plugin made. Herdr goes on"),
+            ),
+            Command::new("go")
+                .about("Show one workspace of an opened machine")
+                .arg(str_arg("machine_name").value_name("MACHINE").required(true))
+                .arg(
+                    str_arg("workspace")
+                        .value_name("WORKSPACE")
+                        .required(true)
+                        .help("Its title or its id in Herdr"),
+                ),
+        ]);
 
     Command::new("cmux-herdr")
         .about("cmux plugin for Herdr — project Herdr into cmux chrome the way cmux ssh-tmux projects remote tmux (status pills, tab/pane mirror, sessions/attach/detach/restore).")
@@ -538,6 +584,12 @@ pub fn build_parser() -> Command {
                 .global(true)
                 .help("Herdr server to talk to, as the absolute path of its socket (default: HERDR_SOCKET_PATH)"),
         )
+        .arg(
+            opt("machine")
+                .value_name("NAME")
+                .global(true)
+                .help("Talk to the Herdr server of this saved machine over ssh (`cmux-herdr machines` lists them)"),
+        )
         .subcommands([status, doctor, lease, tree, sync, watch, mirror, attach_pane,
             focus_tab, focus_pane, focus_workspace, focus_agent, read_pane, read_agent,
             split, agents, associations, lock_title, unlock_title, clear, json_dump,
@@ -547,7 +599,7 @@ pub fn build_parser() -> Command {
             move_pane, focus_dir, move_tab, rename_pane, rename_agent, start_agent,
             notify, wait_output, agent_prompt, agent_wait, agent_explain, agent_view,
             process_info, release_agent, clear_agent_authority, window_title,
-            layout_apply, manifests, worktree, workspace_move, sidebar, update_service])
+            layout_apply, manifests, worktree, workspace_move, sidebar, update_service, machines])
 }
 
 fn s<'a>(m: &'a ArgMatches, key: &str) -> Option<&'a str> {
@@ -797,8 +849,38 @@ fn dispatch(name: &str, m: &ArgMatches) -> i32 {
             crate::sidebar::main(&args)
         }
         "update-service" => cmd_update_service(m),
+        "machines" => cmd_machines(m),
         _ => unreachable!("clap produced an unregistered subcommand: {name}"),
     }
+}
+
+fn cmd_machines(m: &ArgMatches) -> i32 {
+    use crate::{machine_commands, machine_watch};
+    let Some((name, m)) = m.subcommand() else {
+        return crate::machine_list::print_machines(b(m, "json"));
+    };
+    let result = match name {
+        "open" => match machine_commands::open_machines(&strings(m, "names"), b(m, "all")) {
+            Ok(false) => return 1,
+            result => result.map(|_| ()),
+        },
+        "close" => machine_commands::close_machines(&strings(m, "names"), b(m, "all")),
+        "go" => {
+            let text = |key: &str| s(m, key).unwrap_or_default();
+            machine_commands::go_to_workspace(text("machine_name"), text("workspace"))
+        }
+        "watch" => {
+            install_watch_signals();
+            let seconds = m.get_one::<f64>("interval").copied().unwrap_or(3.0);
+            if !seconds.is_finite() {
+                return die(format!("the interval must be a number, not {seconds}"));
+            }
+            let interval = Duration::from_secs_f64(seconds.clamp(0.2, 60.0));
+            machine_watch::watch_machines(interval, &WATCH_STOP)
+        }
+        _ => unreachable!("clap produced an unregistered subcommand: {name}"),
+    };
+    result.map_or_else(die, |()| 0)
 }
 
 /// Point this process and every `herdr` command it starts at `--socket`.
@@ -808,6 +890,11 @@ fn use_named_socket(m: &ArgMatches) -> Result<(), String> {
     };
     let socket = crate::lifecycle::validate_socket_path(Some(given))
         .ok_or_else(|| format!("--socket needs an absolute path, not {given:?}"))?;
+    use_socket(socket);
+    Ok(())
+}
+
+fn use_socket(socket: String) {
     if std::env::var("HERDR_SOCKET_PATH").ok().as_ref() != Some(&socket) {
         // These belong to the server of the pane that this command runs in.
         for name in [
@@ -820,7 +907,148 @@ fn use_named_socket(m: &ArgMatches) -> Result<(), String> {
         }
         std::env::set_var("HERDR_SOCKET_PATH", socket);
     }
-    Ok(())
+}
+
+/// Connect to the machine of `--machine` and point this process at it. The link
+/// lasts as long as the returned value.
+fn use_named_machine(
+    matches: &ArgMatches,
+    command: &str,
+    m: &ArgMatches,
+) -> Result<Option<MachineLink>, String> {
+    let Some(name) = s(matches, "machine") else {
+        return Ok(None);
+    };
+    if s(matches, "socket").is_some() {
+        return Err("pass --machine or --socket, not both".into());
+    }
+    if let Some(reason) = find_machine_refusal(command, m) {
+        return Err(format!("{command} does not work with --machine: {reason}"));
+    }
+    let is_group_viewer =
+        command == "attach-pane" && std::env::var("CMUX_HERDR_KEEP_VIEWER").as_deref() == Ok("1");
+    let connect = || {
+        let machine = match std::env::var("CMUX_HERDR_MACHINE_SESSION") {
+            Ok(session) if is_group_viewer => {
+                match std::env::var("CMUX_HERDR_MACHINE_TARGET") {
+                    // A new address in Herdr is not this viewer's machine: what
+                    // it types must never run where it was not started for.
+                    Ok(target) => crate::machine::find_machine_target(name, &session, &target)?,
+                    Err(_) => crate::machine::find_machine_session(name, &session)?,
+                }
+            }
+            _ => crate::machine::find_machine(name)?,
+        };
+        // A viewer waits for a machine that is away. Every other command says so.
+        match command {
+            "attach-pane" => MachineLink::start(&machine),
+            _ => MachineLink::open(&machine),
+        }
+        .map_err(|failure| format!("machine {name:?}: {failure}. Nothing was sent."))
+    };
+    let link = if is_group_viewer {
+        // A viewer whose machine does not exist any more ends instead of
+        // waiting forever. An away machine is waited for, and so is a Herdr
+        // that does not answer: it cannot prove that the machine is gone.
+        let viewer_machine = || {
+            match std::env::var("CMUX_HERDR_MACHINE_TARGET") {
+                // Gone is only the address: another session of the same machine
+                // is one that is away — the viewer waits for its own to come back.
+                Ok(target) => crate::machine::machine_presence(name, |machine| {
+                    machine.id == name && machine.target == target
+                }),
+                Err(_) => match std::env::var("CMUX_HERDR_MACHINE_SESSION") {
+                    Ok(session) => crate::machine::machine_presence(name, |machine| {
+                        machine.id == name && machine.session == session
+                    }),
+                    Err(_) => crate::machine::machine_presence(name, |machine| {
+                        machine.id == name || machine.name == name
+                    }),
+                },
+            }
+        };
+        let Some(link) = crate::mirror::wait_for_machine(connect, viewer_machine)? else {
+            return Ok(None);
+        };
+        link
+    } else {
+        connect()?
+    };
+    use_socket(link.socket().to_string_lossy().into_owned());
+    Ok(Some(link))
+}
+
+/// A command that is not named here does not take a machine.
+fn find_machine_refusal(command: &str, m: &ArgMatches) -> Option<&'static str> {
+    const LINK_ENDS: &str =
+        "the link ends with the command, and what it opens would lose its server; use watch";
+    match command {
+        "watch" if b(m, "once") && !b(m, "pills-only") => Some(LINK_ENDS),
+        "agents" if b(m, "rail") => Some(LINK_ENDS),
+        "mirror" | "attach" | "restore" | "rail" => Some(LINK_ENDS),
+        "worktree" => s(m, "path")
+            .into_iter()
+            .chain(s(m, "target").filter(|target| target.contains('/')))
+            .any(|path| !path.starts_with('/'))
+            .then_some("a path on another machine has to be absolute"),
+        "watch"
+        | "agents"
+        | "status"
+        | "tree"
+        | "sync"
+        | "attach-pane"
+        | "focus-tab"
+        | "focus-pane"
+        | "focus-workspace"
+        | "focus-agent"
+        | "focus-dir"
+        | "read-pane"
+        | "read-agent"
+        | "split"
+        | "associations"
+        | "lock-title"
+        | "unlock-title"
+        | "clear"
+        | "json-dump"
+        | "send-key"
+        | "send"
+        | "observe"
+        | "sessions"
+        | "lease"
+        | "api"
+        | "new-tab"
+        | "close-tab"
+        | "rename-tab"
+        | "move-tab"
+        | "new-workspace"
+        | "close-workspace"
+        | "rename-workspace"
+        | "workspace-move"
+        | "close-pane"
+        | "zoom-pane"
+        | "resize-pane"
+        | "swap-pane"
+        | "move-pane"
+        | "rename-pane"
+        | "neighbor"
+        | "layout"
+        | "set-ratio"
+        | "layout-apply"
+        | "rename-agent"
+        | "start-agent"
+        | "notify"
+        | "wait-output"
+        | "agent-prompt"
+        | "agent-wait"
+        | "agent-explain"
+        | "agent-view"
+        | "process-info"
+        | "release-agent"
+        | "clear-agent-authority"
+        | "window-title"
+        | "manifests" => None,
+        _ => Some("it is about this computer"),
+    }
 }
 
 /// Parse and dispatch process arguments, returning the exact process exit code.
@@ -839,6 +1067,11 @@ where
             if let Err(error) = use_named_socket(&matches) {
                 return die(error);
             }
+            let _link = match use_named_machine(&matches, name, sub) {
+                Ok(None) if s(&matches, "machine").is_some() => return 0,
+                Ok(link) => link,
+                Err(error) => return die(error),
+            };
             dispatch(name, sub)
         }
         Err(error) => {
@@ -2403,6 +2636,9 @@ fn diagnose_install() -> Value {
     checks.push(crate::event_stream::check_event_stream(
         &event_stream_record_path(),
     ));
+    checks.push(crate::divider_sync::check_dividers(
+        &event_stream_record_path(),
+    ));
 
     let fingerprint = state::collect_host_fingerprint(&SystemEnv);
     let fingerprint_json = doctor_fingerprint_json(&fingerprint);
@@ -3180,6 +3416,23 @@ impl ClockReading {
     }
 }
 
+/// Reports when this process stood still, whatever it was doing at that moment.
+/// A report is the last moment before that.
+fn watch_for_standstill() -> std::sync::mpsc::Receiver<std::time::Instant> {
+    const TICK: Duration = Duration::from_secs(1);
+    let (sender, reports) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        while !WATCH_STOP.load(Ordering::Relaxed) {
+            let reading = ClockReading::now();
+            std::thread::sleep(TICK);
+            if reading.has_overrun(TICK) && sender.send(reading.steady).is_err() {
+                break;
+            }
+        }
+    });
+    reports
+}
+
 fn cmd_watch(m: &ArgMatches) -> i32 {
     if b(m, "once") {
         return if b(m, "pills-only") {
@@ -3203,6 +3456,8 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
     let wait = Duration::from_secs_f64(interval);
     WATCH_STOP.store(false, Ordering::Relaxed);
     install_watch_signals();
+    let standstills = watch_for_standstill();
+    let mut last_full_read = std::time::Instant::now();
     eprintln!(
         "cmux-herdr watch: {} every {}s (workspace={}); Ctrl-C to stop",
         if b(m, "pills-only") {
@@ -3229,6 +3484,9 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
         ViewerWriter::default()
     };
     let writes_viewers = (b(m, "mirror") || tmux_parity(m)) && !b(m, "dry-run");
+    let is_wanted = tmux_parity(m) && writes_viewers && !b(m, "no-cmux-ratios");
+    let mut dividers = crate::divider_sync::DividerSync::new(is_wanted);
+    let mut last_turn = std::time::Instant::now();
 
     let mut initial = true;
     let mut offline_pause: Option<Duration> = None;
@@ -3278,6 +3536,7 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
         if is_back {
             last_resync = None;
             clocks = ClockReading::now();
+            last_full_read = std::time::Instant::now();
         }
         if let Some(pump) = pump.as_mut() {
             pump.transport.is_silent = false;
@@ -3319,16 +3578,22 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
             }
             if let Some(stream) = stream.as_mut() {
                 let waiting = ClockReading::now();
+                // A look at the dividers can come before the next turn.
+                let rest = wait.saturating_sub(last_turn.elapsed());
+                let pause = dividers.limit_wait(if rest.is_zero() { wait } else { rest });
                 let (events, lost) = if stream.is_open() {
-                    stream.wait(wait)
+                    stream.wait(pause)
                 } else {
                     if !is_back {
-                        watch_pause(wait);
+                        watch_pause(pause);
                     }
                     (Vec::new(), false)
                 };
                 let mut lost = stream.leave_replaced_server() || lost;
-                if clocks.has_jumped() || waiting.has_overrun(wait) {
+                // The other thread can report a pause that was already noticed here.
+                let has_stood_still = standstills.try_iter().any(|start| start > last_full_read);
+                if clocks.has_jumped() || waiting.has_overrun(pause) || has_stood_still {
+                    last_full_read = std::time::Instant::now();
                     eprintln!("cmux-herdr watch: the computer or this process slept, or the clock was set; reading everything again");
                     stream.leave();
                     lost = true;
@@ -3352,22 +3617,42 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
                     crate::pump::classify_event(Some(event)) == crate::pump::KIND_TOPOLOGY
                 });
                 let mut event_gap = lost || is_due;
+                let mut stream_replaced = false;
                 if event_gap || panes_changed || !stream.is_open() {
-                    event_gap |= stream.refresh();
+                    stream_replaced = stream.refresh();
+                    event_gap |= stream_replaced;
                 }
-                watch_apply_events(
-                    m,
-                    &mut writer,
-                    live_host.as_mut(),
-                    pump.as_mut(),
-                    &events,
-                    event_gap,
-                )?;
-                if event_gap {
-                    last_resync = Some(std::time::Instant::now());
+                let has_news = event_gap || !events.is_empty();
+                if has_news || last_turn.elapsed() >= wait {
+                    last_turn = std::time::Instant::now();
+                    watch_apply_events(
+                        m,
+                        &mut writer,
+                        live_host.as_mut(),
+                        pump.as_mut(),
+                        &events,
+                        event_gap,
+                    )?;
+                    if event_gap {
+                        last_resync = Some(std::time::Instant::now());
+                    }
+                    if has_news || live_host.is_none() {
+                        stream.note_refresh();
+                    }
                 }
-                if event_gap || !events.is_empty() || live_host.is_none() {
-                    stream.note_refresh();
+                // A periodic resync is housekeeping, not a change: it must
+                // not reset the idle clock of the dividers, or the quiet
+                // minute a selected workspace polls faster after never comes.
+                let is_housekeeping_only = is_due && events.is_empty() && !lost && !stream_replaced;
+                if has_news && !is_housekeeping_only {
+                    dividers.note_projection();
+                }
+                if live_host.is_some() && writer.waits_for().is_none() {
+                    if dividers.look(&mut writer) {
+                        watch_project(m, &mut writer)?;
+                        dividers.note_projection();
+                    }
+                    stream.note_dividers(&dividers.report);
                 }
             } else {
                 watch_project(m, &mut writer)?;
@@ -3761,7 +4046,7 @@ mod tests {
             .map(|v| v.as_str().unwrap().to_string())
             .collect();
         assert_eq!(expected.len(), 62);
-        let extras = ["sidebar", "update-service", "rail"];
+        let extras = ["sidebar", "update-service", "rail", "machines"];
         let mut actual: Vec<String> = build_parser()
             .get_subcommands()
             .map(|c| c.get_name().to_string())
