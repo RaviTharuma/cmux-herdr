@@ -1570,13 +1570,16 @@ fn the_end_of_a_test_ends_the_whole_session_of_its_shell() {
         let text = String::from_utf8_lossy(&listing.stdout).into_owned();
         text.lines()
             .filter(|line| {
-                let pid = line
+                // Not `rustix::process::getsid`: the kernel reports the
+                // session of a process in another pid namespace as 0, and
+                // rustix turns that 0 into a panic in a debug build. The raw
+                // call answers -1 for a dead process and 0 for a foreign one;
+                // both simply are not this session.
+                let raw = line
                     .split_whitespace()
                     .next()
-                    .and_then(|digits| digits.parse::<i32>().ok())
-                    .and_then(|raw| Pid::from_raw(raw as _))
-                    .and_then(|pid| rustix::process::getsid(Some(pid)).ok());
-                pid.is_some_and(|sid| sid == session)
+                    .and_then(|digits| digits.parse::<i32>().ok());
+                raw.is_some_and(|pid| unsafe { libc::getsid(pid) } == session.as_raw_pid())
             })
             .map(str::to_string)
             .collect()
