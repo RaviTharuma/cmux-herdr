@@ -118,6 +118,7 @@ name = "cmux-herdr"
 version = "0.8.1"
 dependencies = [
  "clap",
+ "libc",
  "rustix",
  "serde",
  "serde_json",

@@ -9,18 +9,22 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use rustix::fs::{flock, FlockOperation};
 use rustix::process::{kill_process, Pid, Signal};
 use serde_json::{json, Value};
 
 mod strict_fakes;
 use strict_fakes::{
-    install_fake_cmux, install_fake_herdr, open_terminal, spawn_in_terminal, wait_until,
-    write_executable, FakeHerdr,
+    install_fake_cmux, install_fake_herdr, kill_whole_tree, open_terminal, spawn_in_terminal,
+    wait_until, write_executable, FakeHerdr,
 };
 
 /// Below the 15 s periodic resync of `watch`.
 const SOON: Duration = Duration::from_secs(8);
-const LATE: Duration = Duration::from_secs(25);
+const LATE: Duration = Duration::from_secs(60);
+const PROMPT: &str = "bash-5.2$ ";
+/// The fake cmux names every workspace and tab like this before its first restart.
+const WORKSPACE_UUID: &str = "10000000-0000-4000-8000-000000000001";
 
 /// A shell that cmux started in a tab, with the person at its keyboard.
 struct Shell {
@@ -39,7 +43,7 @@ impl Shell {
         command
             .args(["--norc", "--noprofile", "-i"])
             .env("TERM", "xterm-256color")
-            .env("PS1", "> ");
+            .env("PS1", PROMPT);
         let child = spawn_in_terminal(&mut command, &terminal);
         let seen = Arc::new(Mutex::new(Vec::new()));
         let (mut screen, text) = (keyboard.try_clone().unwrap(), Arc::clone(&seen));
@@ -55,7 +59,7 @@ impl Shell {
             seen,
             _terminal: terminal,
         };
-        shell.wait_for("> ");
+        shell.wait_for(PROMPT);
         shell
     }
 
@@ -75,8 +79,7 @@ impl Shell {
 
 impl Drop for Shell {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        kill_whole_tree(&mut self.child);
     }
 }
 
@@ -105,6 +108,7 @@ impl Run {
         command
             .env("PATH", format!("{}:{path}", root.display()))
             .env("HOME", root)
+            .env("USER", "me")
             .env("XDG_STATE_HOME", root.join("state"))
             .env("CMUX_HERDR_NATIVE_STATE_DIR", root.join("native"))
             .env("HERDR_ENV", "1")
@@ -132,9 +136,12 @@ impl Run {
     }
 
     fn change_cmux(&self, change: impl FnOnce(&mut Value)) {
+        let path = self.temp.path().join("cmux.json");
+        // A command of a running `watch` must not write back what it read before.
+        let lock = File::create(path.with_extension("json.lock")).unwrap();
+        flock(&lock, FlockOperation::LockExclusive).unwrap();
         let mut cmux = self.cmux();
         change(&mut cmux);
-        let path = self.temp.path().join("cmux.json");
         fs::write(path.with_extension("test"), cmux.to_string()).unwrap();
         fs::rename(path.with_extension("test"), path).unwrap();
     }
@@ -309,12 +316,16 @@ impl Run {
     }
 
     fn watch(&self, host: &str, options: &[&str]) -> Watch {
+        self.watch_with_lease(host, options, 3_000)
+    }
+
+    fn watch_with_lease(&self, host: &str, options: &[&str], lease_ms: u32) -> Watch {
         let log = self.temp.path().join(format!("watch-{host}.log"));
         let child = self
             .plugin(host)
             .args(["watch", "--interval", "0.5"])
             .args(options)
-            .env("CMUX_HERDR_LEASE_TTL_MS", "3000")
+            .env("CMUX_HERDR_LEASE_TTL_MS", lease_ms.to_string())
             .stdout(Stdio::null())
             .stderr(File::create(&log).unwrap())
             .spawn()
@@ -351,8 +362,7 @@ impl Watch {
 
 impl Drop for Watch {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        kill_whole_tree(&mut self.child);
     }
 }
 
@@ -915,7 +925,9 @@ fn give_tab_up(run: &Run) -> Shell {
         entry["refused"]["watched_ms"] = json!(120_000);
     });
     shell.keyboard.write_all(b"\x03").unwrap();
-    std::thread::sleep(Duration::from_millis(500));
+    let is_idle = || shell.seen.lock().unwrap().ends_with(PROMPT.as_bytes());
+    assert!(wait_until(LATE, is_idle));
+    std::thread::sleep(Duration::from_millis(200));
     shell
 }
 
@@ -1010,27 +1022,263 @@ fn restore_reaches_the_watch_that_writes() {
 
 #[test]
 fn a_command_that_waits_for_enter_is_not_thrown_away() {
-    let run = Run::start(&["p1", "p2"]);
+    // The keys, and what they leave on the screen of some shell.
+    let unfinished = [
+        ("git push --force", "bash-5.2$ git push --force"),
+        ("echo 5 >", "bash-5.2$ echo 5 >"),
+        ("echo 5 $", "mac:~ me$ echo 5 $"),
+        ("echo 5 %", "me@mac ~ % echo 5 %"),
+        ("cat <<EOF\r", "bash-5.2$ cat <<EOF\n> "),
+        ("cat <<EOF\r5 $", "bash-5.2$ cat <<EOF\n> 5 $"),
+        ("echo 'open\r", "me@mac ~ % echo 'open\nquote> "),
+        ("if :; then\r", "me@mac ~ % if :; then\nthen> "),
+        // Pasted into zsh, which shows no sign of its own before the second line.
+        ("cat <<EOF\rfull 100%", "me@mac ~ % cat <<EOF\nfull 100%"),
+        // A custom prompt without a trailing space: what is typed starts right
+        // behind the sign, and no bare sign stands alone as a word.
+        ("echo 5 >", "me@mac ~ %echo 5 >"),
+        ("echo 5 $", "me@mac ~ %echo 5 $"),
+        ("ls", "mac:~ me$ls"),
+    ];
+    let finished = [
+        ("ls\x7f\x7f", "last login\nbash-5.2$ \n"),
+        (":\r", "me@mac ~ % :\nme@mac ~ % "),
+        (":\r", "(base) me@mac My Files % "),
+        (":\r", "mac:~ me$ "),
+        (":\r", "Welcome to fish\nme@mac ~> "),
+        (":\r", "~/project on main\n❯ "),
+    ];
+    let count = unfinished.len() + finished.len();
+    let panes: Vec<String> = (1..=count).map(|number| format!("p{number}")).collect();
+    let panes: Vec<&str> = panes.iter().map(String::as_str).collect();
+    let run = Run::start(&panes);
     run.mirror(&[]);
     let mut shells = run.restart_cmux_with_shells();
-    let (typed, erased) = {
-        let uuids: Vec<&String> = shells.keys().collect();
-        (uuids[0].clone(), uuids[1].clone())
-    };
     // Right after its start a shell may itself ask the terminal something.
-    std::thread::sleep(Duration::from_secs(20));
-    let keys: [&[u8]; 2] = [b"git push --force", b"ls\x7f\x7f"];
-    for (shell, keys) in shells.values_mut().zip(keys) {
-        shell.keyboard.write_all(keys).unwrap();
+    std::thread::sleep(Duration::from_secs(12));
+    let cases = unfinished.iter().chain(&finished);
+    for ((uuid, shell), (keys, screen)) in shells.iter_mut().zip(cases) {
+        shell.keyboard.write_all(keys.as_bytes()).unwrap();
+        // On a busy machine the shell has not read them yet.
+        shell.wait_for(keys.split(['\r', '\x7f']).next().unwrap());
+        run.put_text(uuid, screen);
     }
+    // The person scrolled up, to an empty prompt from before.
+    run.change_cmux(|cmux| {
+        for surface in cmux["surfaces"].as_object_mut().unwrap().values_mut() {
+            surface["view"] = json!(PROMPT);
+        }
+    });
     std::thread::sleep(Duration::from_millis(500));
-    run.put_text(&typed, "last login\n> git push --force\n");
-    run.put_text(&erased, "last login\n> \n");
     let report = run.mirror(&[]);
-    assert!(!run.viewers().contains_key(&typed), "{report}");
-    assert!(run.viewers().contains_key(&erased), "{report}");
+    let viewers = run.viewers();
+    let (kept, replaced) = (unfinished.len(), finished.len());
+    for (uuid, (_, screen)) in shells.keys().zip(&unfinished) {
+        assert!(!viewers.contains_key(uuid), "{screen:?} is lost: {report}");
+    }
+    for (uuid, (_, screen)) in shells.keys().skip(kept).zip(&finished) {
+        assert!(viewers.contains_key(uuid), "{screen:?} is empty: {report}");
+    }
+    assert_eq!(viewers.len(), replaced);
+    let left = report["plan"]["left"].as_array().unwrap();
+    let names_restore = |tab: &Value| tab["reason"].to_string().contains("cmux-herdr restore");
+    assert!(
+        left.len() == kept && left.iter().all(names_restore),
+        "{report}"
+    );
     let output = run.try_plugin("host", &["restore"]);
-    assert_eq!(run.shown(), ["p1", "p2"], "{}", describe(&output));
+    assert_eq!(run.viewers().len(), count, "{}", describe(&output));
+}
+
+#[test]
+fn a_slow_cmux_does_not_hide_that_something_was_typed() {
+    let run = Run::start(&["p1"]);
+    run.mirror(&[]);
+    let mut shells = run.restart_cmux_with_shells();
+    let (uuid, shell) = shells.iter_mut().next().unwrap();
+    std::thread::sleep(Duration::from_secs(12));
+    shell.keyboard.write_all(b"git push --force").unwrap();
+    shell.wait_for("git push --force");
+    run.put_text(uuid, "bash-5.2$ git push --force");
+    run.change_cmux(|cmux| cmux["sleep"] = json!({"rpc": 4}));
+    let report = run.mirror(&[]);
+    assert!(run.viewers().is_empty(), "{report}");
+    let reason = report["plan"]["left"][0]["reason"].to_string();
+    assert!(reason.contains("may wait there for Enter"), "{report}");
+}
+
+#[test]
+fn a_restore_request_survives_into_a_watch_that_starts_later() {
+    // The first watch dies after `restore` wrote its request but before its next
+    // turn. The lease it leaves is fresh, so `restore` only asks and does not act.
+    // A watch that is started after that has to carry the request out, not drop it
+    // as older than its own start.
+    let run = Run::start(&["p1"]);
+    let _shell = give_tab_up(&run);
+    let first = run.watch_with_lease("host", &[], 60_000);
+    let names_tab = || first.log().contains("the tab of p1");
+    assert!(wait_until(LATE, names_tab), "{}", first.log());
+    first.signal(Signal::KILL);
+    let mut restore = run.plugin("host");
+    let restore = restore.env("CMUX_HERDR_LEASE_TTL_MS", "60000");
+    let told = describe(&restore.arg("restore").output().unwrap());
+    assert!(run.viewers().is_empty(), "{told}");
+    // The request lies in a file of this one workspace, so a request for another
+    // workspace does not overwrite it.
+    let state = run.temp.path().join("state").join("cmux-herdr");
+    let requests = || {
+        fs::read_dir(&state)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .filter(|name| name.starts_with("restore-request-"))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+    assert_eq!(requests().len(), 1, "{}: {told}", requests().join(","));
+    assert!(
+        requests()[0].contains(WORKSPACE_UUID),
+        "{}: {told}",
+        requests()[0]
+    );
+    drop(first);
+    // Only now the replacement starts: the request predates it.
+    let second = run.watch_with_lease("other", &[], 60_000);
+    let is_shown = || run.shown() == ["p1"];
+    assert!(wait_until(LATE, is_shown), "{told}{}", second.log());
+}
+
+#[test]
+fn a_restore_request_outlives_the_watch_that_dies_before_its_turn() {
+    let run = Run::start(&["p1"]);
+    let _shell = give_tab_up(&run);
+    let first = run.watch_with_lease("host", &[], 60_000);
+    let names_tab = || first.log().contains("the tab of p1");
+    assert!(wait_until(LATE, names_tab), "{}", first.log());
+    let second = run.watch_with_lease("other", &[], 60_000);
+    let waits = || second.log().contains("another cmux-herdr");
+    assert!(wait_until(LATE, waits), "{}", second.log());
+    first.signal(Signal::STOP);
+    let mut restore = run.plugin("host");
+    let restore = restore.env("CMUX_HERDR_LEASE_TTL_MS", "60000");
+    let told = describe(&restore.arg("restore").output().unwrap());
+    assert!(told.contains(&first.child.id().to_string()), "{told}");
+    // The second one has its turns, and it still has to wait.
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(run.viewers().is_empty(), "{told}");
+    drop(first);
+    let is_shown = || run.shown() == ["p1"];
+    assert!(wait_until(LATE, is_shown), "{told}{}", second.log());
+}
+
+#[test]
+fn a_restore_request_is_not_carried_out_again_after_a_takeover() {
+    let run = Run::start(&["p1"]);
+    let shell = give_tab_up(&run);
+    let first = run.watch_with_lease("host", &[], 60_000);
+    let names_tab = || first.log().contains("the tab of p1");
+    assert!(wait_until(LATE, names_tab), "{}", first.log());
+    let second = run.watch_with_lease("other", &[], 60_000);
+    let waits = || second.log().contains("another cmux-herdr");
+    assert!(wait_until(LATE, waits), "{}", second.log());
+    let mut restore = run.plugin("host");
+    let restore = restore.env("CMUX_HERDR_LEASE_TTL_MS", "60000");
+    let told = describe(&restore.arg("restore").output().unwrap());
+    assert!(wait_until(LATE, || run.shown() == ["p1"]), "{told}");
+    drop(shell);
+
+    // Later a person has something open in this tab.
+    let uuid = run.viewers().into_keys().next().unwrap();
+    run.restart_cmux();
+    let mut shell = Shell::start();
+    std::thread::sleep(Duration::from_secs(12));
+    shell.keyboard.write_all(b"cat <<EOF\r").unwrap();
+    shell.wait_for("> ");
+    run.put_text(&uuid, "bash-5.2$ cat <<EOF\n> ");
+    run.put_shell(&uuid, &shell);
+    let says_why = || first.log().contains("may wait there for Enter");
+    assert!(wait_until(LATE, says_why), "{}", first.log());
+    assert!(run.viewers().is_empty(), "{}", first.log());
+    drop(first);
+    let has_taken_over = || second.log().contains("the other one is gone");
+    assert!(wait_until(LATE, has_taken_over), "{}", second.log());
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(run.viewers().is_empty(), "{}", second.log());
+}
+
+/// Another workspace gets the short id that the one of the plugin had before the
+/// restart, and cmux does not know the surface that the plugin runs in.
+fn reuse_the_old_ref(run: &Run) {
+    run.change_cmux(|cmux| {
+        cmux["fail"] = json!(["identify"]);
+        cmux["index"] = json!(1);
+        cmux["other"] = json!({
+            "workspace": "workspace:1", "index": 0, "tree": "pane:50", "focused": "surface:50",
+            "surfaces": {"surface:50": {"title": "first", "command": null}},
+            "panes": {"pane:50": {"surfaces": ["surface:50"], "selected": "surface:50"}},
+        });
+    });
+}
+
+/// The workspaces that got a pill since the log had so many lines.
+fn list_pill_targets(run: &Run, since: usize) -> Vec<String> {
+    let calls = run.calls("host").into_iter().skip(since);
+    calls
+        .filter(|call| call.starts_with("set-status "))
+        .map(|call| call.rsplit(' ').next().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn pills_go_only_to_a_workspace_that_is_certainly_the_right_one() {
+    for knows_uuid in [true, false] {
+        let run = Run::start(&["p1"]);
+        run.herdr.set_snapshot(with_agent(snapshot(&["p1"])));
+        if knows_uuid {
+            run.mirror(&[]);
+        }
+        let output = run.try_plugin("host", &["sync", "--workspace", "workspace:1"]);
+        assert!(output.status.success(), "{}", describe(&output));
+        run.restart_cmux();
+        reuse_the_old_ref(&run);
+        let since = run.calls("host").len();
+        let output = run.try_plugin("host", &["sync"]);
+        let expected: &[&str] = if knows_uuid { &[WORKSPACE_UUID] } else { &[] };
+        let told = describe(&output);
+        assert_eq!(list_pill_targets(&run, since), expected, "{told}");
+        assert_eq!(output.status.success(), knows_uuid, "{told}");
+    }
+}
+
+#[test]
+fn a_pills_only_watch_stays_in_its_workspace_after_a_cmux_restart() {
+    let run = Run::start(&["p1"]);
+    run.herdr.set_snapshot(with_agent(snapshot(&["p1"])));
+    let watch = run.watch("host", &["--pills-only", "--workspace", "workspace:1"]);
+    assert!(
+        wait_until(LATE, || run.pills() == ["herdr:p1"]),
+        "{}",
+        watch.log()
+    );
+    run.change_cmux(|cmux| cmux["down"] = json!(true));
+    let is_waiting = || watch.log().contains("cmux does not answer");
+    assert!(wait_until(LATE, is_waiting), "{}", watch.log());
+    let since = run.calls("host").len();
+    run.change_cmux(|cmux| cmux["down"] = json!(false));
+    run.restart_cmux();
+    run.change_cmux(|cmux| cmux["down"] = json!(true));
+    reuse_the_old_ref(&run);
+    run.change_cmux(|cmux| cmux["down"] = json!(false));
+    let is_back = || !list_pill_targets(&run, since).is_empty();
+    assert!(wait_until(LATE, is_back), "{}", watch.log());
+    std::thread::sleep(Duration::from_secs(2));
+    let targets = list_pill_targets(&run, since);
+    assert!(
+        targets.iter().all(|target| target == WORKSPACE_UUID),
+        "{targets:?}"
+    );
 }
 
 #[test]
@@ -1208,7 +1456,6 @@ fn a_closed_workspace_gives_way_to_the_one_of_the_host() {
 
 #[test]
 fn a_process_that_stands_still_with_the_state_files_holds_nobody_up() {
-    use rustix::fs::{flock, FlockOperation};
     let run = Run::start(&["p1"]);
     run.mirror(&[]);
     let guards: Vec<File> = ["state/cmux-herdr", "native"]
@@ -1294,4 +1541,80 @@ fn a_socket_that_only_the_herdr_command_accepts_still_works() {
         let is_shown = || run.shown() == ["p1", "p2"];
         assert!(wait_until(LATE, is_shown), "{problem}: {}", watch.log());
     }
+}
+
+/// The end of a test ends the whole session of every helper it started. A shell
+/// is the leader of its own session, and a program it runs is in that session:
+/// it survives the death of the shell unless the whole session is ended. On a
+/// shared build host a leftover `sleep` kept an inherited lock for ten minutes,
+/// so every mirror and restore stood still.
+#[test]
+fn the_end_of_a_test_ends_the_whole_session_of_its_shell() {
+    let mut shell = Shell::start();
+    shell.run("sleep 5400");
+    let shell_pid = Pid::from_child(&shell.child);
+    let session = rustix::process::getsid(Some(shell_pid)).unwrap();
+    drop(shell);
+    let leftover = || -> Vec<String> {
+        // `ps` has no portable session keyword: Linux calls it `sid`, macOS
+        // knows neither `sid` nor the POSIX meaning of `sess`. Enumerate pids
+        // instead — `pid` exists everywhere — and ask the system for each
+        // session, which is the only meaning every platform agrees on.
+        let listing = Command::new("ps")
+            .args(["-eo", "pid=,args="])
+            .output()
+            .unwrap();
+        // An empty listing is no proof: when `ps` fails, nothing was checked.
+        assert!(listing.status.success(), "ps failed: {listing:?}");
+        assert!(!listing.stdout.is_empty(), "ps listed no process at all");
+        let text = String::from_utf8_lossy(&listing.stdout).into_owned();
+        text.lines()
+            .filter(|line| {
+                // Not `rustix::process::getsid`: the kernel reports the
+                // session of a process in another pid namespace as 0, and
+                // rustix turns that 0 into a panic in a debug build. The raw
+                // call answers -1 for a dead process and 0 for a foreign one;
+                // both simply are not this session.
+                let raw = line
+                    .split_whitespace()
+                    .next()
+                    .and_then(|digits| digits.parse::<i32>().ok());
+                raw.is_some_and(|pid| unsafe { libc::getsid(pid) } == session.as_raw_pid())
+            })
+            .map(str::to_string)
+            .collect()
+    };
+    // The sleep needs a moment to die. A zombie is not a leftover: it is
+    // reaped by a subreaper or by init in their time, not in the time of this
+    // test. What must not live on is a process that still runs; `rtest` itself
+    // fails the run when anything is left behind at the end.
+    let runs_on = |line: &String| !line.contains(']');
+    assert!(
+        wait_until(SOON, || !leftover().iter().any(runs_on)),
+        "a process of the shell lives on: {:?}",
+        leftover()
+    );
+}
+
+/// A plain `spawn` keeps the child in the group and session of the test binary
+/// itself: ending them would end the whole run in the middle of it. The end of
+/// a watch that shares them must take only the child, and the test must live on
+/// to tell of it.
+#[test]
+fn the_end_of_a_plain_child_leaves_the_test_alive() {
+    let mut child = Command::new("sleep")
+        .args(["5400"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    kill_whole_tree(&mut child);
+    // This line must be reached: before, the end of the group killed the test
+    // binary itself, and the run died in silence in the middle of the suite.
+    assert!(
+        !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+        "the plain child lives on"
+    );
 }

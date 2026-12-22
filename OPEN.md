@@ -73,8 +73,10 @@ Cross-links: PR and issue reference each other; both point back here as the fall
    shell is. Open limits: a `watch` inside cmux ends with it; a tab with a prompt that the
    plugin does not know (for example `dash`, or a shell under `tmux`) counts as used; a
    command typed in the first 10 seconds after the start of its shell, and not started, is
-   lost; a prompt with an unusual end can look like a typed command, and then only `restore`
-   brings the viewer back; a record from another cmux workspace is not used; when
+   lost; after typing or a new window size only the usual prompts count as empty, so with
+   another one only `restore` brings the viewer back; a `watch --pills-only` with a short
+   workspace id that is itself started again after a cmux restart takes the id as it is
+   now; a record from another cmux workspace is not used; when
    cmux hangs so long that a new tab, its viewer and the clean-up all fail, one empty tab
    stays. A real sleep of the computer was not tested, only a stopped process and the
    comparison of the two clocks. That a person emptied a viewer tab while cmux ran was only tested with the

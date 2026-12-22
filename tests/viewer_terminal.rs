@@ -15,8 +15,8 @@ use serde_json::{json, Value};
 
 mod strict_fakes;
 use strict_fakes::{
-    install_fake_herdr, open_terminal, spawn_in_terminal, wait_until, write_executable,
-    DeadForward, FakeHerdr,
+    install_fake_herdr, kill_whole_tree, open_terminal, spawn_in_terminal, wait_until,
+    write_executable, DeadForward, FakeHerdr,
 };
 
 const SOON: Duration = Duration::from_secs(10);
@@ -205,8 +205,7 @@ impl Viewer {
 
 impl Drop for Viewer {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        kill_whole_tree(&mut self.child);
     }
 }
 

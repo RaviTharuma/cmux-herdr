@@ -97,6 +97,10 @@ modified, isolated copy of cmux 0.65.2, not with the untouched app.
   its socket does not answer. It still does when the plugin refuses the socket file, for
   example a symbolic link.
 - A snapshot that failed or lacks the tabs of its panes closes no tab and clears no pill.
+- Pills stay in their cmux workspace after a restart of cmux. `sync` with a short
+  workspace id no longer drops the stored UUID, `watch --pills-only` stays with the
+  workspace it started in, and a stored short id is never used: when cmux does not say
+  where the plugin runs, `sync` and `mirror` end with an error instead of guessing.
 
 ### Added
 
@@ -111,8 +115,11 @@ modified, isolated copy of cmux 0.65.2, not with the untouched app.
   the tabs they had, from any tab of the same workspace. They replace only a shell that
   waits at an empty prompt. A tab with anything else in it is left alone and reported,
   also by `watch`. `restore` takes back what `watch` gave up and asks a running `watch`
-  to do it. cmux itself brings its tabs back, but not the viewers in them. This needs
-  calls that cmux 0.65.2 has.
+  to do it, and that request also survives when this `watch` ends before it could act.
+  cmux itself brings its tabs back, but not the viewers in them. This needs calls that
+  cmux 0.65.2 has. A shell with an open quote, loop or heredoc, or with any prompt that the
+  plugin does not know, counts as used; `restore` brings the viewer back there.
+  This also holds while cmux answers slowly.
 - `watch` waits for a closed cmux with one line for each outage, can be started before
   cmux, and reads everything again after the computer or the process slept.
 - `doctor` says since when `watch` is connected or waits.

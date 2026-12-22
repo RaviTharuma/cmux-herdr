@@ -223,15 +223,17 @@ on. A tab with `initial_command` or `resume_binding` belongs to cmux. For the re
    live terminal of this very surface. The `tty` that cmux prints is no proof: it can be
    from before the restart.
 4. Nothing was typed there: the terminal was not read since 10 seconds after the shell
-   started, or the last line on the screen (`surface.read_text`) ends like a prompt. macOS
-   also notes a new window size as reading, so the time alone is not enough. `restore`
-   skips this step.
+   started, or the last line of its text (`surface.read_text`) is one of the usual prompts
+   and nothing else (`ends_with_empty_prompt`). A bare `>` or `heredoc>` continues an open
+   command. macOS also notes a new window size as reading, so the time alone is not enough.
+   `restore` skips this step.
 
 Each look that finds a program adds the time since the last one, at most 10 seconds, to
 `refused.watched_ms`. From two minutes on only `restore` takes the tab back. Other
 refusals do not count. `restore` next to a running `watch` writes
 `restore-request-<hash>.json`, and the `watch` of that workspace acts on it at its next
-turn.
+turn and then deletes the file. A `watch` that waits for the lease leaves the request alone,
+so it finds it after a takeover when the first one died before its turn.
 
 Between the proof and `respawn-pane` a moment is left in which somebody could start
 something.

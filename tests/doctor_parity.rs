@@ -89,7 +89,7 @@ fn doctor_restores_full_legacy_advisory_surface_without_mutating_state() {
         .env("HERDR_SOCKET_PATH", &socket)
         .env("HERDR_WORKSPACE_ID", "w1")
         .env("CMUX_SURFACE_ID", "surface-doctor")
-        .env("CMUX_WORKSPACE_ID", "workspace:9")
+        .env("CMUX_WORKSPACE_ID", "90000000-0000-4000-8000-000000000009")
         .output()
         .unwrap();
 
@@ -126,7 +126,10 @@ fn doctor_restores_full_legacy_advisory_surface_without_mutating_state() {
         Value::Bool(false)
     );
     assert_eq!(checks["dry_sync"]["dry_sync"]["agent_count"], 1);
-    assert_eq!(checks["dry_sync"]["dry_sync"]["workspace"], "workspace:9");
+    assert_eq!(
+        checks["dry_sync"]["dry_sync"]["workspace"],
+        "90000000-0000-4000-8000-000000000009"
+    );
     assert!(!state.exists(), "doctor must not create or update state");
 
     let calls = fs::read_to_string(log).unwrap();

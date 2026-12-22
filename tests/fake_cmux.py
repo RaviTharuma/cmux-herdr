@@ -10,7 +10,8 @@ has no layout and it closes a surface without asking. "dock": true opens a Dock.
 in front, "slow": true serves the geometry from before a resize once more, as
 the real app does for up to some 100 ms, and "slow_ms" serves it for that long. "down": true plays a closed app.
 "shell" of a surface is the pid of the process group leader in it, "ready":
-false says that it never started a process, "screen" is the text in it,
+false says that it never started a process, "screen" is the text in it, "view" is
+what a person sees of it after scrolling up,
 "initial" and "resume" are what cmux itself starts there. "fail_times" counts how
 often a command still times out, "sleep" holds one up for some seconds, "late" is
 the time before which only the host tab is back. "other" is a second workspace,
@@ -395,7 +396,7 @@ class Cmux:
                 ]}
             if args[0] == "surface.read_text":
                 surface = self.resolve("surface", params["surface_id"])
-                return dict(both("surface", surface), text=s["surfaces"][surface].get("screen", "> "))
+                return dict(both("surface", surface), text=self.read_text(s["surfaces"][surface], params))
             if params.get("pid_resolution") != "controlling_tty":
                 raise CmuxError("invalid_params: pid_resolution")
             found = [ref for ref, surface in s["surfaces"].items() if surface.get("shell") == params["pid"]]
@@ -441,6 +442,10 @@ class Cmux:
             return None
         raise AssertionError(command)
 
+    def read_text(self, surface, params):
+        """Without "lines" it is what the person sees, also after scrolling up."""
+        screen = surface.get("screen", "bash-5.2$ ")
+        return screen if "lines" in params else surface.get("view", screen)
     # --- workspaces and their groups, as of 0.64.23 ---
     def run_group_method(self, method, params):
         s = self.state

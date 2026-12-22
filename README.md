@@ -417,10 +417,12 @@ them.
 - `watch` looks again until it has seen a program there for two minutes, and then
   leaves the tab to you. Sleep does not count. It writes each such tab and the reason to
   its output.
-- A command that you typed but did not start stays, as far as it can be seen: the line on
-  the screen then does not end like a prompt. What you type in the first 10 seconds
-  after the shell started is not recognised. A prompt that does not end with a sign such
-  as `$`, `%`, `#`, `>` or `❯` can look like a typed command.
+- What you typed but did not finish stays: a command without Enter, an open quote, loop or
+  heredoc. After anything was typed, or the window changed its size, a tab counts as empty
+  only when its last line is a plain prompt: `you@host … $`, `host:folder you$`,
+  `bash-5.2$`, or a sign such as `$`, `%`, `#` or `❯` alone in its line (not `>` alone).
+  With another prompt the tab stays a shell until you run `restore`. What you type in the
+  first 10 seconds after the shell started is not recognised.
 - `restore` tries again whenever you ask, also after the two minutes, and drops a
   command that waits for Enter. While a `watch` runs, `restore` names its process and
   asks it to do the work.

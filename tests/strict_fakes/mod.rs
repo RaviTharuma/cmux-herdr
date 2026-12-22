@@ -13,7 +13,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::CommandExt as _;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -690,6 +690,69 @@ pub fn spawn_in_terminal(command: &mut Command, terminal: &File) -> Child {
         });
     }
     command.spawn().unwrap()
+}
+
+/// End a helper process so that nothing it started outlives the test. Killing
+/// only the child is not enough: an interactive shell puts every job in a
+/// process group of its own, so a `sleep` the test typed survives the death of
+/// the shell in its session and is reparented to init — a leftover once held a
+/// lock on a shared build host for ten minutes. The child's own group is ended
+/// first for the simple case, then every other member of its session. Only a
+/// child that is a leader of its own is ended this way: a plain `spawn` shares
+/// the group and session of the test binary itself, and ending those would end
+/// the whole run in the middle of it — the run once died in silence halfway
+/// through a suite.
+pub fn kill_whole_tree(child: &mut Child) {
+    let pid = rustix::process::Pid::from_child(child);
+    let own_group = rustix::process::getpgid(None).ok();
+    if let Ok(group) = rustix::process::getpgid(Some(pid)) {
+        if Some(group) != own_group {
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+        }
+    }
+    let own_session = rustix::process::getsid(None).ok();
+    if let Ok(session) = rustix::process::getsid(Some(pid)) {
+        if Some(session) == own_session {
+            // The child shares the session of the test binary itself: only it
+            // may be ended, never the session around it.
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        }
+        let session = session.as_raw_pid();
+        for shot in [rustix::process::Signal::TERM, rustix::process::Signal::KILL] {
+            // Not `ps -eo sid=`: macOS has no `sid` keyword, so the listing
+            // fails and every session member would survive the test. Ask for
+            // pids and let the kernel say which session each belongs to. Not
+            // `rustix::process::getsid` either: the kernel reports the session
+            // of a process in another pid namespace as 0, and rustix turns
+            // that 0 into a panic in a debug build. The raw call answers -1
+            // for a dead process and 0 for a foreign one; neither is this
+            // session.
+            let Ok(listing) = Command::new("ps").args(["-eo", "pid="]).output() else {
+                break;
+            };
+            let text = String::from_utf8_lossy(&listing.stdout).into_owned();
+            for line in text.lines() {
+                let Some(member) = line
+                    .split_whitespace()
+                    .next()
+                    .and_then(|word| word.parse::<i32>().ok())
+                    .filter(|raw| *raw > 0 && *raw as u32 != child.id())
+                else {
+                    continue;
+                };
+                if unsafe { libc::getsid(member) } != session {
+                    continue;
+                }
+                if let Some(member) = rustix::process::Pid::from_raw(member) {
+                    let _ = rustix::process::kill_process(member, shot);
+                }
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 pub fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {

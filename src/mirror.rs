@@ -1268,13 +1268,14 @@ pub fn resolve_cmux_workspace_with<R: CmuxRunner>(
     if stored.as_deref().is_some_and(viewers::is_uuid) {
         return stored;
     }
-    // A stored ref alone can be from before a restart of cmux.
+    // A stored ref can be from before a restart of cmux and name another workspace
+    // now, so it is never used.
     let found = identify_workspace_with(runner, fingerprint.cmux_surface_id.as_deref()?);
-    found.or(stored).or_else(|| {
+    found.or_else(|| {
         // Validated env fallback: only after a complete fingerprint pins this host.
         // Never used alone — that was the stale nested-shell thrash class.
         env.var("CMUX_WORKSPACE_ID")
-            .filter(|value| !value.is_empty())
+            .filter(|value| viewers::is_uuid(value))
     })
 }
 
@@ -1298,9 +1299,14 @@ fn identify_workspace_with<R: CmuxRunner>(runner: &mut R, surface: &str) -> Opti
     None
 }
 
-/// Persist the resolved outer workspace for this host fingerprint.
+/// Persist the resolved outer workspace for this host fingerprint. A short ref does not
+/// replace a known UUID.
 pub fn remember_parent_workspace(env: &dyn state::HostEnv, workspace: &str, uuid: Option<&str>) {
     let fingerprint = state::collect_host_fingerprint(env);
+    let known = state::load_parent_binding(env, &fingerprint);
+    if uuid.is_none() && known.as_deref().is_some_and(viewers::is_uuid) {
+        return;
+    }
     if state::fingerprint_missing_fields(&fingerprint).is_empty() {
         if let Err(error) = state::save_parent_binding(env, workspace, uuid, &fingerprint) {
             eprintln!("cmux-herdr: warning: could not persist parent binding: {error}");
@@ -2895,15 +2901,18 @@ pub fn mirror_to_cmux_with_snapshot(
         listing.adopt(entries, &desired);
         listing.recall(entries, &desired, &others);
         listing.refresh(entries);
+        let is_asked_for = is_restore || cmux.restore_asked_ms.is_some();
         restored = restore_viewers_with(
             cmux,
             &listing.find_emptied(entries, &desired),
             entries,
             &others,
-            is_restore || cmux.is_restore_asked,
+            is_asked_for,
             target.as_deref(),
         );
-        cmux.is_restore_asked = false;
+        if is_asked_for {
+            cmux.finish_request();
+        }
         cmux.has_left_tabs = restored.has_waiting;
         live_ids = Some(listing.live_ids);
     }
@@ -4181,7 +4190,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_workspace_believes_a_stored_uuid_but_checks_a_stored_ref() {
+    fn resolve_workspace_believes_a_stored_uuid_but_never_a_stored_ref() {
         let temp = tempfile::tempdir().unwrap();
         let sock = temp.path().join("herdr.sock");
         std::fs::write(&sock, "").unwrap();
@@ -4198,9 +4207,12 @@ mod tests {
 
         state::save_parent_binding(&env, "workspace:bound", None, &fingerprint).unwrap();
         for (caller, expected) in [
-            (json!({"workspace_ref": "workspace:now"}), "workspace:now"),
+            (
+                json!({"workspace_ref": "workspace:now"}),
+                Some("workspace:now"),
+            ),
             // cmux does not know the surface and only names what a person looks at.
-            (Value::Null, "workspace:bound"),
+            (Value::Null, None),
         ] {
             let reply = json!({"caller": caller, "focused": {"workspace_ref": "workspace:other"}});
             for _ in 0..2 {
@@ -4208,7 +4220,7 @@ mod tests {
                 runner.replies.push_back(Ok(reply));
             }
             let found = resolve_cmux_workspace_with(&mut runner, &env, None);
-            assert_eq!(found.as_deref(), Some(expected));
+            assert_eq!(found.as_deref(), expected);
             runner.replies.clear();
         }
     }

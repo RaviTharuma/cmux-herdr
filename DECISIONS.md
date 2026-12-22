@@ -3,7 +3,10 @@
 Locked choices for this repository, newest first.
 
 ```toon
-decisions[64]{date,choice,why}:
+decisions[67]{date,choice,why}:
+  2026-12-17,Only the usual prompts count as an empty shell; with any other last line the tab stays and restore is named,"cmux 0.65.2 and its main branch take the shell state (report_shell_state) but give it out nowhere: sidebar-state and debug.terminals show nothing while a heredoc is open, so we read surface.read_text ourselves"
+  2026-12-17,A stored short workspace id is never used and never replaces a known UUID,"cmux keeps the UUID over a restart and gives new short ids; we use its UUID. In 0.65.2 an old id answered not found, so pills were lost"
+  2026-12-17,Who carries out a restore request deletes its file,"cmux has no such request. A watch that takes over must find an open one, and must not repeat a finished one"
   2026-12-18,"A write whose answer never came is looked up before any repeat, and a repeat only matches what it looks up","An uncertain Herdr write or cmux resize sent twice moves the divider twice; a repeat after the person moved on would undo their drag"
   2026-12-18,"A failed live read aborts the resize instead of reusing the ratio from the snapshot","The snapshot can be a drag the mouse has left behind; a write on it would put the divider back"
   2026-12-18,"Every position a chain of fast drags left behind counts as a drag position for ten seconds, not only the first one","cmux reports old geometry for a while and a middle position of two fast drags is neither the start nor the end"

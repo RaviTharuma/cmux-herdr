@@ -3,9 +3,10 @@
 Last updated: 2026-12-19 (packaging, multi-machine merged; divider-resize merge resolution). Read docs/superpowers/specs/2026-12-16-native-sync-design.md first.
 
 ```toon
-work[6]{order,item,branch,state}:
+work[7]{order,item,branch,state}:
   1,Compatibility with Herdr 0.9.5 and cmux 0.65.2,fix/herdr-095-compat,merged
   2,Reconnect and restore,feat/reconnect,done
+  2b,Small safety fixes after it,fix/reconnect-leftovers,committed and not reviewed
   3,Divider resizing,feat/divider-resize,awaiting review and merge
   4,Two-way layout sync,feat/layout-sync,not started
   5,Multi-machine navigation,feat/multi-machine,review fixes in progress
@@ -74,6 +75,18 @@ The maintenance tag v0.8.1 must be published before the main packaging PR is mer
   start with session restore, a busy tab, `sh` and `zsh` prompts, two watches and a stopped
   watch were also run in the isolated copy of cmux 0.65.2. A real sleep, a crash of cmux
   and the untouched app were not tested for this, and no real cmux older than 0.65.2.
+- A continuation prompt looks like a prompt: the shell leads its terminal and the line
+  editor is on. Only the text tells them apart (`ends_with_empty_prompt`). Test it with a
+  shell that is older than 10 seconds; earlier typing is not noticed.
+- Whoever carries out a restore request deletes its file. Otherwise a `watch` that takes
+  over later does it again and drops what a person typed meanwhile.
+- Both safety fixes ran in the isolated copy of cmux 0.65.2 with a real Herdr: open
+  heredocs in `sh` and `zsh` stayed over `mirror` and `watch`, empty prompts got their
+  viewers, `restore` brought the rest back, and `sync` and `watch --pills-only` kept their
+  workspace over a restart. The version before failed both. The takeover of a restore
+  request was only tested with fakes.
+- `tests/cmux_restart.rs` has short time limits. On a build host with a load far above its
+  cores some `watch` tests fail, on main as well; run it again when the host is calm.
 - The plugin must look at a socket file only once to call it refused (`is_refused`). Two
   looks made a file that came or went between them look refused. The fake Herdr puts its
   socket in place with the final mode for the same reason; whether the real one shows it

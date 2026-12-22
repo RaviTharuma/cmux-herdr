@@ -96,21 +96,15 @@ pub fn find_cmux() -> Result<(), String> {
     }
 }
 
-/// Read the workspace. Half an answer is an error too: a failed look never means
-/// that a viewer is gone, or that nothing runs in a tab.
-pub fn read_listing<R: CmuxRunner>(
-    runner: &mut R,
-    workspace: Option<&str>,
-) -> Result<Listing, MirrorError> {
-    let tree =
-        cmux_json_with(runner, &with_both_ids("tree"), workspace).map_err(
-            |error| match find_cmux() {
-                Err(reason) => MirrorError(format!("cmux does not answer ({reason})")),
-                Ok(()) => error,
-            },
-        )?;
-    let mut live_ids = HashSet::new();
-    collect_ids(&tree, &mut live_ids);
+fn read_tree<R: CmuxRunner>(runner: &mut R, workspace: Option<&str>) -> Result<Value, MirrorError> {
+    cmux_json_with(runner, &with_both_ids("tree"), workspace).map_err(|error| match find_cmux() {
+        Err(reason) => MirrorError(format!("cmux does not answer ({reason})")),
+        Ok(()) => error,
+    })
+}
+
+/// The workspace with this id or ref, or the only one that cmux told of.
+fn find_workspace<'a>(tree: &'a Value, workspace: Option<&str>) -> Option<&'a Value> {
     let windows = tree["windows"].as_array().into_iter().flatten();
     let workspaces: Vec<&Value> = windows
         .filter_map(|window| window["workspaces"].as_array())
@@ -122,13 +116,36 @@ pub fn read_listing<R: CmuxRunner>(
             .any(|key| node[key].as_str() == workspace)
     };
     let node = workspaces.iter().find(is_named);
-    let node = node.or(workspaces.first().filter(|_| workspaces.len() == 1));
-    let text = |key: &str| {
-        let id = node.and_then(|node| node[key].as_str());
-        let no_answer = || MirrorError("cmux did not describe its workspace".into());
-        id.map(str::to_string).ok_or_else(no_answer)
-    };
-    let (workspace_uuid, workspace_ref) = (text("id")?, text("ref")?);
+    node.or(workspaces.first().filter(|_| workspaces.len() == 1))
+        .copied()
+}
+
+fn read_id(node: Option<&Value>, key: &str) -> Result<String, MirrorError> {
+    let id = node.and_then(|node| node[key].as_str());
+    let no_answer = || MirrorError("cmux did not describe its workspace".into());
+    id.map(str::to_string).ok_or_else(no_answer)
+}
+
+/// The UUID of the workspace that has this ref or place now.
+pub fn read_workspace_uuid<R: CmuxRunner>(
+    runner: &mut R,
+    workspace: &str,
+) -> Result<String, MirrorError> {
+    let tree = read_tree(runner, Some(workspace))?;
+    read_id(find_workspace(&tree, Some(workspace)), "id")
+}
+
+/// Read the workspace. Half an answer is an error too: a failed look never means
+/// that a viewer is gone, or that nothing runs in a tab.
+pub fn read_listing<R: CmuxRunner>(
+    runner: &mut R,
+    workspace: Option<&str>,
+) -> Result<Listing, MirrorError> {
+    let tree = read_tree(runner, workspace)?;
+    let mut live_ids = HashSet::new();
+    collect_ids(&tree, &mut live_ids);
+    let node = find_workspace(&tree, workspace);
+    let (workspace_uuid, workspace_ref) = (read_id(node, "id")?, read_id(node, "ref")?);
     let mut panes = Vec::new();
     node.into_iter()
         .for_each(|node| collect_cmux_panes(node, &mut panes));
