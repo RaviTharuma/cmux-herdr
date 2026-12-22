@@ -1487,8 +1487,12 @@ fn the_end_of_a_test_ends_the_whole_session_of_its_shell() {
     let session = rustix::process::getsid(Some(shell_pid)).unwrap();
     drop(shell);
     let leftover = || -> Vec<String> {
+        // `ps` has no portable session keyword: Linux calls it `sid`, macOS
+        // knows neither `sid` nor the POSIX meaning of `sess`. Enumerate pids
+        // instead — `pid` exists everywhere — and ask the system for each
+        // session, which is the only meaning every platform agrees on.
         let listing = Command::new("ps")
-            .args(["-eo", "sid=,args="])
+            .args(["-eo", "pid=,args="])
             .output()
             .unwrap();
         // An empty listing is no proof: when `ps` fails, nothing was checked.
@@ -1497,8 +1501,14 @@ fn the_end_of_a_test_ends_the_whole_session_of_its_shell() {
         let text = String::from_utf8_lossy(&listing.stdout).into_owned();
         text.lines()
             .filter(|line| {
-                line.trim_start()
-                    .starts_with(&format!("{} ", session.as_raw_pid()))
+                let pid = line
+                    .trim_start()
+                    .split_whitespace()
+                    .next()
+                    .and_then(|digits| digits.parse::<i32>().ok())
+                    .and_then(|raw| Pid::from_raw(raw as _))
+                    .and_then(|pid| rustix::process::getsid(Some(pid)).ok());
+                pid.is_some_and(|sid| sid == session)
             })
             .map(str::to_string)
             .collect()
