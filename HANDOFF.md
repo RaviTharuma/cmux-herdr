@@ -1,17 +1,44 @@
 # Handoff
 
-Last updated: 2026-12-19 (packaging, multi-machine merged; divider-resize merge resolution). Read docs/superpowers/specs/2026-12-16-native-sync-design.md first.
+Last updated: 2026-12-23 (flake fix merged as #108; abandoned worktrees cleaned up). Read docs/superpowers/specs/2026-12-16-native-sync-design.md first.
 
 ```toon
 work[7]{order,item,branch,state}:
   1,Compatibility with Herdr 0.9.5 and cmux 0.65.2,fix/herdr-095-compat,merged
   2,Reconnect and restore,feat/reconnect,done
-  2b,Small safety fixes after it,fix/reconnect-leftovers,committed and not reviewed
-  3,Divider resizing,feat/divider-resize,awaiting review and merge
+  2b,Small safety fixes after it,fix/reconnect-leftovers,merged as part of #101
+  3,Divider resizing,feat/divider-resize,merged as #100 including its pause fixes
   4,Two-way layout sync,feat/layout-sync,not started
-  5,Multi-machine navigation,feat/multi-machine,review fixes in progress
+  5,Multi-machine navigation,feat/multi-machine,merged as #99 including its late-judgement and error-resilience fixes
   6,Version PR and notes (no tag without the maintainer's go),release/0.8.x,maintenance release and packaging update in progress
 ```
+
+## Flaky tests (#106, #107) — fixed in #108
+
+The parallel-load flakes of the cmux restart and divider suites had three root
+causes, fixed in `tests/cmux_restart.rs`, `tests/divider_sync.rs` and
+`tests/fake_cmux.py`:
+
+- Watch tests ran with a 3 s lease against production's 45 s. One scan turn
+  under load outlives that, so the lease expired mid-cycle. Default test TTL is
+  30 s now; only the two failover tests that are about losing the lease pin 3 s
+  (`watch_with_lease`). Process death is noticed through `pid_alive` regardless
+  of TTL — the short pin is only for the SIGSTOP cases.
+- `a_write_that_herdr_has_left_behind_is_not_sent` raced wall clocks. The fake
+  cmux has a one-shot write gate (`<name>.entered`/`.release`/`.done` sentinel
+  files inside the flock) that orders drag-back and write deterministically.
+- 44 heavy tests at once fork-stormed the host until `ps` exceeded its 10 s
+  timeout. `Run::start` takes a host slot now: at most 4 runs at once
+  (`CMUX_HERDR_TEST_RUNS_AT_ONCE` overrides). Verified 44/44 and 16/16 green in
+  parallel on the loaded host the issues came from.
+
+## Abandoned worktrees — cleaned up 2026-12-23
+
+The pre-squash branches of #99/#100/#101 (feat/divider-resize, feat-multi-machine,
+fix/reconnect-leftovers, w33-cleanup) plus the merged dependabot seat
+(agent/95-...) are deleted. Their fix commits looked unmerged, but every one is
+in main: squash merges rebase the content, so `git branch --contains` can never
+find them — judge by content (reverse-apply or semantic presence), not by hash.
 
 ## Multi-machine
 
