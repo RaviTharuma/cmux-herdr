@@ -1,3 +1,7 @@
 /target
 /.cmux-herdr
 /.worktrees
+
+# Python bytecode must never be tracked: it is built, not written.
+__pycache__/
+*.pyc
