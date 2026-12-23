@@ -701,8 +701,27 @@ def main(argv):
             if os.path.exists(path):
                 with open(path, "w") as file:
                     json.dump(state, file)
+        # "gate" is a one-shot barrier for one command, for tests that order a
+        # slow write against another act without racing wall clocks. The gate is
+        # consumed here and opened again at the end, so the command after it
+        # passes freely. <name>.entered appears when the command is in flight,
+        # it waits for <name>.release, and <name>.done appears once it ran.
+        gate = state.get("gate", {}).get(args[0] if args else "", "")
+        if gate:
+            if os.path.exists(path):
+                with open(path) as file:
+                    state.update(json.load(file))
+            state.get("gate", {}).pop(args[0] if args else "", None)
+            with open(path, "w") as file:
+                json.dump(state, file)
         if hold:
             time.sleep(hold)
+        if gate:
+            base = os.path.join(os.path.dirname(path), gate)
+            open(base + ".entered", "w").close()
+            deadline = time.time() + 30
+            while not os.path.exists(base + ".release") and time.time() < deadline:
+                time.sleep(0.02)
         global BOOT
         BOOT = state["boot"]
         UUIDS.update(state["uuids"])
@@ -747,6 +766,8 @@ def main(argv):
         with open(path + ".new", "w") as file:
             json.dump(state, file, indent=1)
         os.replace(path + ".new", path)
+        if gate:
+            open(os.path.join(os.path.dirname(path), gate) + ".done", "w").close()
     if is_late:
         raise CmuxError("Command timed out")
     if isinstance(result, dict):

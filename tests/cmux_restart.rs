@@ -86,10 +86,56 @@ impl Drop for Shell {
 struct Run {
     temp: tempfile::TempDir,
     herdr: FakeHerdr,
+    /// Held while the run lives: at most a few runs share the host. Every run
+    /// spawns real shells on real terminals and a Python process per cmux
+    /// call; all tests of this file at once starve even `ps` beyond its 10 s
+    /// timeout, and every scan then proves nothing.
+    _slot: RunSlot,
+}
+
+/// One place in the bounded set of runs on this host. Hands the place back
+/// when it drops, so a waiting test can start.
+struct RunSlot;
+
+impl Drop for RunSlot {
+    fn drop(&mut self) {
+        let (in_flight, free) = run_gate();
+        *in_flight.lock().unwrap() -= 1;
+        free.notify_one();
+    }
+}
+
+use std::sync::{Condvar, Mutex as StdMutex, OnceLock};
+
+/// How many runs share the host at most. One run is real shells on real
+/// terminals plus a Python process per cmux call; dozens of them at once are
+/// a fork storm that stalls even `ps` beyond its 10 s timeout, and then every
+/// scan proves nothing. Overridable for a fast or a loaded host.
+fn runs_at_once() -> usize {
+    std::env::var("CMUX_HERDR_TEST_RUNS_AT_ONCE")
+        .ok()
+        .and_then(|raw| raw.parse().ok())
+        .unwrap_or(4)
+}
+
+fn run_gate() -> &'static (StdMutex<usize>, Condvar) {
+    static GATE: OnceLock<(StdMutex<usize>, Condvar)> = OnceLock::new();
+    GATE.get_or_init(|| (StdMutex::new(0), Condvar::new()))
+}
+
+fn take_slot() -> RunSlot {
+    let (in_flight, free) = run_gate();
+    let mut in_flight = in_flight.lock().unwrap();
+    while *in_flight >= runs_at_once() {
+        in_flight = free.wait(in_flight).unwrap();
+    }
+    *in_flight += 1;
+    RunSlot
 }
 
 impl Run {
     fn start(panes: &[&str]) -> Self {
+        let slot = take_slot();
         let temp = tempfile::tempdir().unwrap();
         let herdr = FakeHerdr::start(&temp.path().join("herdr.sock"), snapshot(panes));
         write_executable(
@@ -97,7 +143,11 @@ impl Run {
             "#!/bin/sh\necho \"unexpected herdr command: $*\" >&2\nexit 9\n",
         );
         install_fake_cmux(temp.path());
-        Self { temp, herdr }
+        Self {
+            temp,
+            herdr,
+            _slot: slot,
+        }
     }
 
     /// The plugin as it runs in the cmux surface with this id.
@@ -315,8 +365,13 @@ impl Run {
             == count
     }
 
+    /// A watch with production-like lease headroom. A turn of it may look at
+    /// many shells on a loaded host, and `renew` only writes once a third of
+    /// the lease is gone: a lease of a few seconds ends while an honest scan
+    /// is still on its way. Tests about the lease itself pin their own value
+    /// with `watch_with_lease`.
     fn watch(&self, host: &str, options: &[&str]) -> Watch {
-        self.watch_with_lease(host, options, 3_000)
+        self.watch_with_lease(host, options, 30_000)
     }
 
     fn watch_with_lease(&self, host: &str, options: &[&str], lease_ms: u32) -> Watch {
@@ -838,9 +893,11 @@ fn of_two_watches_one_writes_and_the_other_takes_over() {
         let pane = json!({"pane_id": panes.last(), "tab_id": "w1:t1", "workspace_id": "w1"});
         run.herdr.publish("pane.created", json!({ "pane": pane }));
     };
-    let first = run.watch("a", &[]);
+    // Both pin the short lease this test is about: the stopped one loses it
+    // after 3 s, and the other one takes over inside the wait.
+    let first = run.watch_with_lease("a", &[], 3_000);
     assert!(wait_until(SOON, || run.shown() == ["p1"]));
-    let second = run.watch("b", &[]);
+    let second = run.watch_with_lease("b", &[], 3_000);
     let waits = || second.log().contains("another cmux-herdr");
     assert!(wait_until(SOON, waits), "{}", second.log());
     add_pane(&["p1", "p2"]);
@@ -988,11 +1045,24 @@ fn restore_is_not_held_up_by_shells_that_belong_to_nobody() {
     // Who asks once per foreign shell never comes back inside the wait.
     run.change_cmux(|cmux| cmux["sleep"] = json!({"rpc": 0.4}));
 
+    let before = run.calls("host").len();
     let output = run.try_plugin("host", &["restore"]);
     let told = describe(&output);
     assert!(output.status.success(), "{told}");
     let is_shown = || run.shown() == ["p1"];
     assert!(wait_until(SOON, is_shown), "{told}{}", watch.log());
+    let after = run.calls("host").len();
+    let rpcs = run
+        .calls("host")
+        .into_iter()
+        .skip(before)
+        .take(after - before)
+        .filter(|call| call.starts_with("rpc "))
+        .count();
+    assert!(
+        rpcs <= 8,
+        "restore asked cmux {rpcs} times; that is a scan over foreign shells"
+    );
     drop(crowd);
 }
 
@@ -1488,9 +1558,11 @@ fn a_process_that_stands_still_with_the_state_files_holds_nobody_up() {
 #[test]
 fn a_watch_that_stops_in_the_middle_of_its_work_does_not_finish_it_later() {
     let run = Run::start(&["p1"]);
-    let first = run.watch("a", &[]);
+    let first = run.watch_with_lease("a", &[], 3_000);
     assert!(wait_until(SOON, || run.has_noted(1)), "{}", first.log());
-    let second = run.watch("b", &[]);
+    // The short lease is what this test is about: the stopped writer loses it
+    // after 3 s, and only then the second one may finish the work.
+    let second = run.watch_with_lease("b", &[], 3_000);
     let waits = || second.log().contains("another cmux-herdr");
     assert!(wait_until(SOON, waits), "{}", second.log());
 
