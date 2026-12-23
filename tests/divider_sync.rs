@@ -259,20 +259,48 @@ fn a_late_cmux_does_not_undo_a_herdr_drag() {
     }
 }
 
+/// True when this sentinel file of the one-shot write gate exists.
+fn gate_is(run: &Run, name: &str, stage: &str) -> bool {
+    run.temp
+        .path()
+        .join(format!("{name}.{stage}"))
+        .exists()
+}
+
+fn wait_gate(run: &Run, name: &str, stage: &str) -> bool {
+    wait_until(SOON, || gate_is(run, name, stage))
+}
+
 #[test]
 fn a_write_that_herdr_has_left_behind_is_not_sent() {
     // cmux answers a resize slowly. While the plugin waits for the answer of a
     // projection for 0.7, Herdr moves back to 0.5. The write for 0.7 is already
     // on its way and lands, but the end state is 0.5: no write may put back a
-    // ratio Herdr has left behind.
-    let cmux = json!({ "sleep": { "resize-pane": 0.4 } });
+    // ratio Herdr has left behind. The one-shot gate of the fake cmux orders
+    // the three acts exactly instead of racing wall clocks: the drag back
+    // provably happens while the write is in flight, and the write provably
+    // lands before the end state is judged.
+    let cmux = json!({ "gate": { "resize-pane": "write-gate" } });
     let run = Run::start(&two_panes(), cmux, &[], "H0.50(p1,p2)");
     run.assert_settled();
     let before = run.writes();
     run.herdr.drag("w1:t1", ROOT, 0.7);
-    // The projection reads 0.7 and starts the slow write.
-    assert!(wait_until(SOON, || run.writes().1 > before.1));
+    // The projection reads 0.7 and starts the write; the gate holds it in flight.
+    assert!(
+        wait_gate(&run, "write-gate", "entered"),
+        "the write never started: {}",
+        run.log("host")
+    );
+    assert!(run.writes().1 > before.1, "no resize call in flight");
     run.herdr.drag("w1:t1", ROOT, 0.5);
+    // Now let the write for 0.7 land, provably before anything is judged.
+    fs::write(run.temp.path().join("write-gate.release"), "").unwrap();
+    assert!(
+        wait_gate(&run, "write-gate", "done"),
+        "the write never landed: {}",
+        run.log("host")
+    );
+    // The watch sees the landed 0.7 and brings cmux back to what Herdr says.
     assert!(
         run.gets("H0.50(p1,p2)"),
         "{} {}",
