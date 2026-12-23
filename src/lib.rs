@@ -18,6 +18,7 @@ pub mod host;
 pub mod impose;
 pub mod io;
 pub mod layout;
+pub mod layout_sync;
 pub mod lifecycle;
 pub mod live;
 pub mod machine;

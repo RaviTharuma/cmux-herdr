@@ -82,6 +82,16 @@ impl DividerSync {
         }
     }
 
+    /// Whether a look is due right now, for sharing one `tree` read in a turn.
+    pub fn is_due(&self) -> bool {
+        self.is_enabled && Instant::now() >= self.next_look
+    }
+
+    /// Whether this sync runs at all (`--no-cmux-ratios` turns only it off).
+    pub fn is_enabled(&self) -> bool {
+        self.is_enabled
+    }
+
     /// How long `watch` may wait for events. A look that is overdue does not count: this
     /// `watch` may not look now.
     pub fn limit_wait(&self, wait: Duration) -> Duration {
@@ -99,10 +109,20 @@ impl DividerSync {
     /// Compare both sides when it is time to. True when cmux has to follow Herdr: the
     /// caller then runs the projection.
     pub fn look(&mut self, cmux: &mut ViewerWriter) -> bool {
+        self.look_inner(cmux, None)
+    }
+
+    /// The same look with a tree the caller already read in this turn, so one turn
+    /// of `watch` costs cmux one `tree` read and not one for each sync.
+    pub fn look_with_tree(&mut self, cmux: &mut ViewerWriter, tree: &Value) -> bool {
+        self.look_inner(cmux, Some(tree))
+    }
+
+    fn look_inner(&mut self, cmux: &mut ViewerWriter, shared_tree: Option<&Value>) -> bool {
         if !self.is_enabled || Instant::now() < self.next_look {
             return false;
         }
-        let (pause, needs_projection) = match self.compare(cmux) {
+        let (pause, needs_projection) = match self.compare(cmux, shared_tree) {
             Ok(found) => found,
             Err(error) => {
                 self.last_seen = None;
@@ -117,7 +137,11 @@ impl DividerSync {
         needs_projection
     }
 
-    fn compare(&mut self, cmux: &mut ViewerWriter) -> Result<(Duration, bool), MirrorError> {
+    fn compare(
+        &mut self,
+        cmux: &mut ViewerWriter,
+        shared_tree: Option<&Value>,
+    ) -> Result<(Duration, bool), MirrorError> {
         let nothing = Ok((SLOW_PAUSE, false));
         let herdr_file = find_socket_file();
         let is_new_herdr = self.herdr_file.is_some() && self.herdr_file != herdr_file;
@@ -128,7 +152,14 @@ impl DividerSync {
         let Some(uuid) = cmux.workspace_uuid.clone() else {
             return nothing;
         };
-        let tree = cmux_json_once(cmux, &with_both_ids("tree"), Some(&uuid))?;
+        let owned_tree;
+        let tree = match shared_tree {
+            Some(tree) => tree,
+            None => {
+                owned_tree = cmux_json_once(cmux, &with_both_ids("tree"), Some(&uuid))?;
+                &owned_tree
+            }
+        };
         let windows = tree["windows"].as_array().into_iter().flatten();
         let mut workspaces = windows
             .filter_map(|window| window["workspaces"].as_array())

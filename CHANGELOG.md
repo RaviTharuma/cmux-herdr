@@ -111,6 +111,11 @@ modified, isolated copy of cmux 0.65.2, not with the untouched app.
 
 ### Added
 
+- `watch` now follows layout changes made in cmux back into Herdr:
+  - Hand-closed viewers stay hidden in the association file instead of closing the Herdr pane or recreating the viewer at once; `mirror` or `watch --restore-hidden` brings them back, and `doctor` shows how many are hidden. Crashes, restarts and failed reads never hide a viewer.
+  - Reordered viewer tabs move their Herdr tabs via `tab.move` without echo loops; Herdr wins order conflicts.
+  - Opt-in `--cmux-splits` turns a new idle plain-shell split opened next to a viewer into a Herdr pane (`pane.split` with `focus: false`) and respawns it as the viewer, without double-splitting on a lost reply and leaving busy splits alone.
+  - Renaming a tab in cmux stays one-way because `cmux` exposes a single `title` string for both user renames and terminal escape sequences.
 - `watch` also takes a divider that you move in cmux over to Herdr, so split sizes stay
   the same on both sides. `--no-cmux-ratios` turns that off. cmux has no event for a
   drag, so Herdr follows with the next look, mostly within 1 to 4 seconds. `doctor` has

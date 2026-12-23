@@ -437,6 +437,30 @@ them.
 
 After sleep, or when `watch` itself stood still, it reads everything once more.
 
+### Layout changes made in cmux (unreleased)
+
+While `watch` runs, what you do with the viewers in cmux is followed back into Herdr:
+
+- **Closing a viewer by hand never closes its Herdr pane.** `watch` remembers the
+  closed viewer as hidden in its association file, and the pane stays alive in Herdr.
+  `mirror` or `watch --restore-hidden` brings the viewer back. A restart or crash of
+  cmux, or a read that fails, is never a close: after a cmux restart the viewers come
+  back by themselves, as before. `doctor` says how many viewers are hidden.
+- **Moving a viewer tab moves its Herdr tab.** The new order is carried over with
+  `tab.move`. When both sides reorder at once, the order of Herdr wins. After Herdr
+  restarts, its order wins too. Both sides come to rest without further writes.
+- **A split you open next to a viewer stays a plain shell** — unless you pass
+  `watch --cmux-splits`. Then an idle shell split becomes a Herdr pane, and the shell
+  is replaced by its viewer. A split where something runs, or that cmux opened by
+  itself, is left alone. A write whose answer never came is looked up before anything
+  repeats, so a split never creates two Herdr panes.
+- **Renaming a viewer tab in cmux stays one-way.** cmux exposes a single `title`
+  string for both a rename by hand and the escape sequences a program writes, so the
+  plugin cannot tell them apart and does not push cmux titles into Herdr. Herdr
+  renames still reach cmux. Upstream proposals
+  [cmux#18692](https://github.com/manaflow-ai/cmux/issues/18692) and
+  [cmux#20657](https://github.com/manaflow-ai/cmux/pull/20657) would make this two-way.
+
 Only one `watch` or `mirror` writes the viewers of one Herdr into one cmux workspace.
 A second `watch` says which process it waits for and takes over when that one ends or
 does not move for about a minute. A second `mirror` is skipped and says so.
@@ -449,6 +473,8 @@ Reconcile is idempotent: each pane is keyed `herdr-mirror:<pane_id>`. A second
 cmux-herdr watch                  # product path: live tabs/splits + pills
 cmux-herdr watch --pills-only     # pills, no projection
 cmux-herdr watch --no-cmux-ratios # a divider moved in cmux does not move in Herdr
+cmux-herdr watch --cmux-splits    # an idle shell split becomes a Herdr pane
+cmux-herdr watch --restore-hidden # bring back viewers you closed by hand
 cmux-herdr mirror                 # current $HERDR_TAB_ID only (safe one-shot)
 cmux-herdr mirror --all           # full Herdr session
 cmux-herdr mirror --tmux-parity

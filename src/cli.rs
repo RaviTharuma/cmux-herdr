@@ -171,7 +171,12 @@ pub fn build_parser() -> Command {
     .arg(
         bool_opt("no-cmux-ratios")
             .help("Do not move the Herdr divider when you move its divider in cmux"),
-    );
+    )
+    .arg(
+        bool_opt("cmux-splits")
+            .help("Turn an idle shell split opened next to a viewer into a Herdr pane"),
+    )
+    .arg(bool_opt("restore-hidden").help("Bring viewers back that were closed by hand in cmux"));
     let mirror = mirror_args(sync_args(Command::new("mirror").about(
         "Project Herdr tabs/panes into real cmux tabs/splits (userspace ssh-tmux analogue)",
     )));
@@ -2639,6 +2644,7 @@ fn diagnose_install() -> Value {
     checks.push(crate::divider_sync::check_dividers(
         &event_stream_record_path(),
     ));
+    checks.push(crate::layout_sync::check_layout(&event_stream_record_path()));
 
     let fingerprint = state::collect_host_fingerprint(&SystemEnv);
     let fingerprint_json = doctor_fingerprint_json(&fingerprint);
@@ -3479,13 +3485,17 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
     let mut errors = ErrorDeduplicator::default();
 
     let mut writer = if want_events {
-        ViewerWriter::for_watch(s(m, "workspace"))
+        let mut writer = ViewerWriter::for_watch(s(m, "workspace"));
+        writer.restore_hidden = b(m, "restore-hidden");
+        writer
     } else {
         ViewerWriter::default()
     };
     let writes_viewers = (b(m, "mirror") || tmux_parity(m)) && !b(m, "dry-run");
     let is_wanted = tmux_parity(m) && writes_viewers && !b(m, "no-cmux-ratios");
     let mut dividers = crate::divider_sync::DividerSync::new(is_wanted);
+    let mut layout_sync =
+        crate::layout_sync::LayoutSync::new(tmux_parity(m) && writes_viewers, b(m, "cmux-splits"));
     let mut last_turn = std::time::Instant::now();
 
     let mut initial = true;
@@ -3580,7 +3590,11 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
                 let waiting = ClockReading::now();
                 // A look at the dividers can come before the next turn.
                 let rest = wait.saturating_sub(last_turn.elapsed());
-                let pause = dividers.limit_wait(if rest.is_zero() { wait } else { rest });
+                let pause = layout_sync.limit_wait(dividers.limit_wait(if rest.is_zero() {
+                    wait
+                } else {
+                    rest
+                }));
                 let (events, lost) = if stream.is_open() {
                     stream.wait(pause)
                 } else {
@@ -3646,13 +3660,56 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
                 let is_housekeeping_only = is_due && events.is_empty() && !lost && !stream_replaced;
                 if has_news && !is_housekeeping_only {
                     dividers.note_projection();
+                    layout_sync.note_projection();
                 }
-                if live_host.is_some() && writer.waits_for().is_none() {
-                    if dividers.look(&mut writer) {
+                if live_host.is_some()
+                    && writer.waits_for().is_none()
+                    && !WATCH_STOP.load(Ordering::Relaxed)
+                {
+                    // The layout look rides on the divider look and reads the same
+                    // `tree` answer, so at rest cmux is asked once a second, exactly
+                    // as before layout sync existed. A sync that is in the middle of
+                    // a change it started (a split whose answer is missing) does not
+                    // wait for a slowed down divider look: it reads on its own.
+                    let divider_tree = if dividers.is_due() {
+                        crate::layout_sync::LayoutSync::read_tree(&mut writer).ok()
+                    } else {
+                        None
+                    };
+                    let divider_needs = match divider_tree.as_ref() {
+                        Some(tree) => dividers.look_with_tree(&mut writer, tree),
+                        None => dividers.look(&mut writer),
+                    };
+                    if divider_needs && !WATCH_STOP.load(Ordering::Relaxed) {
                         watch_project(m, &mut writer)?;
                         dividers.note_projection();
+                        layout_sync.note_projection();
+                    }
+                    // Two looks never wait on the same silent Herdr twice in one turn:
+                    // when the divider look already timed out on it, the layout look
+                    // would only stack a second 5 s wait, and a stop even a third.
+                    let herdr_is_silent = dividers.report["state"] == json!("paused")
+                        && dividers.report["reason"]
+                            .as_str()
+                            .is_some_and(|reason| reason.contains(crate::socket::NO_ANSWER));
+                    let layout_needs = if herdr_is_silent || WATCH_STOP.load(Ordering::Relaxed) {
+                        false
+                    } else {
+                        match divider_tree.as_ref() {
+                            Some(tree) => layout_sync.look_with_tree(&mut writer, tree),
+                            None if layout_sync.has_open_work() && layout_sync.is_due() => {
+                                layout_sync.look(&mut writer)
+                            }
+                            None => false,
+                        }
+                    };
+                    if layout_needs && !WATCH_STOP.load(Ordering::Relaxed) {
+                        watch_project(m, &mut writer)?;
+                        dividers.note_projection();
+                        layout_sync.note_projection();
                     }
                     stream.note_dividers(&dividers.report);
+                    stream.note_layout(&layout_sync.report);
                 }
             } else {
                 watch_project(m, &mut writer)?;
