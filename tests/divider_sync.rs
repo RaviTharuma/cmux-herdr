@@ -261,10 +261,7 @@ fn a_late_cmux_does_not_undo_a_herdr_drag() {
 
 /// True when this sentinel file of the one-shot write gate exists.
 fn gate_is(run: &Run, name: &str, stage: &str) -> bool {
-    run.temp
-        .path()
-        .join(format!("{name}.{stage}"))
-        .exists()
+    run.temp.path().join(format!("{name}.{stage}")).exists()
 }
 
 fn wait_gate(run: &Run, name: &str, stage: &str) -> bool {
