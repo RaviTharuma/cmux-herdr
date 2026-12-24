@@ -17,6 +17,8 @@ mod control;
 mod divider;
 #[path = "../src/engine.rs"]
 mod engine;
+#[path = "../src/event_stream.rs"]
+mod event_stream;
 #[path = "../src/handoff.rs"]
 mod handoff;
 #[path = "../src/host.rs"]
@@ -27,6 +29,8 @@ mod impose;
 mod io;
 #[path = "../src/layout.rs"]
 mod layout;
+#[path = "../src/layout_sync.rs"]
+mod layout_sync;
 #[path = "../src/lifecycle.rs"]
 mod lifecycle;
 #[path = "../src/live.rs"]

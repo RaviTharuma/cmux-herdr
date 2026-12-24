@@ -30,6 +30,10 @@ pub struct ViewerWriter {
     pub has_left_tabs: bool,
     /// What `watch` said last about the tabs that stay without a viewer.
     pub left_notes: Vec<String>,
+    /// True when `watch` owns this writer (`for_watch`).
+    pub is_watch: bool,
+    /// Ask `watch` to restore any hand-closed (`hidden`) viewers once.
+    pub restore_hidden: bool,
     /// When a person asked for the viewers, so also tabs that were given up count.
     pub restore_asked_ms: Option<i64>,
     /// The newest request that was carried out.
@@ -75,6 +79,7 @@ impl ViewerWriter {
         let is_known = is_name && record["requested_workspace"].as_str() == workspace;
         let uuid = record["cmux_workspace_uuid"].as_str();
         let mut writer = Self::default();
+        writer.is_watch = true;
         writer.workspace_uuid = uuid.filter(|_| is_known).map(str::to_string);
         writer
     }

@@ -227,6 +227,35 @@ impl FakeHerdr {
         split["ratio"].as_f64().unwrap()
     }
 
+    /// Current tab ids in order.
+    pub fn tab_order(&self) -> Vec<String> {
+        self.state().snapshot["tabs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|tab| tab["tab_id"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    /// Current pane ids in snapshot order.
+    pub fn pane_ids(&self) -> Vec<String> {
+        self.state().snapshot["panes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|pane| pane["pane_id"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    /// Move a tab on the Herdr side and emit `tab.moved` when the order changes.
+    pub fn move_tab(&self, tab_id: &str, insert_index: usize) {
+        let _ = move_tab(
+            &json!({"tab_id": tab_id, "insert_index": insert_index}),
+            &mut self.state(),
+        )
+        .unwrap();
+    }
+
     /// Send a global event. `kind` is the dotted subscription name.
     pub fn publish(&self, kind: &str, mut data: Value) -> usize {
         let wire_name = kind.replace('.', "_");
@@ -393,6 +422,9 @@ fn answer_one_request(mut stream: UnixStream, state: &Mutex<HerdrState>) {
         Ok(()) => match state.refusals.get(&method) {
             Some(error) => Err(error.clone()),
             None if method == "layout.set_split_ratio" => move_divider(params, &mut state),
+            None if method == "tab.move" => move_tab(params, &mut state),
+            None if method == "pane.split" => split_pane(params, &mut state),
+            None if method == "pane.close" => close_pane(params, &mut state),
             None => reply_to(&method, params, &state),
         },
     };
@@ -455,6 +487,317 @@ fn move_divider(params: &Value, state: &mut HerdrState) -> Reply {
         subscriber.kinds.contains("layout.updated")
     });
     Ok(json!({"type": "layout_split_ratio_set", "layout": layout}))
+}
+
+fn move_tab(params: &Value, state: &mut HerdrState) -> Reply {
+    let tab_id = params["tab_id"].as_str().unwrap_or_default().to_string();
+    let insert_index = params["insert_index"].as_u64().unwrap_or(0) as usize;
+    let tabs = state.snapshot["tabs"].as_array_mut().unwrap();
+    let Some(current) = tabs.iter().position(|tab| tab["tab_id"] == tab_id) else {
+        return Err(("tab_not_found".into(), format!("tab {tab_id} not found")));
+    };
+    let workspace_id = tabs[current]["workspace_id"]
+        .as_str()
+        .unwrap_or("w1")
+        .to_string();
+    let before: Vec<String> = tabs
+        .iter()
+        .filter_map(|tab| tab["tab_id"].as_str().map(str::to_string))
+        .collect();
+    let target = insert_index.min(tabs.len());
+    let dest = if target > current { target - 1 } else { target };
+    let moved = tabs.remove(current);
+    tabs.insert(dest, moved);
+    let after: Vec<String> = tabs
+        .iter()
+        .filter_map(|tab| tab["tab_id"].as_str().map(str::to_string))
+        .collect();
+    let reply_tabs = tabs.clone();
+    if after != before {
+        let data = json!({
+            "type": "tab_moved",
+            "insert_index": target,
+            "tab_id": tab_id,
+            "tabs": after,
+            "workspace_id": workspace_id,
+        });
+        let frame = json!({"event": "tab_moved", "data": data});
+        send(state, &frame, |subscriber| {
+            subscriber.kinds.contains("tab.moved")
+        });
+    }
+    Ok(json!({"type": "tab_list", "tabs": reply_tabs}))
+}
+
+fn layout_to_tree(layout: &Value) -> Value {
+    let splits = layout["splits"].as_array().unwrap();
+    let panes: Vec<String> = layout["panes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|pane| pane["pane_id"].as_str().unwrap().to_string())
+        .collect();
+    let mut by_path = HashMap::new();
+    for split in splits {
+        let path = split["id"].as_str().unwrap().splitn(3, '_').nth(2).unwrap();
+        by_path.insert(if path == "root" { "" } else { path }, split);
+    }
+    fn build(
+        path: &str,
+        by_path: &HashMap<&str, &Value>,
+        leaves: &mut impl Iterator<Item = String>,
+    ) -> Value {
+        let Some(split) = by_path.get(path) else {
+            return json!(leaves.next().unwrap());
+        };
+        json!([
+            split["direction"],
+            split["ratio"],
+            build(&format!("{path}0"), by_path, leaves),
+            build(&format!("{path}1"), by_path, leaves),
+        ])
+    }
+    let mut leaves = panes.into_iter();
+    build("", &by_path, &mut leaves)
+}
+
+fn replace_leaf_in_tree(tree: &Value, target: &str, replacement: &Value) -> Option<Value> {
+    if let Some(leaf) = tree.as_str() {
+        return (leaf == target).then(|| replacement.clone());
+    }
+    let arr = tree.as_array()?;
+    if let Some(first) = replace_leaf_in_tree(&arr[2], target, replacement) {
+        return Some(json!([arr[0], arr[1], first, arr[3]]));
+    }
+    if let Some(second) = replace_leaf_in_tree(&arr[3], target, replacement) {
+        return Some(json!([arr[0], arr[1], arr[2], second]));
+    }
+    None
+}
+
+/// Drop a leaf from a layout tree: the parent split collapses into the sibling.
+/// Outer None: the leaf is not in this tree. Inner None: this whole tree is the leaf.
+fn remove_leaf_from_tree(tree: &Value, target: &str) -> Option<Option<Value>> {
+    if tree.as_str() == Some(target) {
+        return Some(None);
+    }
+    let arr = tree.as_array()?;
+    for (child, other) in [(2usize, 3usize), (3, 2)] {
+        if let Some(inner) = remove_leaf_from_tree(&arr[child], target) {
+            return Some(Some(match inner {
+                // The child split collapsed into its own sibling.
+                None => arr[other].clone(),
+                Some(rebuilt) => {
+                    if child == 2 {
+                        json!([arr[0], arr[1], rebuilt, arr[3]])
+                    } else {
+                        json!([arr[0], arr[1], arr[2], rebuilt])
+                    }
+                }
+            }));
+        }
+    }
+    None
+}
+
+fn close_pane(params: &Value, state: &mut HerdrState) -> Reply {
+    let pane_id = params["pane_id"].as_str().unwrap_or_default().to_string();
+    let Some(pane) = find_pane(state, &pane_id).cloned() else {
+        return Err(("pane_not_found".into(), format!("pane {pane_id} not found")));
+    };
+    let tab_id = pane["tab_id"].as_str().unwrap_or_default().to_string();
+    let panes_in_tab: Vec<String> = state.snapshot["panes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|pane| pane["tab_id"] == tab_id)
+        .filter_map(|pane| pane["pane_id"].as_str().map(str::to_string))
+        .collect();
+    if panes_in_tab.len() < 2 {
+        return Err((
+            "invalid_request".into(),
+            format!("pane {pane_id} is the last pane of its tab"),
+        ));
+    }
+    let layouts = state.snapshot["layouts"].as_array_mut().unwrap();
+    if let Some(layout_pos) = layouts.iter().position(|layout| layout["tab_id"] == tab_id) {
+        let has_tree = layouts[layout_pos]["panes"].as_array().is_some()
+            && layouts[layout_pos]["splits"]
+                .as_array()
+                .is_some_and(|splits| {
+                    !splits.is_empty() && splits.iter().all(|split| split["direction"].is_string())
+                });
+        if has_tree {
+            let tree = layout_to_tree(&layouts[layout_pos]);
+            if let Some(Some(new_tree)) = remove_leaf_from_tree(&tree, &pane_id) {
+                let mut rebuilt = tab_layout(&tab_id, &new_tree);
+                rebuilt["workspace_id"] = layouts[layout_pos]["workspace_id"].clone();
+                if layouts[layout_pos]["focused_pane_id"] == json!(pane_id) {
+                    if let Some(first) = new_tree_leaf(&new_tree) {
+                        rebuilt["focused_pane_id"] = json!(first);
+                    }
+                }
+                layouts[layout_pos] = rebuilt;
+            }
+        }
+    }
+    let panes = state.snapshot["panes"].as_array_mut().unwrap();
+    if let Some(pos) = panes.iter().position(|pane| pane["pane_id"] == pane_id) {
+        panes.remove(pos);
+    }
+    if let Some(tabs) = state.snapshot["tabs"].as_array_mut() {
+        if let Some(tab) = tabs.iter_mut().find(|tab| tab["tab_id"] == tab_id) {
+            let count = tab["pane_count"].as_i64().unwrap_or(2);
+            tab["pane_count"] = json!(count - 1);
+        }
+    }
+    Ok(json!({"type": "ok"}))
+}
+
+fn new_tree_leaf(tree: &Value) -> Option<String> {
+    if let Some(leaf) = tree.as_str() {
+        return Some(leaf.to_string());
+    }
+    tree.as_array()
+        .and_then(|arr| new_tree_leaf(&arr[2]).or_else(|| new_tree_leaf(&arr[3])))
+}
+
+fn split_pane(params: &Value, state: &mut HerdrState) -> Reply {
+    // Herdr splits the focused pane when the request does not name one. Fixtures
+    // without layout focus still mark a pane as focused, or carry one pane only.
+    let focused_in_layout = state.snapshot["layouts"][0]["focused_pane_id"].as_str();
+    let focused_in_panes = || {
+        state.snapshot["panes"]
+            .as_array()?
+            .iter()
+            .find(|pane| pane["focused"] == json!(true))?
+            .get("pane_id")?
+            .as_str()
+    };
+    let first_pane = || {
+        state.snapshot["panes"]
+            .as_array()?
+            .first()?
+            .get("pane_id")?
+            .as_str()
+    };
+    let target = params["target_pane_id"]
+        .as_str()
+        .or(focused_in_layout)
+        .or_else(focused_in_panes)
+        .or_else(first_pane)
+        .unwrap_or_default()
+        .to_string();
+    let Some(source) = find_pane(state, &target).cloned() else {
+        return Err(("pane_not_found".into(), format!("pane {target} not found")));
+    };
+    let tab_id = source["tab_id"].as_str().unwrap().to_string();
+    let workspace_id = source["workspace_id"].as_str().unwrap_or("w1").to_string();
+    let direction = params["direction"].as_str().unwrap_or("right");
+    let ratio = params["ratio"].as_f64().unwrap_or(0.5).clamp(0.1, 0.9);
+    let focus = params["focus"].as_bool().unwrap_or(false);
+    let next_index = state.snapshot["panes"].as_array().unwrap().len() + 1;
+    let new_pane_id = format!("p_split_{next_index}");
+    let terminal_id = format!("term_split_{next_index}");
+    let replacement = match direction {
+        "left" => json!(["right", ratio, new_pane_id, target]),
+        "right" => json!(["right", ratio, target, new_pane_id]),
+        "up" => json!(["down", ratio, new_pane_id, target]),
+        "down" => json!(["down", ratio, target, new_pane_id]),
+        other => {
+            return Err((
+                "invalid_request".into(),
+                format!("unknown direction {other}"),
+            ))
+        }
+    };
+    let layouts = state.snapshot["layouts"].as_array_mut().unwrap();
+    let Some(layout_pos) = layouts.iter().position(|layout| layout["tab_id"] == tab_id) else {
+        return Err(("layout_not_found".into(), "layout target not found".into()));
+    };
+    // A fixture without a full split tree cannot be split geometrically. Real Herdr
+    // always has one; accept the write without changing the layout there.
+    let has_tree = layouts[layout_pos]["panes"].as_array().is_some()
+        && layouts[layout_pos]["splits"]
+            .as_array()
+            .is_some_and(|splits| {
+                !splits.is_empty() && splits.iter().all(|split| split["direction"].is_string())
+            });
+    if !has_tree {
+        let pane_info = json!({
+            "pane_id": new_pane_id,
+            "terminal_id": terminal_id,
+            "tab_id": tab_id,
+            "workspace_id": workspace_id,
+            "focused": focus,
+            "agent_status": "unknown",
+        });
+        state.snapshot["panes"]
+            .as_array_mut()
+            .unwrap()
+            .push(pane_info.clone());
+        return Ok(json!({"type": "pane_info", "pane": pane_info}));
+    }
+    let old_focused = layouts[layout_pos]["focused_pane_id"].clone();
+    let tree = layout_to_tree(&layouts[layout_pos]);
+    let new_tree = replace_leaf_in_tree(&tree, &target, &replacement).ok_or_else(|| {
+        (
+            "pane_not_found".into(),
+            format!("pane {target} not in layout"),
+        )
+    })?;
+    let mut rebuilt = tab_layout(&tab_id, &new_tree);
+    rebuilt["workspace_id"] = json!(workspace_id);
+    rebuilt["focused_pane_id"] = if focus {
+        json!(new_pane_id)
+    } else {
+        old_focused
+    };
+    let focused_id = rebuilt["focused_pane_id"].clone();
+    if let Some(panes) = rebuilt["panes"].as_array_mut() {
+        for pane in panes {
+            pane["focused"] = json!(pane["pane_id"] == focused_id);
+        }
+    }
+    layouts[layout_pos] = rebuilt.clone();
+    if focus {
+        for pane in state.snapshot["panes"].as_array_mut().unwrap() {
+            pane["focused"] = json!(false);
+        }
+    }
+    let pane_info = json!({
+        "pane_id": new_pane_id,
+        "terminal_id": terminal_id,
+        "tab_id": tab_id,
+        "workspace_id": workspace_id,
+        "focused": focus,
+        "agent_status": "unknown",
+    });
+    state.snapshot["panes"]
+        .as_array_mut()
+        .unwrap()
+        .push(pane_info.clone());
+    if let Some(tabs) = state.snapshot["tabs"].as_array_mut() {
+        if let Some(tab) = tabs.iter_mut().find(|tab| tab["tab_id"] == tab_id) {
+            let count = tab["pane_count"].as_i64().unwrap_or(1);
+            tab["pane_count"] = json!(count + 1);
+        }
+    }
+    let created_frame = json!({
+        "event": "pane_created",
+        "data": {"type": "pane_created", "pane": pane_info}
+    });
+    send(state, &created_frame, |subscriber| {
+        subscriber.kinds.contains("pane.created")
+    });
+    let layout_frame = json!({
+        "event": "layout_updated",
+        "data": {"type": "layout_updated", "layout": rebuilt}
+    });
+    send(state, &layout_frame, |subscriber| {
+        subscriber.kinds.contains("layout.updated")
+    });
+    Ok(json!({"type": "pane_info", "pane": pane_info}))
 }
 
 fn reply_to(method: &str, params: &Value, state: &HerdrState) -> Reply {
@@ -643,9 +986,32 @@ fn text(value: &Value) -> String {
         .map_or_else(|| value.to_string(), str::to_string)
 }
 
+/// Write an executable file atomically. The write itself must not happen in this
+/// process: the tests run in parallel threads and a thread that forks for a
+/// `Command` in the same moment inherits every open descriptor, so the child
+/// would hold the half-written file open for writing until its exec. Any exec of
+/// the file in that window is refused with ETXTBSY ("Text file busy"). A helper
+/// process writes the file instead: it is single-threaded, never forks after
+/// opening it, and closes it before the rename, so no process ever holds the
+/// file open for writing.
 pub fn write_executable(path: &Path, body: &str) {
-    fs::write(path, body).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    let temp = path.with_extension("exec.tmp");
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 0755 \"$1\"", "sh"])
+        .arg(&temp)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(body.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+    fs::rename(&temp, path).unwrap();
 }
 
 /// Put a strict cmux 0.65.2 on `directory`. Its state and its call log live in
@@ -855,7 +1221,8 @@ pub fn snapshot(tabs: &[(&str, Value)]) -> Value {
             ids.sort_by_key(|id| id.to_string());
             ids.into_iter()
                 .map(|id| {
-                    json!({"pane_id": id, "tab_id": layout["tab_id"], "workspace_id": "w1",
+                    let raw_id = id.as_str().unwrap_or("p");
+                    json!({"pane_id": id, "terminal_id": format!("term_{raw_id}"), "tab_id": layout["tab_id"], "workspace_id": "w1",
                 "focused": id == &layouts[0]["focused_pane_id"], "agent_status": "unknown"})
                 })
                 .collect::<Vec<_>>()

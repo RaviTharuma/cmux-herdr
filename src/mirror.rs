@@ -579,6 +579,9 @@ pub fn plan_mirror(
                 tab_root_surface.insert(item.tab_id.clone(), value.clone());
             }
         }
+        if entry.is_some_and(|value| value.get("hidden") == Some(&json!(true))) {
+            continue;
+        }
         if let Some(surface) = surface {
             let is_renamed = !prior_title.is_empty() && prior_title != item.title;
             if is_renamed && !title_locked && !is_left(&item.pane_id) {
@@ -645,7 +648,16 @@ pub fn plan_mirror(
         }
     }
 
-    let ours = || desired.iter().filter(|item| !is_left(&item.pane_id));
+    let is_hidden_pane = |pane_id: &str| {
+        existing_mirrors
+            .and_then(|all| all.get(pane_id))
+            .is_some_and(crate::layout_sync::is_hidden)
+    };
+    let ours = || {
+        desired
+            .iter()
+            .filter(|item| !is_left(&item.pane_id) && !is_hidden_pane(&item.pane_id))
+    };
     if sync_ratios {
         for item in ours() {
             let Some(ratio) = item.split_ratio.filter(|_| item.role == "split") else {
@@ -698,7 +710,9 @@ pub fn plan_mirror(
             })
         });
         let is_new = |item: &&DesiredMirror| {
-            prior_focused != Some(item.pane_id.as_str()) && !is_left(&item.pane_id)
+            prior_focused != Some(item.pane_id.as_str())
+                && !is_left(&item.pane_id)
+                && !is_hidden_pane(&item.pane_id)
         };
         if let Some(item) = focused.filter(is_new) {
             actions.push(base_action(
@@ -1766,7 +1780,7 @@ pub fn read_size_authority() -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-fn attach_command(pane_id: &str) -> String {
+pub(crate) fn attach_command(pane_id: &str) -> String {
     attach_argv(pane_id)
         .iter()
         .map(|arg| bridge::shell_quote(arg))
@@ -1872,7 +1886,13 @@ fn root_surfaces(plan: &MirrorPlan, mirrors: &Map<String, Value>) -> Vec<String>
     let mut roots: Vec<&MirrorAction> = plan
         .actions
         .iter()
-        .filter(|action| action.role == "tab-root" && !is_left(mirrors.get(&action.pane_id)))
+        .filter(|action| {
+            action.role == "tab-root"
+                && !is_left(mirrors.get(&action.pane_id))
+                && !mirrors
+                    .get(&action.pane_id)
+                    .is_some_and(crate::layout_sync::is_hidden)
+        })
         .filter(|action| matches!(action.op.as_str(), "keep" | "rename" | "create_tab"))
         .collect();
     roots.sort_by_key(|action| action.tab_index);
@@ -2915,6 +2935,55 @@ pub fn mirror_to_cmux_with_snapshot(
         );
         if is_asked_for {
             cmux.finish_request();
+        }
+        if !dry_run && prune && !is_restore {
+            // `watch` hides a viewer that was closed by hand instead of recreating it;
+            // explicit `mirror` (without `watch`) or `watch --restore-hidden` clears `hidden`.
+            let restore_hidden = cmux.restore_hidden || !cmux.is_watch;
+            let boot_id = viewers::read_boot_id(cmux).ok().flatten();
+            // The listing knows one workspace only, so a missing surface is a close
+            // only when the whole of cmux does not have it either. That second read
+            // runs just then, not in every round.
+            let desired_ids: std::collections::HashSet<&str> =
+                desired.iter().map(|item| item.pane_id.as_str()).collect();
+            let misses = entries.iter().any(|(pane_id, entry)| {
+                desired_ids.contains(pane_id.as_str())
+                    && !crate::layout_sync::is_hidden(entry)
+                    && entry["is_left"] != json!(true)
+                    && viewer_surface(entry)
+                        .is_some_and(|surface| !listing.live_ids.contains(surface))
+            });
+            let global_ids = misses
+                .then(|| viewers::read_global_surface_ids(cmux).ok())
+                .flatten()
+                .unwrap_or_else(|| listing.live_ids.clone());
+            crate::layout_sync::mark_hand_closed(
+                entries,
+                &desired,
+                &listing,
+                &global_ids,
+                boot_id.as_deref(),
+                restore_hidden,
+            );
+            cmux.restore_hidden = false;
+        } else if !dry_run && (cmux.restore_hidden || !cmux.is_watch) {
+            crate::layout_sync::clear_hidden(entries);
+            cmux.restore_hidden = false;
+        }
+        for item in &desired {
+            if let Some(entry) = entries.get_mut(&item.pane_id) {
+                if let Some(pane) = snapshot.panes.iter().find(|p| p.pane_id == item.pane_id) {
+                    if let Some(tid) = crate::layout_sync::pane_terminal_id(pane) {
+                        if entry["terminal_id"].as_str().is_some_and(|old| old != tid) {
+                            // Herdr restarted / reused pane id: clear baseline tab_index so
+                            // `plan_mirror` re-syncs Herdr's layout to cmux instead of treating
+                            // stale cmux state as authoritative.
+                            entry["tab_index"] = Value::Null;
+                        }
+                        entry["terminal_id"] = json!(tid);
+                    }
+                }
+            }
         }
         cmux.has_left_tabs = restored.has_waiting;
         live_ids = Some(listing.live_ids);

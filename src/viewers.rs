@@ -199,6 +199,25 @@ pub fn read_boot_id<R: CmuxRunner>(runner: &mut R) -> Result<Option<String>, Mir
     }
 }
 
+/// Every surface id and ref in the whole of cmux, across all workspaces. A hand-close
+/// is only what is missing here: a surface in another workspace (after the person moved
+/// it, or after the workspace of the plugin moved by its place) is still alive, and the
+/// workspace-scoped `Listing::live_ids` must never count as a close.
+pub fn read_global_surface_ids<R: CmuxRunner>(
+    runner: &mut R,
+) -> Result<HashSet<String>, MirrorError> {
+    let args = [
+        "--id-format".to_string(),
+        "both".to_string(),
+        "tree".to_string(),
+        "--all".to_string(),
+    ];
+    let tree = cmux_json_with(runner, &args, None)?;
+    let mut ids = HashSet::new();
+    collect_ids(&tree, &mut ids);
+    Ok(ids)
+}
+
 impl Listing {
     fn find(&self, id: &str) -> Option<&Tab> {
         let is_it = |tab: &&Tab| tab.uuid.eq_ignore_ascii_case(id) || tab.reference == id;
@@ -276,6 +295,11 @@ impl Listing {
                 entries.insert(item.pane_id.clone(), entry.clone());
             }
         }
+    }
+
+    pub fn is_plain_idle_shell(&self, surface: &str) -> bool {
+        self.find(surface)
+            .is_some_and(|tab| matches!(tab.program, Program::Shell))
     }
 
     /// Tabs of ours where no viewer runs.

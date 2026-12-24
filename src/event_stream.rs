@@ -44,6 +44,8 @@ pub struct EventStream {
     last_refresh_ms: Option<i64>,
     /// What `DividerSync` found last.
     dividers: Value,
+    /// What `LayoutSync` found last.
+    layout: Value,
     record_path: Option<PathBuf>,
     is_hidden: bool,
     /// This process took over from the one that wrote the record.
@@ -65,6 +67,7 @@ impl EventStream {
             last_rejection: None,
             last_refresh_ms: None,
             dividers: Value::Null,
+            layout: Value::Null,
             record_path,
             is_hidden: false,
             may_replace: false,
@@ -218,6 +221,14 @@ impl EventStream {
         }
     }
 
+    /// Remember two-way layout sync state and hidden viewer count, for `doctor`.
+    pub fn note_layout(&mut self, report: &Value) {
+        if self.layout != *report {
+            self.layout = report.clone();
+            self.write_record();
+        }
+    }
+
     fn note_rejection(&mut self, reason: String) {
         if self.last_rejection.as_ref().map(|(last, _)| last) != Some(&reason) {
             eprintln!("cmux-herdr watch: Herdr refused the event stream: {reason}");
@@ -265,6 +276,7 @@ impl EventStream {
             "last_rejection_ms": self.last_rejection.as_ref().map(|(_, at)| at),
             "last_refresh_ms": self.last_refresh_ms,
             "dividers": self.dividers,
+            "layout": self.layout,
         });
         // The record is a diagnostic. A full disk must not stop the mirror.
         let _ = atomic_write(path, &record);
