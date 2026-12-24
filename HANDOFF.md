@@ -1,6 +1,6 @@
 # Handoff
 
-Last updated: 2026-12-24 (viewers get a PATH with herdr; v0.8.2 in preparation on release/0.8.x). Read docs/superpowers/specs/2026-12-16-native-sync-design.md first.
+Last updated: 2026-12-24 (v0.8.2 published from release/0.8.x: viewers get a PATH with herdr, #111 and #112). Read docs/superpowers/specs/2026-12-16-native-sync-design.md first.
 
 ```toon
 work[7]{order,item,branch,state}:
@@ -61,7 +61,7 @@ child-exit or focus behavior.
 
 ## Packaging
 
-The maintenance tag v0.8.1 must be published before the main packaging PR is merged. Main reconnect and restore remain unreleased.
+v0.8.2 is published from release/0.8.x and main carries its packaging version. Main reconnect and restore remain unreleased. The viewer PATH was checked in the untouched cmux 0.65.2 app, opened with `PATH=/usr/bin:/bin`, with a Herdr session of its own: v0.8.1 failed, v0.8.2 showed both panes, took typing and followed a new and a closed tab.
 
 ## Gotchas
 
