@@ -73,6 +73,13 @@
 
 # The board lives only on the shared Dolt server. This repo is public, so never
 # sync it to a git remote: no sync.remote, local-only disables bd dolt push/pull,
-# bd sync and bd dolt remote add, and no federation peer may be added.
+# bd sync and bd dolt remote add, and no federation peer may be added. Backups
+# stay off too: bd backup can target a remote that local-only does not cover.
 dolt:
     local-only: true
+backup:
+    enabled: false
+    git-push: false
+export:
+    auto: false
+    git-add: false

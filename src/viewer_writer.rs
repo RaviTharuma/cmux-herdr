@@ -4,9 +4,12 @@
 //! tabs have different hosts, and can still mirror the same Herdr into the same
 //! workspace. The lease is the one from `handoff`, under a key of its own.
 
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
+
 use serde_json::{json, Value};
 
-use crate::bridge::CmdOutput;
+use crate::bridge::{self, CmdOutput};
 use crate::handoff::{self, lease_ttl_ms, now_ms, WriterLease};
 use crate::live;
 use crate::mirror::{CmuxRunner, MirrorError, SystemCmuxRunner};
@@ -202,6 +205,46 @@ impl Drop for ViewerWriter {
 impl CmuxRunner for ViewerWriter {
     fn run(&mut self, args: &[String], workspace: Option<&str>) -> Result<CmdOutput, MirrorError> {
         self.renew()?;
-        SystemCmuxRunner.run(args, workspace)
+        let Some(lease) = self.lease.clone() else {
+            return SystemCmuxRunner.run(args, workspace);
+        };
+        // A slow command is no hang: the lease stays alive while cmux works, or a
+        // waiting watch takes over from one that is still running. A stopped
+        // process stops this thread too, and still loses the lease.
+        let (output, lease) = std::thread::scope(|scope| {
+            let (done, is_done) = mpsc::channel::<()>();
+            let beat = scope.spawn(move || keep_alive(lease, is_done));
+            let output = SystemCmuxRunner.run(args, workspace);
+            drop(done);
+            (output, beat.join().ok().flatten())
+        });
+        self.is_lost = lease.is_none();
+        self.lease = lease;
+        output
+    }
+}
+
+/// Heartbeat the lease until `is_done` hangs up. None when another process took it.
+/// The beat stops a little after the command timeout: a command that never returns
+/// then loses the lease like a hung process, instead of holding it forever.
+fn keep_alive(mut lease: WriterLease, is_done: mpsc::Receiver<()>) -> Option<WriterLease> {
+    let give_up = Instant::now() + bridge::DEFAULT_TIMEOUT + Duration::from_secs(5);
+    loop {
+        if Instant::now() >= give_up {
+            // No more beats; the next `renew` finds out whether it was taken over.
+            let _ = is_done.recv();
+            return Some(lease);
+        }
+        let age = now_ms() - lease.heartbeat_ms;
+        let wait = (lease_ttl_ms() / 3 - age).max(100) as u64;
+        if is_done.recv_timeout(Duration::from_millis(wait)) != Err(RecvTimeoutError::Timeout) {
+            return Some(lease);
+        }
+        match handoff::heartbeat_writer(&lease, "", "") {
+            Ok(Some(renewed)) => lease = renewed,
+            Ok(None) => return None,
+            // The next beat tries again; `renew` reports a lasting failure.
+            Err(_) => {}
+        }
     }
 }

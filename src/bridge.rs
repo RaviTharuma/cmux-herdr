@@ -42,7 +42,7 @@ impl BridgeError {
 type Result<T> = std::result::Result<T, BridgeError>;
 
 /// Default subprocess timeout Python passes to `run_cmd` (`timeout=15.0`).
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Limit for one answer of Herdr.
 pub const API_TIMEOUT: Duration = Duration::from_secs(8);
 

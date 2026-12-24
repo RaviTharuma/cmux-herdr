@@ -689,6 +689,8 @@ def main(argv):
         # "sleep" holds a command up for some seconds: a plain number on every
         # call, [seconds, times] only the first that many.
         hold = state.get("sleep", {}).get(args[0] if args else "", 0)
+        # The help text of the real app comes at once, also when the command is slow.
+        hold = 0 if "--help" in args else hold
         if isinstance(hold, list):
             seconds, times = hold
             spent = state.setdefault("sleep_spent", {})
