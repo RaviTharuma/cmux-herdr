@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "server",
+  "dolt_database": "cmux_herdr",
+  "project_id": "fa753774-4187-42a9-b5db-548b37430c9c"
+}

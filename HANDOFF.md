@@ -1,6 +1,6 @@
 # Handoff
 
-Last updated: 2026-12-24 (v0.8.2 published from release/0.8.x: viewers get a PATH with herdr, #111 and #112). Read docs/superpowers/specs/2026-12-16-native-sync-design.md first.
+Last updated: 2026-12-24 (v0.8.2 published from release/0.8.x: viewers get a PATH with herdr, #111 and #112; Beads board added, see Tasks). Read docs/superpowers/specs/2026-12-16-native-sync-design.md first.
 
 ```toon
 work[7]{order,item,branch,state}:
@@ -58,6 +58,19 @@ session for the same profile. The PTY regressions and both machine suites passed
 Linux. Repeat pane close, offline startup and typing, and focus restoration in the
 isolated cmux app on the final commit; these tests do not exercise actual cmux
 child-exit or focus behavior.
+
+## Tasks (Beads)
+
+The board is maintainer-only: `bd` in server mode against the Homelab Dolt
+server, database `cmux_herdr`, prefix `cmux-herdr`. Only `.beads/` config is
+tracked; the data stays on the server, because this repo is public.
+`dolt.local-only` disables `bd dolt push/pull`, `bd sync` and
+`bd dolt remote add`; do not add federation peers either. A client supplies
+host, port, user and password through `BEADS_DOLT_SERVER_*` and
+`BEADS_DOLT_PASSWORD`; on the maintainer's machines a `bd` wrapper injects
+them. In a worktree, `bd` resolves its own `.beads/`. Never run `bd init`
+here: the board exists, and from a worktree without `.beads/` it writes into
+the main checkout.
 
 ## Packaging
 
