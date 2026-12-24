@@ -13,4 +13,6 @@ __pycache__/
 .beads/proxieddb/
 *.gate.lock*
 # Issue data must never reach this public repo, not even as a JSONL export.
-.beads/*.jsonl
+.beads/**/*.jsonl*
+.beads/**/*.json
+!.beads/metadata.json

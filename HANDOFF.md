@@ -63,12 +63,14 @@ child-exit or focus behavior.
 
 The board is maintainer-only: `bd` in server mode against the Homelab Dolt
 server, database `cmux_herdr`, prefix `cmux-herdr`. Only `.beads/` config is
-tracked; the data stays on the server and `dolt.local-only` refuses any Dolt
-remote, because this repo is public. A client supplies host, port, user and
-password through `BEADS_DOLT_SERVER_*` and `BEADS_DOLT_PASSWORD`; on the
-maintainer's machines a `bd` wrapper injects them. In a worktree, `bd`
-resolves its own `.beads/`; never run `bd init` from a worktree before
-`.beads/` is on main, or it writes into the main checkout.
+tracked; the data stays on the server, because this repo is public.
+`dolt.local-only` disables `bd dolt push/pull`, `bd sync` and
+`bd dolt remote add`; do not add federation peers either. A client supplies
+host, port, user and password through `BEADS_DOLT_SERVER_*` and
+`BEADS_DOLT_PASSWORD`; on the maintainer's machines a `bd` wrapper injects
+them. In a worktree, `bd` resolves its own `.beads/`. Never run `bd init`
+here: the board exists, and from a worktree without `.beads/` it writes into
+the main checkout.
 
 ## Packaging
 

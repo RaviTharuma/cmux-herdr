@@ -72,6 +72,7 @@
 # - github.token    → use GITHUB_TOKEN env var instead
 
 # The board lives only on the shared Dolt server. This repo is public, so never
-# sync it to a git remote: no sync.remote, and local-only refuses Dolt remotes.
+# sync it to a git remote: no sync.remote, local-only disables bd dolt push/pull,
+# bd sync and bd dolt remote add, and no federation peer may be added.
 dolt:
     local-only: true
