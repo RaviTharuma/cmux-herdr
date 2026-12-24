@@ -5,7 +5,7 @@ cmux source patch. Native first-class nested topology is tracked upstream; this
 file records what the plugin does **not** claim to solve, and what is still
 open on each path.
 
-As of **2026-12-16**. The errors/lackings freeze is from 2026-08-19.
+As of **2026-12-24**. The errors/lackings freeze is from 2026-08-19.
 
 ## Live upstream artifacts
 
