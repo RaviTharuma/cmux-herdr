@@ -45,7 +45,7 @@ Cross-links: PR and issue reference each other; both point back here as the fall
 - Hermetic Cargo checks (`./scripts/test.sh`).
 - State and workspaces of the machines saved in Herdr (`machines`), and commands
   for one of them (`--machine NAME`). `machines open` shows them as groups in the
-  cmux sidebar, `machines watch` keeps them current. Unreleased.
+  cmux sidebar, `machines watch` keeps them current.
 
 ## Explicit limitations (not bugs)
 

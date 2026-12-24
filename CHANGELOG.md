@@ -5,10 +5,33 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.9.0] - 2026-12-24
+
+The first feature release since v0.8.0. The plugin survives restarts of Herdr
+and cmux, follows dividers and layout in both directions between the two, and
+shows other machines as groups of cmux workspaces. State files written by 0.8.x
+load unchanged; running viewers are replaced cleanly on the next `mirror`. Read
+the upgrade notes below before the jump from 0.8.0.
 
 The cmux side of these changes was checked with a simulated cmux and with a
 modified, isolated copy of cmux 0.65.2, not with the untouched app.
+
+### Upgrade notes from 0.8.x
+
+- No state migration: files written by 0.8.x load unchanged, and entries from
+  before a Herdr restart are detected and refreshed instead of acting on stale
+  pane ids.
+- `layout-apply --tab` now needs `--force`: Herdr closes every pane of that tab,
+  with the programs in them.
+- Outside a Herdr pane, a command that changes Herdr needs `--socket` or
+  `HERDR_SOCKET_PATH` now; read-only commands still pick the default server.
+- A viewer you close by hand in cmux now stays closed instead of coming back
+  at once; the Herdr pane keeps running. `mirror` or `watch --restore-hidden`
+  brings it back.
+- Known limits: renaming a tab in cmux does not rename the Herdr tab (cmux
+  cannot tell a hand rename from a terminal title escape), a mouse drag of a
+  divider reaches Herdr with the next look within a few seconds rather than
+  live, and the untouched cmux app was not part of the automated proofs.
 
 ### Fixed
 

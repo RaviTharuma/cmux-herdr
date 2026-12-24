@@ -32,6 +32,10 @@ Optional LaunchAgent (also dev): `./scripts/install-watch-service.sh`.
 2. You do **not** need macOS, `herdr`, or `cmux` to run the test suite.
    Those binaries are only required for live use.
 3. Read [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
+4. Before building a feature, check whether cmux already has it — the
+   installed version and cmux main. Use the built-in where it exists, build
+   only the missing part, and record what you found in
+   [DECISIONS.md](DECISIONS.md).
 
 ## How to verify a change
 
