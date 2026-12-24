@@ -13,8 +13,8 @@ modified, isolated copy of cmux 0.65.2, not with the untouched app.
 ### Fixed
 
 - Tabs that `watch` or `mirror` opened while another cmux workspace was in front get
-  the Herdr order as soon as their workspace is shown. They used to stay in
-  reverse. Tabs that an older version left that way are sorted when the order in
+  the Herdr order after their workspace is shown, with `watch` at its next resync
+  (up to 30 seconds). They used to stay in reverse. Tabs that an older version left that way are sorted when the order in
   Herdr changes, or when their viewers are opened again.
 - Viewers find `herdr` when cmux was opened with only the PATH of the system, for
   example from the Finder. Without it a viewer could not fall back to the

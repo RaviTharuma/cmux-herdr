@@ -81,6 +81,12 @@ v0.8.2 is published from release/0.8.x and main carries its packaging version. M
 - An empty `tab_index` of a viewer means that its place in cmux is not agreed yet
   (#114). Two-way layout sync (#110) must not read a cmux order without one as a move
   by a person.
+- Tab order (#114, merged as #119) was checked in the untouched cmux 0.65.2 app with a
+  Herdr session of its own: `watch` 0.8.2 kept four tabs in reverse after their
+  workspace came to the front, main sorted them after 25 to 28 seconds. A new tab showed
+  up in order after about 2 seconds; in one early run it was not there after 30.
+- `machines_shows_the_state_and_the_workspaces_of_each_one` fails on a Mac with Herdr
+  from Homebrew: its machine without `herdr` finds the real one. CI has none.
 - An empty cmux resize reply does not establish agreement. The next projection
   reads the divider again before deciding whether another resize is needed.
 - The snapshot a projection runs on can be seconds old when Herdr sends an event
