@@ -424,6 +424,7 @@ fn answer_one_request(mut stream: UnixStream, state: &Mutex<HerdrState>) {
             None if method == "layout.set_split_ratio" => move_divider(params, &mut state),
             None if method == "tab.move" => move_tab(params, &mut state),
             None if method == "pane.split" => split_pane(params, &mut state),
+            None if method == "pane.close" => close_pane(params, &mut state),
             None => reply_to(&method, params, &state),
         },
     };
@@ -572,6 +573,93 @@ fn replace_leaf_in_tree(tree: &Value, target: &str, replacement: &Value) -> Opti
         return Some(json!([arr[0], arr[1], arr[2], second]));
     }
     None
+}
+
+/// Drop a leaf from a layout tree: the parent split collapses into the sibling.
+/// Outer None: the leaf is not in this tree. Inner None: this whole tree is the leaf.
+fn remove_leaf_from_tree(tree: &Value, target: &str) -> Option<Option<Value>> {
+    if tree.as_str() == Some(target) {
+        return Some(None);
+    }
+    let arr = tree.as_array()?;
+    for (child, other) in [(2usize, 3usize), (3, 2)] {
+        if let Some(inner) = remove_leaf_from_tree(&arr[child], target) {
+            return Some(Some(match inner {
+                // The child split collapsed into its own sibling.
+                None => arr[other].clone(),
+                Some(rebuilt) => {
+                    if child == 2 {
+                        json!([arr[0], arr[1], rebuilt, arr[3]])
+                    } else {
+                        json!([arr[0], arr[1], arr[2], rebuilt])
+                    }
+                }
+            }));
+        }
+    }
+    None
+}
+
+fn close_pane(params: &Value, state: &mut HerdrState) -> Reply {
+    let pane_id = params["pane_id"].as_str().unwrap_or_default().to_string();
+    let Some(pane) = find_pane(state, &pane_id).cloned() else {
+        return Err(("pane_not_found".into(), format!("pane {pane_id} not found")));
+    };
+    let tab_id = pane["tab_id"].as_str().unwrap_or_default().to_string();
+    let panes_in_tab: Vec<String> = state.snapshot["panes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|pane| pane["tab_id"] == tab_id)
+        .filter_map(|pane| pane["pane_id"].as_str().map(str::to_string))
+        .collect();
+    if panes_in_tab.len() < 2 {
+        return Err((
+            "invalid_request".into(),
+            format!("pane {pane_id} is the last pane of its tab"),
+        ));
+    }
+    let layouts = state.snapshot["layouts"].as_array_mut().unwrap();
+    if let Some(layout_pos) = layouts.iter().position(|layout| layout["tab_id"] == tab_id) {
+        let has_tree = layouts[layout_pos]["panes"].as_array().is_some()
+            && layouts[layout_pos]["splits"]
+                .as_array()
+                .is_some_and(|splits| {
+                    !splits.is_empty() && splits.iter().all(|split| split["direction"].is_string())
+                });
+        if has_tree {
+            let tree = layout_to_tree(&layouts[layout_pos]);
+            if let Some(Some(new_tree)) = remove_leaf_from_tree(&tree, &pane_id) {
+                let mut rebuilt = tab_layout(&tab_id, &new_tree);
+                rebuilt["workspace_id"] = layouts[layout_pos]["workspace_id"].clone();
+                if layouts[layout_pos]["focused_pane_id"] == json!(pane_id) {
+                    if let Some(first) = new_tree_leaf(&new_tree) {
+                        rebuilt["focused_pane_id"] = json!(first);
+                    }
+                }
+                layouts[layout_pos] = rebuilt;
+            }
+        }
+    }
+    let panes = state.snapshot["panes"].as_array_mut().unwrap();
+    if let Some(pos) = panes.iter().position(|pane| pane["pane_id"] == pane_id) {
+        panes.remove(pos);
+    }
+    if let Some(tabs) = state.snapshot["tabs"].as_array_mut() {
+        if let Some(tab) = tabs.iter_mut().find(|tab| tab["tab_id"] == tab_id) {
+            let count = tab["pane_count"].as_i64().unwrap_or(2);
+            tab["pane_count"] = json!(count - 1);
+        }
+    }
+    Ok(json!({"type": "ok"}))
+}
+
+fn new_tree_leaf(tree: &Value) -> Option<String> {
+    if let Some(leaf) = tree.as_str() {
+        return Some(leaf.to_string());
+    }
+    tree.as_array()
+        .and_then(|arr| new_tree_leaf(&arr[2]).or_else(|| new_tree_leaf(&arr[3])))
 }
 
 fn split_pane(params: &Value, state: &mut HerdrState) -> Reply {

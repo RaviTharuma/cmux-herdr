@@ -547,6 +547,9 @@ impl LayoutSync {
                 return Ok(());
             }
             // Uncertain `pane.split` did not create a pane (or topology changed): never blind-repeat.
+            // More than one new pane in the same window cannot be told apart, so
+            // none of them is closed: closing somebody else's pane is worse than
+            // one pane too many.
             self.ignored_splits.insert(pending.surface_id);
             return Ok(());
         }
@@ -669,6 +672,10 @@ impl LayoutSync {
                         .check_is_free(cmux, &candidate.new_surface_id, true)
                         .is_err()
                     {
+                        // The pane was already created on Herdr. Nothing in cmux
+                        // shows it, so the projection would bring it up as a
+                        // viewer the person never asked for: close it again.
+                        close_unused_pane(&new_pane_id);
                         self.ignored_splits.insert(candidate.new_surface_id);
                         continue;
                     }
@@ -732,6 +739,9 @@ impl LayoutSync {
     ) -> Result<bool, MirrorError> {
         let mut finder = ShellFinder::default();
         if finder.check_is_free(runner, surface_uuid, true).is_err() {
+            // Same as above: nothing in cmux may show this pane, so it is
+            // closed again instead of becoming an unasked-for viewer.
+            close_unused_pane(&pane.pane_id);
             self.ignored_splits.insert(surface_uuid.to_string());
             return Ok(false);
         }
@@ -1032,6 +1042,22 @@ fn adopt_tab_order(viewers: &mut Map<String, Value>, order: &[String]) {
 
 fn describe_one_way(is_wanted: bool, reason: &str) -> Value {
     json!({"state": "one_way", "is_wanted": is_wanted, "reason": reason})
+}
+
+/// Close a pane that adoption created on Herdr but can no longer use, so it
+/// does not come back as a viewer the person never asked for. A close whose
+/// answer does not arrive is not repeated: the pane may be gone, and the next
+/// projection adopting it as a viewer is the safe fallback.
+fn close_unused_pane(pane_id: &str) {
+    let params = json!({"pane_id": pane_id});
+    if let Err(error) = bridge::herdr_api().call("pane.close", params, true) {
+        if !error.is_uncertain {
+            eprintln!(
+                "cmux-herdr watch: an unused split pane stays in Herdr: {}",
+                error.message
+            );
+        }
+    }
 }
 
 fn count_hidden_from_disk() -> usize {

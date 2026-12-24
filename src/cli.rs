@@ -3671,7 +3671,14 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
                     // as before layout sync existed. A sync that is in the middle of
                     // a change it started (a split whose answer is missing) does not
                     // wait for a slowed down divider look: it reads on its own.
-                    let divider_tree = if dividers.is_due() {
+                    // `--no-cmux-ratios` turns only the divider sync off; the layout
+                    // sync then reads on its own schedule, or it would never run.
+                    let tree_is_due = if dividers.is_enabled() {
+                        dividers.is_due()
+                    } else {
+                        layout_sync.is_due()
+                    };
+                    let divider_tree = if tree_is_due {
                         crate::layout_sync::LayoutSync::read_tree(&mut writer).ok()
                     } else {
                         None

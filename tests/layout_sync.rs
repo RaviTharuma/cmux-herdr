@@ -395,6 +395,45 @@ fn a_viewer_closed_by_hand_never_closes_the_herdr_pane_and_stays_hidden_until_mi
 }
 
 #[test]
+fn no_cmux_ratios_still_syncs_layout_two_way() {
+    // `--no-cmux-ratios` turns only the divider sync off. Two-way layout sync is a
+    // separate feature: a viewer closed by hand must stay hidden, and a tab moved
+    // in cmux must move in Herdr, exactly as without the flag.
+    let run = Run::start(&three_tabs(), json!({}), &["--no-cmux-ratios"], "p1+p2+p3");
+    assert!(
+        run.doctor_says("layout", "two-way"),
+        "layout sync silently off with --no-cmux-ratios: {}",
+        run.doctor("layout")
+    );
+
+    let surface_p2 = run.surface_of("p2").unwrap();
+    run.fake(&["close-surface", "--surface", &surface_p2, "--force"]);
+    assert!(
+        wait_until(SOON, || run.doctor("layout")["hidden"] == json!(1)),
+        "the hand-closed viewer was recreated: {} {}",
+        run.doctor("layout"),
+        run.log("host")
+    );
+    assert_eq!(run.shape(), "p1+p3");
+    assert!(run.herdr.pane_ids().contains(&"p2".to_string()));
+    assert_eq!(run.herdr.requests("pane.close").len(), 0);
+
+    // Move p3 before p1 in cmux -> desired Herdr order [t3, t1, t2].
+    let s1 = run.surface_of("p1").unwrap();
+    let s3 = run.surface_of("p3").unwrap();
+    run.fake(&["reorder-surface", "--surface", &s3, "--before", &s1]);
+    assert!(
+        wait_until(SOON, || {
+            run.herdr.tab_order() == vec!["w1:t3", "w1:t1", "w1:t2"]
+        }),
+        "tab order did not reach Herdr: {:?} {}",
+        run.herdr.tab_order(),
+        run.log("host")
+    );
+    run.assert_settled();
+}
+
+#[test]
 fn restore_hidden_flag_on_watch_brings_back_a_hidden_viewer() {
     let mut run = Run::start(&two_panes(), json!({}), &[], "H0.50(p1,p2)");
     let surface_p2 = run.surface_of("p2").unwrap();
@@ -620,6 +659,54 @@ fn lost_pane_split_reply_adopts_on_reread_and_never_creates_two_panes() {
     sleep(SETTLED);
     assert_eq!(run2.herdr.requests("pane.split").len(), 0);
     assert_eq!(run2.herdr.dropped_requests("pane.split").len(), 1);
+}
+
+#[test]
+fn a_split_adopted_while_the_user_types_closes_its_pane_again() {
+    // pane.split already ran on Herdr when the re-check finds the shell busy.
+    // The pane must not stay as an orphan the projection then mirrors as a
+    // viewer nobody asked for: it is closed again, and the split is left alone.
+    let idle_shell = Shell::start();
+    let run = Run::start(
+        &[("w1:t1", json!("p1"))],
+        json!({}),
+        &["--cmux-splits"],
+        "p1",
+    );
+    // The answer of pane.split never arrives, so adoption waits for the re-read
+    // one look later. In that window the person types at the shell (without
+    // Enter): the re-check before the respawn finds it busy and stops, and the
+    // pane that Herdr already created is closed again instead of staying an orphan.
+    run.herdr.lose_replies("pane.split");
+    let mut shell = idle_shell;
+    let s1 = run.surface_of("p1").unwrap();
+    let surface_ref = run.split_with_shell(&s1, "right", &shell);
+    assert!(
+        wait_until(SOON, || !run.herdr.requests("pane.split").is_empty()),
+        "{}",
+        run.log("host")
+    );
+    // The shell starts a program in the window between the lost split answer
+    // and the re-read: the re-check scans the live processes and finds it busy.
+    shell.run("sleep 30");
+    let _ = surface_ref;
+
+    assert!(
+        wait_until(SOON, || !run.herdr.requests("pane.close").is_empty()),
+        "the orphan pane was never closed: {:?} shape={} surface={:?} {}",
+        run.herdr.pane_ids(),
+        run.shape(),
+        run.surface_of("p_split_2"),
+        run.log("host")
+    );
+    run.assert_settled();
+    assert_eq!(run.herdr.pane_ids(), vec!["p1"]);
+    // The split itself stays what it was: the person's own shell, no viewer.
+    assert_eq!(run.shape(), "H0.50(p1,)");
+    assert!(run.surface_of("p_split_2").is_none());
+    // The busy split is not probed again and again: one split, one close, then rest.
+    assert_eq!(run.herdr.requests("pane.split").len(), 1);
+    assert_eq!(run.herdr.requests("pane.close").len(), 1);
 }
 
 #[test]
