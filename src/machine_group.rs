@@ -5,7 +5,6 @@
 //! loses nothing.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -506,7 +505,7 @@ impl MachineGroup {
     fn make_command(&self, pane_id: &str) -> String {
         let mut argv = vec![
             "/usr/bin/env".into(),
-            format!("PATH={}", shorten_path()),
+            format!("PATH={}", bridge::shorten_path()),
             "CMUX_HERDR_KEEP_VIEWER=1".into(),
         ];
         let set = |name: &&str| Some(format!("{name}={}", std::env::var(name).ok()?));
@@ -803,27 +802,6 @@ fn is_unused<R: CmuxRunner>(runner: &mut R, listing: &CmuxListing, workspace: &V
         return false;
     };
     listing.find_command(surface) == Some(None) && is_free_shell(runner, surface)
-}
-
-/// The directories of `herdr` and `ssh` in their order, and the usual ones. cmux
-/// 0.65.2 loses about every second request from somewhere between 1 and 2 KB on, so
-/// not all of PATH.
-/// shortcut: a ProxyCommand program elsewhere needs its absolute path in the ssh
-/// config, until cmux takes long requests.
-fn shorten_path() -> String {
-    let programs = ["herdr", "ssh"].map(bridge::which);
-    let holds_program = |directory: &&str| {
-        let mut found = programs.iter().flatten();
-        found.any(|program| Path::new(program).parent() == Some(Path::new(directory)))
-    };
-    let path = std::env::var("PATH").unwrap_or_default();
-    let mut directories: Vec<&str> = path.split(':').filter(holds_program).collect();
-    for usual in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
-        if !directories.contains(&usual) {
-            directories.push(usual);
-        }
-    }
-    directories.join(":")
 }
 
 /// This program by an absolute path. The one on PATH stays the same after an

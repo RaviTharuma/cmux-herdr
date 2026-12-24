@@ -12,6 +12,9 @@ modified, isolated copy of cmux 0.65.2, not with the untouched app.
 
 ### Fixed
 
+- Viewers find `herdr` when cmux was opened with only the PATH of the system, for
+  example from the Finder. Without it a viewer could not fall back to the
+  `herdr` command when Herdr refused a read or its answer was too long.
 - The agent skill now requires live Herdr and cmux context before any plugin
   command. Ordinary Herdr work no longer selects the integration merely because
   it mentions panes, agents, delegation or parallel work.
