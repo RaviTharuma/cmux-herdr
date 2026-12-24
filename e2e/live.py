@@ -267,6 +267,21 @@ class Check:
         rows = json.loads(self.ask_cmux("list-panels", "--id-format", "both"))["surfaces"]
         return {row["id"]: row["tmux_start_command"] for row in rows}
 
+    def viewer_panes(self):
+        """UUID of a cmux tab -> the Herdr pane its viewer shows, or None.
+
+        What matters after a cmux restart is that each tab again shows the viewer
+        of its pane. The command line that starts it is not compared: it carries
+        the PATH of the spawning process, which changes inside this check itself
+        (the multi-machine step installs a fake ssh on the PATH the fake cmux
+        inherits, so a viewer respawned after that step reads a different PATH
+        than the one it replaces)."""
+        panes = {}
+        for uuid, command in self.tabs().items():
+            found = re.search(r"attach-pane' '([^']+)'$", command or "")
+            panes[uuid] = found and found.group(1)
+        return panes
+
     def count_new_tabs(self):
         return sum(call.startswith(("new-surface", "new-split")) and "--help" not in call for call in self.cmux_calls())
 
@@ -693,22 +708,22 @@ class Check:
         self.change_cmux(put_shells)
 
     def survives_cmux_restart(self):
-        before, created = self.tabs(), self.count_new_tabs()
+        before, created = self.viewer_panes(), self.count_new_tabs()
         owner = self.start_shells()
         (idle_tab, _), (busy_tab, busy) = owner.items()
         time.sleep(0.5)
         busy.type("sleep 600\r")
         self.restart_cmux(owner, {})
-        expect(wait_for(lambda: self.tabs()[idle_tab] == before[idle_tab], 40), "the tab with an idle shell got no viewer: %s" % self.tabs())
+        expect(wait_for(lambda: self.viewer_panes()[idle_tab] == before[idle_tab], 40), "the tab with an idle shell got no viewer: %s" % self.tabs())
         time.sleep(2 * 3 + 2)
         expect(self.tabs()[busy_tab] is None, "a running program was replaced")
         busy.type("\x03")
-        expect(wait_for(lambda: self.tabs() == before, 40), "tabs: %s, before: %s" % (self.tabs(), before))
+        expect(wait_for(lambda: self.viewer_panes() == before, 40), "tabs: %s, before: %s" % (self.viewer_panes(), before))
         expect(self.count_new_tabs() == created, "more tabs were opened")
         return "the idle shell became a viewer again, the running program stayed until it ended, no new tab"
 
     def keeps_a_typed_line(self):
-        before, created = self.tabs(), self.count_new_tabs()
+        before, created = self.viewer_panes(), self.count_new_tabs()
         owner = self.start_shells()
         (idle_tab, _), (typed_tab, typed) = owner.items()
         # What a shell asks the terminal right after its start does not count.
@@ -717,14 +732,14 @@ class Check:
         waiting = "heredoc> " if shutil.which("zsh") else "> "
         expect(wait_for(lambda: waiting.encode() in typed.shown.split(b"<<EOF")[-1]), "the shell shows %r" % typed.shown[-200:])
         self.restart_cmux(owner, {typed_tab: "$ cat > notes <<EOF\n" + waiting})
-        expect(wait_for(lambda: self.tabs()[idle_tab] == before[idle_tab], 40), "the empty prompt got no viewer: %s" % self.tabs())
+        expect(wait_for(lambda: self.viewer_panes()[idle_tab] == before[idle_tab], 40), "the empty prompt got no viewer: %s" % self.tabs())
         expect(wait_for(lambda: "wait there for Enter" in self.watch_said()), "the watch said: %s" % self.watch_said()[-500:])
         time.sleep(2 * 3 + 2)
         expect(self.tabs()[typed_tab] is None, "the open heredoc is gone")
         # Another cmux tab asks, and the watch does it.
         result = self.plugin("restore", HERDR_SOCKET_PATH=self.herdr.socket, CMUX_SURFACE_ID="surface-other")
         expect(result.returncode == 0 and str(self.watch.pid) in result.stdout, "restore said: %s%s" % (result.stdout, result.stderr))
-        expect(wait_for(lambda: self.tabs() == before, 40), "tabs: %s, before: %s" % (self.tabs(), before))
+        expect(wait_for(lambda: self.viewer_panes() == before, 40), "tabs: %s, before: %s" % (self.viewer_panes(), before))
         expect(self.count_new_tabs() == created, "more tabs were opened")
         return "the watch left a shell with an open heredoc alone and said so; restore in another tab brought the viewer back"
 
