@@ -7,6 +7,14 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-24
+
+### Fixed
+
+- Viewers find `herdr` when cmux was opened with only the PATH of the system, for
+  example from the Finder. Each new tab ended with `herdr was not found in
+  this environment` and left an empty shell.
+
 ## [0.8.1] - 2026-12-20
 
 The cmux side of these changes was checked with a simulated cmux and with a

@@ -2,14 +2,17 @@
 //! the real binary mirrored a Herdr 0.9.5 snapshot into it.
 
 use std::fs;
-use std::process::{Command, Output};
+use std::io::Read;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use serde_json::{json, Value};
 
 mod strict_fakes;
-use strict_fakes::{install_fake_cmux, write_executable, FakeHerdr};
+use strict_fakes::{install_fake_cmux, wait_until, write_executable, FakeHerdr};
 
 /// Commands that earlier versions of the plugin called and cmux 0.65.2 refuses.
 const UNKNOWN: [&str; 10] = [
@@ -375,6 +378,57 @@ fn an_existing_mirror_is_recognised() {
     let report = run.mirror_cleanly(&[]);
     assert_eq!(report["plan"]["created"], json!([]), "{report}");
     assert_eq!(run.cmux()["surfaces"], before);
+}
+
+/// A cmux opened from the Finder or the Dock gives its tabs the PATH of the system,
+/// where neither Homebrew nor a private directory with `herdr` is.
+#[test]
+fn a_viewer_shows_its_pane_with_the_path_of_the_system() {
+    for (is_refused, text) in [(false, "text by the socket"), (true, "text by the command")] {
+        let run = Projection::start(snapshot(&[("w1:t1", json!("p1"))]));
+        run.herdr.set_pane_text("text by the socket");
+        if is_refused {
+            run.herdr.refuse("pane.read", "unsupported", "not here");
+        }
+        write_executable(
+            &run.temp.path().join("herdr"),
+            "#!/bin/sh\necho '{\"result\":{\"read\":{\"text\":\"text by the command\"}}}'\n",
+        );
+        // Otherwise the viewer is the cmux-herdr that this computer has installed.
+        let tested = env!("CARGO_BIN_EXE_cmux-herdr");
+        std::os::unix::fs::symlink(tested, run.temp.path().join("cmux-herdr")).unwrap();
+        run.mirror_cleanly(&[]);
+        let command = run.cmux()["surfaces"][run.surface_of("p1")]["command"].clone();
+        let screen = show_in_system_shell(command.as_str().unwrap(), run.temp.path(), text);
+        assert!(screen.contains(text), "{command}\n{screen}");
+    }
+}
+
+/// Run what cmux got as it does, until `text` shows up, and return the screen.
+fn show_in_system_shell(command: &str, home: &Path, text: &str) -> String {
+    let mut viewer = Command::new("/bin/sh")
+        .args(["-c", &format!("exec {command} 2>&1")])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut screen = viewer.stdout.take().unwrap();
+    let shown = Arc::new(Mutex::new(Vec::new()));
+    let copy = Arc::clone(&shown);
+    thread::spawn(move || {
+        let mut chunk = [0; 4096];
+        while let Ok(size @ 1..) = screen.read(&mut chunk) {
+            copy.lock().unwrap().extend_from_slice(&chunk[..size]);
+        }
+    });
+    let read = || String::from_utf8_lossy(&shown.lock().unwrap()).into_owned();
+    wait_until(Duration::from_secs(20), || read().contains(text));
+    let _ = viewer.kill();
+    viewer.wait().unwrap();
+    read()
 }
 
 #[test]

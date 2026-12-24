@@ -3,7 +3,8 @@
 Locked choices for this repository, newest first.
 
 ```toon
-decisions[21]{date,choice,why}:
+decisions[22]{date,choice,why}:
+  2026-12-24,"Every viewer gets a short PATH with the directory of herdr, not only one of another machine","cmux gives its tabs the PATH it was opened with; from the Finder that is the one of the system, without Homebrew. The whole PATH is too long for cmux 0.65.2"
   2026-12-16,"Viewers close after a read without panes only when Herdr also lists no tabs and no workspaces, and a later run finds the same","Every Herdr tab has a pane, so tabs without panes are a failed read; one wrong read would close every viewer"
   2026-12-16,No fallback for pane.focus and key arrays and format ansi,The API schemas of Herdr 0.8.0 and 0.8.2 have all three and every method the plugin may call
   2026-12-16,No extra probe for resize-pane and reorder-surface and focus-panel and list-panels,All checked cmux releases from 0.62.0 to 0.65.2 have them and older ones already fail the existing probe

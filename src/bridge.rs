@@ -9,6 +9,7 @@
 //! `workspaces_from_list`, `agents_from_list`) are factored out so they can be
 //! golden-tested against Python without spawning subprocesses.
 
+use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
@@ -123,12 +124,34 @@ pub fn which(cmd: &str) -> Option<String> {
     None
 }
 
-fn is_executable(path: &std::path::Path) -> bool {
+fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     match std::fs::metadata(path) {
         Ok(meta) => meta.is_file() && meta.permissions().mode() & 0o111 != 0,
         Err(_) => false,
     }
+}
+
+/// A PATH for a viewer: the directories of `herdr` and `ssh` in their order, and the
+/// usual ones. A cmux opened from the Finder has only the ones of the system. cmux
+/// 0.65.2 loses about every second request from somewhere between 1 and 2 KB on, so
+/// not all of PATH.
+/// shortcut: a ProxyCommand program elsewhere needs its absolute path in the ssh
+/// config, until cmux takes long requests.
+pub fn shorten_path() -> String {
+    let programs = ["herdr", "ssh"].map(which);
+    let holds_program = |directory: &&str| {
+        let mut found = programs.iter().flatten();
+        found.any(|program| Path::new(program).parent() == Some(Path::new(directory)))
+    };
+    let path = std::env::var("PATH").unwrap_or_default();
+    let mut directories: Vec<&str> = path.split(':').filter(holds_program).collect();
+    for usual in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
+        if !directories.contains(&usual) {
+            directories.push(usual);
+        }
+    }
+    directories.join(":")
 }
 
 /// Result of a subprocess run (`subprocess.CompletedProcess` subset).
@@ -296,7 +319,7 @@ pub fn herdr_available() -> bool {
         .ok()
         .filter(|s| !s.is_empty())
     {
-        if std::path::Path::new(&sock).exists() {
+        if Path::new(&sock).exists() {
             return true;
         }
     }
@@ -317,7 +340,7 @@ pub fn cmux_available() -> bool {
         .ok()
         .filter(|s| !s.is_empty())
     {
-        if std::path::Path::new(&sock).exists() {
+        if Path::new(&sock).exists() {
             return true;
         }
     }
