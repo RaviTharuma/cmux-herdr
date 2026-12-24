@@ -71,5 +71,7 @@
 # - linear.api_key  → use LINEAR_API_KEY env var instead
 # - github.token    → use GITHUB_TOKEN env var instead
 
-sync:
-    remote: "git+https://github.com/RaviTharuma/cmux-herdr.git"
+# The board lives only on the shared Dolt server. This repo is public, so never
+# sync it to a git remote: no sync.remote, and local-only refuses Dolt remotes.
+dolt:
+    local-only: true
