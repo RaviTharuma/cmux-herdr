@@ -78,6 +78,9 @@ v0.8.2 is published from release/0.8.x and main carries its packaging version. M
 
 ## Gotchas
 
+- An empty `tab_index` of a viewer means that its place in cmux is not agreed yet
+  (#114). Two-way layout sync (#110) must not read a cmux order without one as a move
+  by a person.
 - An empty cmux resize reply does not establish agreement. The next projection
   reads the divider again before deciding whether another resize is needed.
 - The snapshot a projection runs on can be seconds old when Herdr sends an event
