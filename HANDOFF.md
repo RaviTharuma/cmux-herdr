@@ -1,6 +1,6 @@
 # Handoff
 
-Last updated: 2026-12-24 (v0.8.2 published from release/0.8.x: viewers get a PATH with herdr, #111 and #112; Beads board added, see Tasks; feat/layout-sync rebased onto it, review round 2 running). Read docs/superpowers/specs/2026-12-16-native-sync-design.md first.
+Last updated: 2026-12-24 (release 0.9.0 prepared on top of the published v0.8.2 maintenance release; layout sync merged as #110; Beads board, see Tasks). Read docs/superpowers/specs/2026-12-16-native-sync-design.md first.
 
 ```toon
 work[7]{order,item,branch,state}:
@@ -8,9 +8,9 @@ work[7]{order,item,branch,state}:
   2,Reconnect and restore,feat/reconnect,done
   2b,Small safety fixes after it,fix/reconnect-leftovers,merged as part of #101
   3,Divider resizing,feat/divider-resize,merged as #100 including its pause fixes
-  4,Two-way layout sync,feat/layout-sync,in progress
+  4,Two-way layout sync,feat/layout-sync,merged as #110
   5,Multi-machine navigation,feat/multi-machine,merged as #99 including its late-judgement and error-resilience fixes
-  6,Version PR and notes (no tag without the maintainer's go),release/0.8.x,maintenance release and packaging update in progress
+  6,Version PR and notes (no tag without the maintainer's go),chore/release-0.9.0,release PR prepared; tag and publish are the maintainer's decision
 ```
 
 ## Flaky tests (#106, #107) — fixed in #108

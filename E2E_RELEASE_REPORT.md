@@ -1,72 +1,124 @@
-# cmux-herdr v0.8.0 E2E release report
+# cmux-herdr v0.9.0 E2E release report
 
-Date: 2026-10-07
-Release commit: `8fdbbad95dd35ee6741cd7bea3f1a318d53da2f4`
-Tag: `v0.8.0` (annotated)
-Release: https://github.com/RaviTharuma/cmux-herdr/releases/tag/v0.8.0
-Release workflow: https://github.com/RaviTharuma/cmux-herdr/actions/runs/37664778277
+Date: 2026-12-24
+Release commit: filled in after the merge of this PR; every check below ran on
+the release branch at `d9748be` (version, changelog and documentation truth
+pass) rebased on the main that contains the two-way layout sync. The final
+repeat on the merged main commit is recorded here before the tag decision.
+Tag: none yet — tagging and publishing is the maintainer's decision, this PR
+only prepares it.
 
-## Gate 1 — Full Ubuntu test gate: PASS
+## What was NOT tested
 
-- `./scripts/test.sh` exited 0 on the final v0.8.0 release tree.
-- The gate ran offline packaging fixtures, `cargo fmt --all --check`, strict Clippy, and the locked Rust test suite.
-- Release-tag verification reran the same gate successfully in GitHub Actions.
-- Release PR CI passed on Ubuntu and macOS: https://github.com/RaviTharuma/cmux-herdr/actions/runs/37664516198
+- A real mouse drag of a divider or a real mouse click in the cmux app: no
+  automated path exists; two short manual checks for a person are written down
+  in the release notes draft folder (`mouse-check.md`).
+- The untouched cmux.app: every cmux-side proof runs against a strict fake of
+  cmux 0.65.2 or a modified, isolated copy of it, never the shipping app.
+- A real sleep of the computer: process pauses (SIGSTOP) and clock jumps stand
+  in for it.
+- Older real cmux versions: everything was checked against 0.65.2 behavior only.
+- The proof in the isolated cmux copy on the second Mac is still to be repeated
+  on the final main commit; it cannot run from a Linux host.
 
-## Gate 2 — Real binary smoke: PASS with host-limited paths
+## Gate 1 — full test gate on Linux: PASS
 
-Built with `cargo build --release --locked`; `./target/release/cmux-herdr --version` printed `cmux-herdr 0.8.0`.
-All final smoke commands removed `HERDR_ENV` from the command environment. No command stopped the Herdr server.
+`./scripts/test.sh` exited 0 on the release tree: offline packaging fixtures,
+`cargo fmt --all --check`, strict clippy (`-D warnings`) and the locked Rust
+suite, including the end-to-end behavior suites between a strict fake cmux
+0.65.2 and a strict fake Herdr 0.9.5:
 
-| Command | Status | Evidence |
-| --- | --- | --- |
-| `doctor` | PASS | Exercised the live binary and Herdr socket. It correctly reported Linux cmux compatibility as unsupported and accepted the missing `CMUX_SURFACE_ID` for non-nested inspection. Exit 1 reflects the unavailable macOS cmux host operation. |
-| `status` | PASS | Exit 0. Reported live mixed counts: `{"idle":11,"done":4,"working":1}`. |
-| `tree` | PASS | Exit 0 against the live Herdr socket. |
-| `sync` | BLOCKED | Correct fail-closed exit 1: no complete host fingerprint (`CMUX_SURFACE_ID` + `HERDR_SOCKET_PATH`) on Linux, and no explicit macOS workspace was available. It did not borrow the focused workspace. |
-| `watch` | PASS | Started, attached the mirror, reached the expected unsupported Linux cmux apply boundary, and detached on timeout with `server_stopped=false`. Exit 124 is the five-second smoke timeout. |
+- `layout_sync` 11/11 — two-way layout sync: hand-closed viewers stay hidden
+  without closing the Herdr pane, tab reorders move in Herdr without echo,
+  opt-in split adoption, no double pane after a lost reply, a pane of an
+  aborted adoption is closed again, restarts and failed reads never hide,
+  `--no-cmux-ratios` keeps layout sync alive.
+- `divider_sync` 16/16 — two-way divider sizes without echo or drag rollback.
+- `cmux_restart` 44/44 — viewers return after a cmux restart, unfinished shell
+  text is never overwritten, process pause leads to one full resync.
+- `mirror_parity` 102/102, plus the watch, doctor, machines, event stream and
+  packaging parity suites.
+- GitHub Actions on the release PR: green on ubuntu-latest and macos-15
+  (link recorded on the PR).
 
-The first smoke found a real `status` panic while inserting the first value into a `serde_json::Map`. The release branch changed this to `Map::insert`, added a medium-hard CLI integration flow with repeated `working` plus `done` agents, and passed that focused test and the full gate. The final release binary then returned exit 0 with live mixed status counts.
+## Gate 2 — live check against a real Herdr 0.9.5: PASS (26/26)
 
-## Gate 3 — A04 dependency upgrades: PASS
+`./e2e/live.sh` on the built release binary, real Herdr server of its own,
+Linux x86_64, cmux-herdr 0.9.0 / herdr 0.9.5. Real output:
 
-### sha2 0.11.0
+```
+PASS  unknown session is refused                   attach --session nowhere: exit 1, no state, no cmux call
+PASS  write without a named server is refused      send, close-pane, mirror and attach-pane: exit 1
+PASS  event subscription is acknowledged           doctor reports the event stream for 2 panes
+PASS  tab rename is seen once                      shown after 1.8 s, 2 cmux call(s), none repeated in 33 s
+PASS  pane split is seen once                      shown after 3.2 s, 1 cmux call(s), none repeated in 33 s
+PASS  pane close is seen once                      shown after 1.5 s, 1 cmux call(s), none repeated in 33 s
+PASS  Herdr restart is noticed                     doctor: no stream while Herdr is down, a new one after the start
+PASS  one marker reaches the selected pane only    1 in the pane, 0 in its neighbour, 0 in pane w1:p1 of the second server
+PASS  output flows while nobody types              output arrived without a key press
+PASS  pasted emoji stays intact                    89 bytes are equal, with an emoji across byte 64
+PASS  viewer outlives a Herdr stop                 back after 3.8 s; 10 commands typed offline, none ran; no tab closed
+PASS  viewer outlives a Herdr kill                 back after 0.8 s; 10 commands typed offline, none ran; no tab closed
+PASS  viewer outlives a frozen Herdr               back after 3.7 s; 10 commands typed offline, none ran; no tab closed
+PASS  viewer ends with its pane                    the viewer of the closed pane ended, the other one goes on
+PASS  lost acknowledgement is not sent again       1 request, ran once, the viewer says: delivery uncertain
+PASS  a link to the socket works                   a viewer behind a symbolic link shows its pane, sends keys with Enter and ends with the pane
+PASS  agent rename reads back                      agent.get returns the new name
+PASS  a saved machine is reached by name           marker in pane w1:p1 of the machine only; offline: exit 1 and nothing sent
+PASS  a machine is a group that outlives its link  a new workspace appeared; group, workspaces and viewer outlived a frozen link; keys typed meanwhile never ran
+PASS  terminal mode comes back                     Ctrl-C ended the viewer
+PASS  dividers move both ways and come to rest     cmux to Herdr after 1.6 s; 20 drag steps changed Herdr pane sizes [(52, 29), (22, 29)] -> [(32, 29), (42, 29)]; 1 cmux call(s), same end; then 10 s without a write
+PASS  viewers return after a cmux restart          the idle shell became a viewer again, the running program stayed until it ended, no new tab
+PASS  a typed line stays until restore             the watch left a shell with an open heredoc alone and said so; restore in another tab brought the viewer back
+PASS  paused watch reads everything again          stopped for 10 s; what changed meanwhile was shown 0.7 s later, one full read
+PASS  of two watches one writes                    one tab per pane with two watches; the second one took over after a kill -9 of the first
+PASS  everything is cleaned up                     both servers, the watch and all viewers are gone
 
-- Fresh branch from current `main`; no old Dependabot branch was force-pushed.
-- Updated digest formatting for the sha2 0.11 output type, including bootstrap checksum fixtures.
-- PR: https://github.com/RaviTharuma/cmux-herdr/pull/87
-- CI: https://github.com/RaviTharuma/cmux-herdr/actions/runs/37662100785
-- Result: merged; Ubuntu and macOS checks passed.
+26 passed, 0 failed
+```
 
-### rustix 1.1.4
+The same check on macOS with the isolated cmux copy is the repeat that is
+still owed on the final main (see above); an earlier run of it on this feature
+set passed on the second Mac during the layout sync work.
 
-- Fresh branch from current `main`; no old Dependabot branch was force-pushed.
-- Updated rustix signal constants to `Signal::KILL` and `Signal::TERM`.
-- PR: https://github.com/RaviTharuma/cmux-herdr/pull/88
-- CI: https://github.com/RaviTharuma/cmux-herdr/actions/runs/37662651702
-- Result: merged; Ubuntu and macOS checks passed.
+## Gate 3 — release build dry-run: PASS
 
-## Gate 4 — Release documentation and version cut: PASS
+The release workflow's build steps, run locally without publishing:
 
-- Release PR: https://github.com/RaviTharuma/cmux-herdr/pull/89
-- `VERSION`, `Cargo.toml`, `Cargo.lock`, `cmux-plugin.toml`, README version text, and `RELEASE.md` moved to 0.8.0.
-- `CHANGELOG.md` moved Unreleased changes into `## [0.8.0] - 2026-10-07` and records the dependency upgrades, corrected install command, and smoke-discovered status fix.
-- User install documentation now consistently uses `cmux-tui sidebar plugin install|use|update|remove`. The unavailable `cmux sidebar plugin` path remains only in the changelog explanation of the corrected bug.
-- Native Sidebar issue #75 remains blocked upstream and did not block this release.
-- The optional Moshi gap was not required for the release and was not used as a gate.
+- `cargo build --release --locked --target x86_64-unknown-linux-gnu`: built,
+  `cmux-herdr --version` prints `cmux-herdr 0.9.0`. The other three targets
+  (linux aarch64, macOS x86_64 and aarch64) build in the release workflow on
+  their native runners; the same targets compile in CI on macos-15.
+- `bin/cmux-herdr-fetch` against locally served files with checksums:
+  the happy path installed the served 0.9.0 binary and it printed
+  `cmux-herdr 0.9.0`; with a corrupted SHA256SUMS the fetch exited 1 with
+  `checksum mismatch` and installed nothing. The download stays restricted to
+  https (`--proto '=https'`), verified in the shimmed run.
+- `tests/packaging_release.py` exercises the publish workflow shell itself
+  offline for the ok/existing/corrupt/missing modes: PASS in the gate.
 
-## Gate 5 — Annotated tag and publication: PASS
+## Gate 4 — upgrade from the published v0.8.0: PASS
 
-- Annotated tag `v0.8.0` points to merged release commit `8fdbbad95dd35ee6741cd7bea3f1a318d53da2f4`.
-- Release workflow completed successfully: https://github.com/RaviTharuma/cmux-herdr/actions/runs/37664778277
-- Immutable GitHub release published: https://github.com/RaviTharuma/cmux-herdr/releases/tag/v0.8.0
-- Published assets:
-  - `cmux-herdr-0.8.0-aarch64-apple-darwin`
-  - `cmux-herdr-0.8.0-x86_64-apple-darwin`
-  - `cmux-herdr-0.8.0-aarch64-unknown-linux-gnu`
-  - `cmux-herdr-0.8.0-x86_64-unknown-linux-gnu`
-  - `SHA256SUMS`
+- The real published v0.8.0 binary was downloaded and checksum-verified
+  against the published SHA256SUMS (sha256 `84bda5ea…1b93`, matches).
+- State files are versioned (`"version": 1`) in both releases and the loader
+  tolerates keys that 0.8.0 did not write: missing `mirrors` is added, missing
+  `terminal_id` in a mirror entry is refreshed instead of acting on the stale
+  pane id — the behavior test
+  `stale_saved_state_with_reused_pane_id_updates_terminal_id_without_pushing_stale_cmux_layout`
+  covers exactly the 0.8.0-era file shape and passes.
+- Running viewers started by 0.8.x are not killed by an upgrade in place: the
+  binary is only replaced after a complete checksum verification, and the next
+  `mirror` or `watch` adopts the running viewer surfaces by their stable cmux
+  surface UUIDs (covered by the mirror parity suites, 102/102).
 
-## Final result: PASS
+## Gate 5 — private data and attribution scan: PASS
 
-v0.8.0 is merged, tagged, published, and backed by green Ubuntu/macOS CI plus the available live Linux/Herdr smoke. The only blocked subpath is a successful `sync` apply against a real macOS cmux workspace, which is unavailable on this Linux host; the fail-closed behavior was exercised and correct.
+The tree and the history since v0.8.0 were scanned for hostnames, user names,
+home paths, IP addresses and AI attribution: clean. Test fixtures use generic
+names only (`devbox`, `me`, example workspace ids).
+
+## Final result: PASS on the release branch — repeat on final main owed
+
+Everything above reruns on the merged main commit before the maintainer tags;
+the cmux-copy proof on the second Mac is part of that repeat.
