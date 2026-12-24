@@ -18,6 +18,8 @@ modified, isolated copy of cmux 0.65.2, not with the untouched app.
 
 ### Upgrade notes from 0.8.x
 
+- These notes hold for every 0.8.x release, including the 0.8.1 and 0.8.2
+  maintenance releases; their fixes are part of 0.9.0 as well.
 - No state migration: files written by 0.8.x load unchanged, and entries from
   before a Herdr restart are detected and refreshed instead of acting on stale
   pane ids.

@@ -101,6 +101,11 @@ The release workflow's build steps, run locally without publishing:
 
 ## Gate 4 — upgrade from the published v0.8.0: PASS
 
+- The published v0.8.2 maintenance binary (Linux x86_64) was downloaded
+  and checksum-verified against its published SHA256SUMS (sha256
+  `137dff85…88d7`, matches); it runs and prints `cmux-herdr 0.8.2`. 0.8.1 and
+  0.8.2 write the same state file version (1) as 0.8.0, so the checks
+  below cover the upgrade from any 0.8.x.
 - The real published v0.8.0 binary was downloaded and checksum-verified
   against the published SHA256SUMS (sha256 `84bda5ea…1b93`, matches).
 - State files are versioned (`"version": 1`) in both releases and the loader
