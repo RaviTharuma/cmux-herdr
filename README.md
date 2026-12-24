@@ -31,7 +31,7 @@ It does not transfer Herdr TTY ownership into Ghostty or implement cmux's
 builtin native tmux integration. Making cmux the native UI of Herdr is a
 roadmap, not a capability shipped by this plugin.
 
-The current published runtime is **v0.8.1**, built from the release/0.8.x maintenance branch. The main branch also contains unreleased reconnect and restore changes. The plugin manager downloads a checksum-verified Rust binary from the published tag. Users need neither Python nor a Rust toolchain. See the [release notes](https://github.com/RaviTharuma/cmux-herdr/releases/tag/v0.8.1) for the published changes.
+The current published runtime is **v0.8.2**, built from the release/0.8.x maintenance branch. The main branch also contains unreleased reconnect and restore changes. The plugin manager downloads a checksum-verified Rust binary from the published tag. Users need neither Python nor a Rust toolchain. See the [release notes](https://github.com/RaviTharuma/cmux-herdr/releases/tag/v0.8.2) for the published changes.
 
 ## Install
 

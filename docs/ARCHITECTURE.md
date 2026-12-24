@@ -81,8 +81,8 @@ Version comes from the `VERSION` file at the repo root.
    their first read.
 
 A viewer that the plugin opens in cmux runs as
-`/usr/bin/env HERDR_SOCKET_PATH=… cmux-herdr attach-pane <pane_id>`, because a
-cmux surface has no Herdr environment. `--session` chooses a workspace on that
+`/usr/bin/env PATH=… HERDR_SOCKET_PATH=… cmux-herdr attach-pane <pane_id>`, because
+a cmux surface has no Herdr environment and may have only the PATH of the system. `--session` chooses a workspace on that
 server; an unknown or ambiguous name is an error.
 
 `--machine NAME` is the same as `--socket` with the socket of a **machine link**.
