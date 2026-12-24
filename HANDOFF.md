@@ -65,7 +65,11 @@ The board is maintainer-only: `bd` in server mode against the Homelab Dolt
 server, database `cmux_herdr`, prefix `cmux-herdr`. Only `.beads/` config is
 tracked; the data stays on the server, because this repo is public.
 `dolt.local-only` disables `bd dolt push/pull`, `bd sync` and
-`bd dolt remote add`; do not add federation peers either. A client supplies
+`bd dolt remote add`; do not add federation peers or a `bd backup`
+destination either, and export only to stdout or outside the repo. The
+tracked `prepare-commit-msg` does nothing on purpose: bd's own writes an
+`Executed-By` trailer when `BD_ACTOR` is set. If `bd hooks install` overwrites
+it, restore the tracked file. A client supplies
 host, port, user and password through `BEADS_DOLT_SERVER_*` and
 `BEADS_DOLT_PASSWORD`; on the maintainer's machines a `bd` wrapper injects
 them. In a worktree, `bd` resolves its own `.beads/`. Never run `bd init`

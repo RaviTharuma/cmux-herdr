@@ -12,7 +12,23 @@ __pycache__/
 .beads-credential-key
 .beads/proxieddb/
 *.gate.lock*
-# Issue data must never reach this public repo, not even as a JSONL export.
-.beads/**/*.jsonl*
-.beads/**/*.json
+# Issue data must never reach this public repo, not even as an export. Inside
+# .beads/ only the tracked config and hooks are allowed; anywhere else, the usual
+# export names and formats.
+.beads/*
+!.beads/.gitignore
+!.beads/README.md
+!.beads/config.yaml
 !.beads/metadata.json
+!.beads/hooks/
+.beads/hooks/*
+!.beads/hooks/post-checkout
+!.beads/hooks/post-merge
+!.beads/hooks/pre-commit
+!.beads/hooks/pre-push
+!.beads/hooks/prepare-commit-msg
+**/*.jsonl*
+**/*.ndjson
+/issues.*
+/beads.*
+/export.*

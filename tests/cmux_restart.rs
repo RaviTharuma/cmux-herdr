@@ -1566,7 +1566,10 @@ fn a_watch_that_stops_in_the_middle_of_its_work_does_not_finish_it_later() {
     let waits = || second.log().contains("another cmux-herdr");
     assert!(wait_until(SOON, waits), "{}", second.log());
 
-    run.change_cmux(|cmux| cmux["sleep"] = json!({"new-split": 1}));
+    // A slow cmux command on a loaded host: a writer that waits for one is still
+    // running and must keep its lease. Here that is the second one, whose splits
+    // take longer than the lease after it took over from the stopped first.
+    run.change_cmux(|cmux| cmux["sleep"] = json!({"new-split": 4}));
     let panes = ["p1", "p2", "p3", "p4"];
     run.herdr.set_snapshot(snapshot(&panes));
     let pane = json!({"pane_id": "p4", "tab_id": "w1:t1", "workspace_id": "w1"});
