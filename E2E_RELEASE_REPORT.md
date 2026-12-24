@@ -86,9 +86,11 @@ set passed on the second Mac during the layout sync work.
 The release workflow's build steps, run locally without publishing:
 
 - `cargo build --release --locked --target x86_64-unknown-linux-gnu`: built,
-  `cmux-herdr --version` prints `cmux-herdr 0.9.0`. The other three targets
-  (linux aarch64, macOS x86_64 and aarch64) build in the release workflow on
-  their native runners; the same targets compile in CI on macos-15.
+  `cmux-herdr --version` prints `cmux-herdr 0.9.0`.
+- `cargo check --locked` passes for the other three release targets on this
+  host: `aarch64-unknown-linux-gnu` (31 s), `x86_64-apple-darwin` (39 s) and
+  `aarch64-apple-darwin` (28 s) — every crate type-checks for its target,
+  linking runs in the release workflow on the native runners.
 - `bin/cmux-herdr-fetch` against locally served files with checksums:
   the happy path installed the served 0.9.0 binary and it printed
   `cmux-herdr 0.9.0`; with a corrupted SHA256SUMS the fetch exited 1 with
