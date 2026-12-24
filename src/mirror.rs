@@ -1774,9 +1774,9 @@ fn attach_command(pane_id: &str) -> String {
         .join(" ")
 }
 
-/// A cmux surface has no Herdr environment, so the viewer brings its server
-/// along. `env` instead of `--socket`, because the `cmux-herdr` on PATH can be
-/// older than this one.
+/// A cmux surface has no Herdr environment, so the viewer brings its server and a
+/// PATH with `herdr` along. `env` instead of `--socket`, because the `cmux-herdr` on
+/// PATH can be older than this one.
 fn attach_argv(pane_id: &str) -> Vec<String> {
     let executable = bridge::which("cmux-herdr")
         .or_else(|| {
@@ -1785,9 +1785,11 @@ fn attach_argv(pane_id: &str) -> Vec<String> {
                 .map(|path| path.to_string_lossy().into_owned())
         })
         .unwrap_or_else(|| "cmux-herdr".to_string());
-    let mut argv = Vec::new();
+    let mut argv = vec![
+        "/usr/bin/env".to_string(),
+        format!("PATH={}", bridge::shorten_path()),
+    ];
     if let Some(socket) = viewer_socket() {
-        argv.push("/usr/bin/env".to_string());
         argv.push(format!("HERDR_SOCKET_PATH={}", socket.display()));
     }
     argv.extend([executable, "attach-pane".to_string(), pane_id.to_string()]);

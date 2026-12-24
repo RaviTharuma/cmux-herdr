@@ -1,6 +1,6 @@
 # Handoff
 
-Last updated: 2026-12-23 (flake fix merged as #108; abandoned worktrees cleaned up). Read docs/superpowers/specs/2026-12-16-native-sync-design.md first.
+Last updated: 2026-12-24 (viewers get a PATH with herdr; v0.8.2 in preparation on release/0.8.x). Read docs/superpowers/specs/2026-12-16-native-sync-design.md first.
 
 ```toon
 work[7]{order,item,branch,state}:
