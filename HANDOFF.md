@@ -1,6 +1,6 @@
 # Handoff
 
-Last updated: 2026-12-20 (maintenance release preparation). Read docs/superpowers/specs/2026-12-16-native-sync-design.md first.
+Last updated: 2026-12-24 (v0.8.2, PATH of the viewers). Read docs/superpowers/specs/2026-12-16-native-sync-design.md first.
 
 ```toon
 work[6]{order,item,branch,state}:
@@ -9,7 +9,7 @@ work[6]{order,item,branch,state}:
   3,Divider resizing,feat/divider-resize,not started
   4,Two-way layout sync,feat/layout-sync,not started
   5,Multi-machine navigation,feat/multi-machine,not started
-  6,Version PR and notes,release/v0.8.1,in progress
+  6,Version PR and notes,release/v0.8.2,in progress
 ```
 
 ## Gotchas
