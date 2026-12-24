@@ -5,3 +5,10 @@
 # Python bytecode must never be tracked: it is built, not written.
 __pycache__/
 *.pyc
+
+# Beads: the board lives on the Homelab Dolt server, only .beads/ config is tracked.
+.dolt/
+*.db
+.beads-credential-key
+.beads/proxieddb/
+*.gate.lock*

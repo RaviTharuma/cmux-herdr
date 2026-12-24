@@ -3,7 +3,8 @@
 Locked choices for this repository, newest first.
 
 ```toon
-decisions[68]{date,choice,why}:
+decisions[69]{date,choice,why}:
+  2026-12-24,"Tasks live in Beads on the Homelab Dolt server, database cmux_herdr, prefix cmux-herdr; only .beads/ config is tracked","The fleet tracks every owned repo with bd in server mode; the beads user cannot create databases, so an admin created it and granted beads per the Homelab beads runbook"
   2026-12-24,"Every viewer gets a short PATH with the directory of herdr, not only one of another machine","cmux gives its tabs the PATH it was opened with; from the Finder that is the one of the system, without Homebrew. The whole PATH is too long for cmux 0.65.2"
   2026-12-17,Only the usual prompts count as an empty shell; with any other last line the tab stays and restore is named,"cmux 0.65.2 and its main branch take the shell state (report_shell_state) but give it out nowhere: sidebar-state and debug.terminals show nothing while a heredoc is open, so we read surface.read_text ourselves"
   2026-12-17,A stored short workspace id is never used and never replaces a known UUID,"cmux keeps the UUID over a restart and gives new short ids; we use its UUID. In 0.65.2 an old id answered not found, so pills were lost"
