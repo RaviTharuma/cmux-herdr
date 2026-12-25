@@ -3,9 +3,12 @@
 Locked choices for this repository, newest first.
 
 ```toon
-decisions[78]{date,choice,why}:
+decisions[81]{date,choice,why}:
   2026-12-25,"Only a pane that Herdr named in its answer to pane.split is closed again; after a lost answer a new pane stays","The request may never have arrived, and then the one new pane in the tab is somebody else's"
   2026-12-25,"A stored tab order without a terminal_id is dropped once and cmux gets the order of Herdr","v0.8.x noted the order of a tab in a hidden workspace before cmux had it; taking it as agreed reversed the tabs in Herdr"
+  2026-12-25,"After an asked look, only the tabs where an error of cmux, of ps or of the launch said nothing are tried again, at later full looks, for at most ten minutes, and what a person typed there is kept","A failed look used up the one request and a person's restore was lost. Keeping the whole request would ask again for tabs that already answered, and could take one where a person now types"
+  2026-12-25,"A watch reads the restore request again right before it decides about a tab, inside the projection that is already running","Under load one projection takes many seconds; a request that came while it ran waited for a whole second one and missed restore's wait"
+  2026-12-25,"The fake ssh puts the install folders that a remote command adds to PATH inside the machine's directory","A machine without herdr found the Homebrew herdr of the test host through /opt/homebrew/bin; production keeps that lookup, real remote Macs need it"
   2026-12-24,"With the divider sync off (--no-cmux-ratios) the layout sync reads the tree on its own schedule; with both on, only the divider schedule drives the shared read","gating the shared read on the divider sync alone silently disabled all of two-way layout sync under the flag, while gating it on either schedule doubled the rest read rate once the two clocks drifted out of phase"
   2026-12-24,"A pane created for a split adoption that stops halfway is closed again; a lost close is not repeated and unidentifiable new panes are left alone","nothing in cmux showed the pane, so the projection would bring it up as a viewer the person never asked for; closing somebody else's pane is worse than one pane too many"
   2026-12-24,"A new viewer has no tab_index; only a sort that cmux carried out records one","The sort waits while the workspace is hidden. A position noted at creation made the next run believe it was done"

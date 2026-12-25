@@ -1091,6 +1091,127 @@ fn restore_reaches_the_watch_that_writes() {
 }
 
 #[test]
+fn a_restore_that_meets_an_error_of_cmux_is_tried_again() {
+    let run = Run::start(&["p1"]);
+    let _shell = give_tab_up(&run);
+    let watch = run.watch("host", &[]);
+    let names_tab = || watch.log().contains("the tab of p1");
+    assert!(wait_until(SOON, names_tab), "{}", watch.log());
+    // Only the asked look reads the terminals: a tab that was given up is left
+    // before it. The error says nothing about the tab, so it is tried again.
+    run.change_cmux(|cmux| cmux["fail"] = json!(["debug.terminals"]));
+    let output = run.try_plugin("host", &["restore"]);
+    assert!(output.status.success(), "{}", describe(&output));
+    let meets_error = || watch.log().contains("cmux does not say what runs there");
+    assert!(wait_until(LATE, meets_error), "{}", watch.log());
+    run.change_cmux(|cmux| cmux["fail"] = json!([]));
+    let is_shown = || run.shown() == ["p1"];
+    assert!(wait_until(LATE, is_shown), "{}", watch.log());
+}
+
+#[test]
+fn only_the_tab_that_met_an_error_is_tried_again() {
+    // One request, two given-up tabs: cmux does not list the terminal of the
+    // first, and a program runs in the second. Only the first is tried again.
+    // The second answered: when its program ends, its tab stays given up, even at
+    // an empty prompt that a retry would take.
+    let run = Run::start(&["p1", "p2"]);
+    run.mirror(&[]);
+    let mut shells = run.restart_cmux_with_shells();
+    let (unlisted, busy) = {
+        let mut uuids = shells.keys().cloned();
+        (uuids.next().unwrap(), uuids.next().unwrap())
+    };
+    for shell in shells.values_mut() {
+        shell.run("sleep 600");
+    }
+    run.mirror(&[]);
+    assert!(run.viewers().is_empty());
+    run.change_entries(|entry| entry["refused"]["watched_ms"] = json!(120_000));
+    let first = shells.get_mut(&unlisted).unwrap();
+    first.keyboard.write_all(b"\x03").unwrap();
+    let is_idle = || first.seen.lock().unwrap().ends_with(PROMPT.as_bytes());
+    assert!(wait_until(LATE, is_idle));
+    let set_unlisted = |is_unlisted: bool| {
+        run.change_cmux(|cmux| {
+            let uuids = cmux["uuids"].as_object().unwrap().clone();
+            let surface = uuids.iter().find(|(_, id)| **id == unlisted).unwrap().0;
+            cmux["surfaces"][surface.as_str()]["unlisted"] = json!(is_unlisted);
+        })
+    };
+    set_unlisted(true);
+    let watch = run.watch("host", &[]);
+    let names_tabs = || watch.log().matches("in use for too long").count() >= 1;
+    assert!(wait_until(SOON, names_tabs), "{}", watch.log());
+
+    let output = run.try_plugin("host", &["restore"]);
+    assert!(output.status.success(), "{}", describe(&output));
+    let looked = || watch.log().contains("cmux does not list its terminal");
+    assert!(wait_until(LATE, looked), "{}", watch.log());
+    // The program in the second tab ends; nothing is typed, so only the given-up
+    // note protects that tab.
+    let second = shells.get_mut(&busy).unwrap();
+    second.keyboard.write_all(b"\x03").unwrap();
+    let is_idle = || second.seen.lock().unwrap().ends_with(PROMPT.as_bytes());
+    assert!(wait_until(LATE, is_idle));
+    set_unlisted(false);
+
+    let first_is_back = || run.viewers().contains_key(&unlisted);
+    assert!(wait_until(LATE, first_is_back), "{}", watch.log());
+    // Another full look of the watch: a retry of the second tab would take it.
+    std::thread::sleep(Duration::from_secs(20));
+    assert!(!run.viewers().contains_key(&busy), "{}", watch.log());
+    assert!(
+        second.child.try_wait().unwrap().is_none(),
+        "{}",
+        watch.log()
+    );
+}
+
+#[test]
+fn a_restore_asked_during_a_projection_is_carried_out_by_that_projection() {
+    // Under load one projection takes many seconds. A request that came while it
+    // ran must not wait for another whole one.
+    let run = Run::start(&["p1"]);
+    let _shell = give_tab_up(&run);
+    let watch = run.watch("host", &[]);
+    let names_tab = || watch.log().contains("the tab of p1");
+    assert!(wait_until(SOON, names_tab), "{}", watch.log());
+    // Its first cmux command holds the next full projection of the watch.
+    run.change_cmux(|cmux| cmux["gate"] = json!({"new-split": "projection"}));
+    let gate = run.temp.path().join("projection");
+    let entered = gate.with_extension("entered");
+    assert!(wait_until(LATE, || entered.exists()), "{}", watch.log());
+
+    // From the tab of the watch, `restore` leaves the work to it without asking
+    // cmux, so the held lock does not hold the request up.
+    let output = run.try_plugin("host", &["restore"]);
+    let told = describe(&output);
+    assert!(output.status.success(), "{told}");
+    assert!(told.contains(&watch.child.id().to_string()), "{told}");
+    assert!(
+        !entered.with_extension("done").exists(),
+        "the gate opened early"
+    );
+    let released_at = run.calls("host").len();
+    fs::write(gate.with_extension("release"), "").unwrap();
+
+    let is_shown = || run.shown() == ["p1"];
+    assert!(wait_until(LATE, is_shown), "{told}{}", watch.log());
+    let after: Vec<String> = run.calls("host").split_off(released_at);
+    // The viewer itself, not the `respawn-pane --help` of the compatibility check.
+    let respawn = after
+        .iter()
+        .position(|call| call.starts_with("respawn-pane --surface"));
+    let respawn = respawn.unwrap_or_else(|| panic!("{after:#?}"));
+    let is_new_projection = |call: &String| call == "new-split --help";
+    assert!(
+        !after[..respawn].iter().any(is_new_projection),
+        "the viewer waited for another projection: {after:#?}"
+    );
+}
+
+#[test]
 fn a_command_that_waits_for_enter_is_not_thrown_away() {
     // The keys, and what they leave on the screen of some shell.
     let unfinished = [

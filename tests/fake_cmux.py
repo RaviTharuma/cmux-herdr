@@ -9,6 +9,8 @@ has no layout and it closes a surface without asking. "dock": true opens a Dock.
 "fail" lists commands that exist but fail, "shown": false puts another workspace
 in front, "slow": true serves the geometry from before a resize once more, as
 the real app does for up to some 100 ms, and "slow_ms" serves it for that long. "down": true plays a closed app.
+"unlisted": true leaves a surface out of debug.terminals, as for a terminal
+cmux does not list yet.
 "shell" of a surface is the pid of the process group leader in it, "ready":
 false says that it never started a process, "screen" is the text in it, "view" is
 what a person sees of it after scrolling up,
@@ -393,6 +395,8 @@ class Cmux:
                          runtime_surface_ready=surface.get("ready", True), tmux_start_command=surface["command"])
                     for space in [s, *s["extra"]]
                     for ref, surface in space["surfaces"].items()
+                    # "unlisted": true is a terminal that cmux does not list yet.
+                    if not surface.get("unlisted")
                 ]}
             if args[0] == "surface.read_text":
                 surface = self.resolve("surface", params["surface_id"])
