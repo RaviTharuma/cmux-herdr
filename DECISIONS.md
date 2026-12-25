@@ -4,7 +4,7 @@ Locked choices for this repository, newest first.
 
 ```toon
 decisions[79]{date,choice,why}:
-  2026-12-25,"A restore request stays when an error of cmux, of ps or of the launch said nothing about a tab, while it is younger than ten minutes","A failed look used up the one request, so a person's restore was lost and the tab stayed given up. The ten minutes keep a cmux that keeps failing from being asked every turn"
+  2026-12-25,"After an asked look, only the tabs where an error of cmux, of ps or of the launch said nothing are tried again, at later full looks, for at most ten minutes, and what a person typed there is kept","A failed look used up the one request and a person's restore was lost. Keeping the whole request would ask again for tabs that already answered, and could take one where a person now types"
   2026-12-25,"A watch reads the restore request again right before it decides about a tab, inside the projection that is already running","Under load one projection takes many seconds; a request that came while it ran waited for a whole second one and missed restore's wait"
   2026-12-25,"The fake ssh puts the install folders that a remote command adds to PATH inside the machine's directory","A machine without herdr found the Homebrew herdr of the test host through /opt/homebrew/bin; production keeps that lookup, real remote Macs need it"
   2026-12-24,"With the divider sync off (--no-cmux-ratios) the layout sync reads the tree on its own schedule; with both on, only the divider schedule drives the shared read","gating the shared read on the divider sync alone silently disabled all of two-way layout sync under the flag, while gating it on either schedule doubled the rest read rate once the two clocks drifted out of phase"

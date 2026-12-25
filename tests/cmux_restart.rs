@@ -1110,6 +1110,65 @@ fn a_restore_that_meets_an_error_of_cmux_is_tried_again() {
 }
 
 #[test]
+fn only_the_tab_that_met_an_error_is_tried_again() {
+    // One request, two given-up tabs: cmux does not list the terminal of the
+    // first, and a program runs in the second. Only the first is tried again.
+    // The second answered: when its program ends and a person types there, the
+    // request must not come back for it.
+    let run = Run::start(&["p1", "p2"]);
+    run.mirror(&[]);
+    let mut shells = run.restart_cmux_with_shells();
+    let (unlisted, busy) = {
+        let mut uuids = shells.keys().cloned();
+        (uuids.next().unwrap(), uuids.next().unwrap())
+    };
+    for shell in shells.values_mut() {
+        shell.run("sleep 600");
+    }
+    run.mirror(&[]);
+    assert!(run.viewers().is_empty());
+    run.change_entries(|entry| entry["refused"]["watched_ms"] = json!(120_000));
+    let first = shells.get_mut(&unlisted).unwrap();
+    first.keyboard.write_all(b"\x03").unwrap();
+    let is_idle = || first.seen.lock().unwrap().ends_with(PROMPT.as_bytes());
+    assert!(wait_until(LATE, is_idle));
+    let set_unlisted = |is_unlisted: bool| {
+        run.change_cmux(|cmux| {
+            let uuids = cmux["uuids"].as_object().unwrap().clone();
+            let surface = uuids.iter().find(|(_, id)| **id == unlisted).unwrap().0;
+            cmux["surfaces"][surface.as_str()]["unlisted"] = json!(is_unlisted);
+        })
+    };
+    set_unlisted(true);
+    let watch = run.watch("host", &[]);
+    let names_tabs = || watch.log().matches("in use for too long").count() >= 1;
+    assert!(wait_until(SOON, names_tabs), "{}", watch.log());
+
+    let output = run.try_plugin("host", &["restore"]);
+    assert!(output.status.success(), "{}", describe(&output));
+    let looked = || watch.log().contains("cmux does not list its terminal");
+    assert!(wait_until(LATE, looked), "{}", watch.log());
+    // The program in the second tab ends, and a person starts to type there.
+    let second = shells.get_mut(&busy).unwrap();
+    second.keyboard.write_all(b"\x03").unwrap();
+    let is_idle = || second.seen.lock().unwrap().ends_with(PROMPT.as_bytes());
+    assert!(wait_until(LATE, is_idle));
+    second.keyboard.write_all(b"echo typed").unwrap();
+    set_unlisted(false);
+
+    let first_is_back = || run.viewers().contains_key(&unlisted);
+    assert!(wait_until(LATE, first_is_back), "{}", watch.log());
+    // Another full look of the watch, which would take the second tab too.
+    std::thread::sleep(Duration::from_secs(20));
+    assert!(!run.viewers().contains_key(&busy), "{}", watch.log());
+    assert!(
+        second.child.try_wait().unwrap().is_none(),
+        "{}",
+        watch.log()
+    );
+}
+
+#[test]
 fn a_restore_asked_during_a_projection_is_carried_out_by_that_projection() {
     // Under load one projection takes many seconds. A request that came while it
     // ran must not wait for another whole one.

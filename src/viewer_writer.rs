@@ -41,6 +41,11 @@ pub struct ViewerWriter {
     /// The first look at the request file is done: only that look may drop a
     /// request as too old, never a later one.
     has_read_request: bool,
+    /// Herdr panes whose asked look failed with an error that said nothing about
+    /// their tab. Only they are tried again, the other tabs got their answer.
+    retried_panes: Vec<String>,
+    /// When the request that they belong to was asked.
+    retried_since_ms: i64,
 }
 
 /// How long a restore request counts as meant for the watch that starts after it:
@@ -115,11 +120,30 @@ impl ViewerWriter {
         request["at_ms"].as_i64().filter(|_| is_here)
     }
 
-    /// A `watch` request that a failed look could not answer may wait for the next
-    /// turn while it is younger than a request that a new run would still honor.
-    pub fn can_retry_request(&self) -> bool {
-        self.restore_asked_ms
-            .is_some_and(|at_ms| now_ms() - at_ms <= ASKED_ORPHAN_MS)
+    /// The panes that a failed asked look left to try again, while their request
+    /// is younger than one that a new run would still honor. A clock set back
+    /// ends them too.
+    pub fn retried_panes(&self) -> &[String] {
+        let age = now_ms() - self.retried_since_ms;
+        if (0..=ASKED_ORPHAN_MS).contains(&age) {
+            &self.retried_panes
+        } else {
+            &[]
+        }
+    }
+
+    /// Note which tabs met an error. `asked_ms`: the request of this look, which
+    /// starts a new set; without it only tried-again panes that failed once more stay.
+    pub fn note_unsure(&mut self, unsure: &[String], asked_ms: Option<i64>) {
+        if !self.is_watch {
+            return;
+        }
+        if let Some(at_ms) = asked_ms {
+            self.retried_panes = unsure.to_vec();
+            self.retried_since_ms = at_ms;
+        } else {
+            self.retried_panes.retain(|pane| unsure.contains(pane));
+        }
     }
 
     /// The request is carried out, or `restore` did the work itself. Nobody may do it
