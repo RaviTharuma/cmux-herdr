@@ -1,6 +1,6 @@
 # cmux-herdr v0.9.0 E2E release report
 
-Date: 2026-12-24
+Date: 2026-12-25
 Release commit: filled in after the merge of this PR; every check below ran on
 the release branch at `d9748be` (version, changelog and documentation truth
 pass) rebased on the main that contains the two-way layout sync. The final

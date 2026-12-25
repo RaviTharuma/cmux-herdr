@@ -5,7 +5,7 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.9.0] - 2026-12-24
+## [0.9.0] - 2026-12-25
 
 The first feature release since v0.8.0. The plugin survives restarts of Herdr
 and cmux, follows dividers and layout in both directions between the two, and
