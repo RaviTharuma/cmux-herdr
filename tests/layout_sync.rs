@@ -743,8 +743,9 @@ fn a_pane_of_somebody_else_is_never_closed_after_a_lost_split_request() {
     );
 }
 
-#[test]
-fn viewer_tabs_of_an_older_version_get_the_herdr_order_and_never_change_it() {
+/// Three viewer tabs, the ones in `older` as v0.8.x left them: cmux has the reverse order,
+/// the record says otherwise.
+fn three_tabs_with_older_ones(older: &[&str]) -> Run {
     let mut run = Run::start(&three_tabs(), json!({}), &[], "p1+p2+p3");
     run.assert_settled();
     run.stop_watches();
@@ -761,8 +762,10 @@ fn viewer_tabs_of_an_older_version_get_the_herdr_order_and_never_change_it() {
     let mut saved: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
     for (index, pane_id) in ["p1", "p2", "p3"].iter().enumerate() {
         let entry = saved["mirrors"][*pane_id].as_object_mut().unwrap();
-        entry.remove("terminal_id");
-        entry.remove("cmux_boot_id");
+        if older.contains(pane_id) {
+            entry.remove("terminal_id");
+            entry.remove("cmux_boot_id");
+        }
         entry.insert("tab_index".into(), json!(index));
     }
     fs::write(&record, serde_json::to_vec(&saved).unwrap()).unwrap();
@@ -770,6 +773,43 @@ fn viewer_tabs_of_an_older_version_get_the_herdr_order_and_never_change_it() {
     run.fake(&["reorder-surface", "--surface", &s2, "--before", &s1]);
     run.fake(&["reorder-surface", "--surface", &s3, "--before", &s2]);
     assert_eq!(run.shape(), "p3+p2+p1");
+    run
+}
+
+#[test]
+fn viewer_tabs_of_an_older_version_get_the_herdr_order_and_never_change_it() {
+    let mut run = three_tabs_with_older_ones(&["p1", "p2", "p3"]);
+
+    run.watch("host", &[]);
+    assert!(
+        run.gets("p1+p2+p3"),
+        "cmux: {}, Herdr: {:?}, {}",
+        run.shape(),
+        run.herdr.tab_order(),
+        run.log("host")
+    );
+    run.assert_settled();
+    assert_eq!(run.herdr.tab_order(), ["w1:t1", "w1:t2", "w1:t3"]);
+    assert_eq!(run.herdr.requests("tab.move").len(), 0);
+}
+
+#[test]
+fn a_mirror_of_one_tab_does_not_make_the_order_of_an_older_version_valid() {
+    let mut run = three_tabs_with_older_ones(&["p2", "p3"]);
+
+    // With a tab `mirror` looks at that tab only. This version already noted that one, so
+    // only the two others still show that the order is not to be trusted.
+    let output = run
+        .plugin("host")
+        .args(["mirror", "--workspace", "workspace:1", "--tab", "w1:t1"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 
     run.watch("host", &[]);
     assert!(

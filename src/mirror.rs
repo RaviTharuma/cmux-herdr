@@ -3013,7 +3013,12 @@ pub fn mirror_to_cmux_with_snapshot(
         false,
     )?;
     if !dry_run {
-        for pane in &snapshot.panes {
+        // Only what this run looked at: `mirror` may cover one tab, and an entry of another
+        // tab must stay recognizable as noted by an older version or for a reused pane id.
+        for item in &desired {
+            let Some(pane) = snapshot.panes.iter().find(|p| p.pane_id == item.pane_id) else {
+                continue;
+            };
             let terminal_id = crate::layout_sync::pane_terminal_id(pane);
             let viewer = applied["mirrors"].get_mut(&pane.pane_id);
             if let (Some(terminal_id), Some(viewer)) = (terminal_id, viewer) {
