@@ -111,6 +111,9 @@ modified, isolated copy of cmux 0.65.2, not with the untouched app.
   understands. This follows its source code; only a fake of such a version was run.
 - Text that goes through the `herdr` command, because the plugin refuses the socket file,
   keeps its Enter and its spaces at the end.
+- The plugin-manager install no longer hard-fails in the window between a version merge
+  and the maintainer's tag: `bin/cmux-herdr-fetch` then walks the older versions the
+  changelog records and installs the newest checksum-verified binary that exists.
 
 ### Changed
 
@@ -189,6 +192,24 @@ modified, isolated copy of cmux 0.65.2, not with the untouched app.
   still do.
 - `attach-pane --no-resize` is accepted and has no effect. The viewer never
   resized the Herdr pane.
+
+## [0.8.2] - 2026-12-24
+
+Maintenance release from the release/0.8.x branch; every fix is part of 0.9.0.
+
+### Fixed
+
+- Viewers get a PATH that contains `herdr` even when cmux itself was opened
+  without one, so the fallback to the `herdr` command keeps working.
+
+## [0.8.1] - 2026-12-20
+
+Maintenance release from the release/0.8.x branch; every fix is part of 0.9.0.
+
+### Fixed
+
+- Real Herdr 0.9.5 and cmux 0.65.2 answers the plugin used to misread are now
+  understood.
 
 ## [0.8.0] - 2026-10-07
 
@@ -479,7 +500,10 @@ Works today without any cmux upstream merge.
 - Native nested topology ([#8737](https://github.com/manaflow-ai/cmux/issues/8737)) is
   intentionally out of scope for the plugin.
 
-[Unreleased]: https://github.com/RaviTharuma/cmux-herdr/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/RaviTharuma/cmux-herdr/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/RaviTharuma/cmux-herdr/compare/v0.8.0...v0.9.0
+[0.8.2]: https://github.com/RaviTharuma/cmux-herdr/compare/v0.8.1...v0.8.2
+[0.8.1]: https://github.com/RaviTharuma/cmux-herdr/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/RaviTharuma/cmux-herdr/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/RaviTharuma/cmux-herdr/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/RaviTharuma/cmux-herdr/compare/v0.6.0...v0.6.1

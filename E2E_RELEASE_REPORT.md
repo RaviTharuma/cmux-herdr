@@ -12,7 +12,7 @@ only prepares it.
 
 - A real mouse drag of a divider or a real mouse click in the cmux app: no
   automated path exists; two short manual checks for a person are written down
-  in the release notes draft folder (`mouse-check.md`).
+  in the maintainer's release notes draft folder (outside this repository).
 - The untouched cmux.app: every cmux-side proof runs against a strict fake of
   cmux 0.65.2 or a modified, isolated copy of it, never the shipping app.
 - A real sleep of the computer: process pauses (SIGSTOP) and clock jumps stand
@@ -96,6 +96,13 @@ The release workflow's build steps, run locally without publishing:
   `cmux-herdr 0.9.0`; with a corrupted SHA256SUMS the fetch exited 1 with
   `checksum mismatch` and installed nothing. The download stays restricted to
   https (`--proto '=https'`), verified in the shimmed run.
+- The merge-to-tag window: with the preferred release answering 404 for every
+  file (the v0.9.0 tag does not exist yet), the fetch walked the changelog,
+  skipped the versions without a published release, and installed the served
+  0.8.0 binary with the same checksum verification; with a corrupted fallback
+  SHA256SUMS it installed nothing and left an existing binary untouched
+  (behavior tests `untagged_preferred_release_falls_back_to_a_published_older_release`
+  and `untagged_fallback_never_installs_an_unverified_asset`).
 - `tests/packaging_release.py` exercises the publish workflow shell itself
   offline for the ok/existing/corrupt/missing modes: PASS in the gate.
 

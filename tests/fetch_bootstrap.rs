@@ -34,6 +34,11 @@ fn fixture_for(os: &str, arch: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
         fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/bin/cmux-herdr-fetch")).unwrap();
     let fetch = root.join("bin/cmux-herdr-fetch");
     write_executable(&fetch, &source);
+    fs::copy(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/CHANGELOG.md"),
+        root.join("CHANGELOG.md"),
+    )
+    .unwrap();
     let fake_bin = root.join("fake-bin");
     fs::create_dir(&fake_bin).unwrap();
     write_executable(
@@ -262,6 +267,78 @@ fn network_failure_never_invokes_cargo_or_replaces_existing_binary() {
     assert!(!tmp.path().join("cargo-called").exists());
     assert_eq!(fs::read(installed).unwrap(), b"existing-good-binary");
     assert!(String::from_utf8_lossy(&output.stderr).contains("CMUX_HERDR_ALLOW_SOURCE_BUILD=1"));
+}
+
+fn curl_script_untagged_preferred(fallback_hash: &str) -> String {
+    // The preferred tag answers 404 for every file; the older tag answers
+    // SHA256SUMS and the asset. The old asset payload is the verified one.
+    let old_asset = "cmux-herdr-0.8.0-x86_64-unknown-linux-gnu";
+    format!(
+        r#"#!/bin/sh
+out=
+url=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --output) shift; out=$1 ;;
+    https://*) url=$1 ;;
+  esac
+  shift
+done
+case "$url" in
+  https://example.invalid/releases/v{VERSION}/*) exit 22 ;;
+  https://example.invalid/releases/v0.8.0/SHA256SUMS)
+    printf '%s  %s\n' '{fallback_hash}' '{old_asset}' > "$out" ;;
+  https://example.invalid/releases/v0.8.0/{old_asset})
+    printf 'verified cmux-herdr binary\n' > "$out" ;;
+  *) exit 91 ;;
+esac
+"#
+    )
+}
+
+#[test]
+fn untagged_preferred_release_falls_back_to_a_published_older_release() {
+    // Between the version merge and the maintainer's tag the plugin manager
+    // must keep installing: the fetch script walks older tags until one has
+    // published assets instead of hard-failing every fresh install.
+    let (tmp, fetch, fake_bin) = fixture();
+    let hash = sha256_hex(PAYLOAD);
+    write_executable(
+        &fake_bin.join("curl"),
+        &curl_script_untagged_preferred(&hash),
+    );
+
+    let output = run_fetch(&fetch, &fake_bin);
+    assert!(
+        output.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let installed = tmp.path().join(".cmux-herdr/bin/cmux-herdr");
+    assert_eq!(fs::read(&installed).unwrap(), PAYLOAD);
+}
+
+#[test]
+fn untagged_fallback_never_installs_an_unverified_asset() {
+    // The fallback path verifies the checksum of the older asset exactly like
+    // the preferred path: a mismatch leaves any existing install untouched.
+    let (tmp, fetch, fake_bin) = fixture();
+    let installed = tmp.path().join(".cmux-herdr/bin/cmux-herdr");
+    fs::create_dir_all(installed.parent().unwrap()).unwrap();
+    fs::write(&installed, b"existing-good-binary").unwrap();
+    write_executable(
+        &fake_bin.join("curl"),
+        &curl_script_untagged_preferred(&"1".repeat(64)),
+    );
+
+    let output = run_fetch(&fetch, &fake_bin);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("checksum mismatch"),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(installed).unwrap(), b"existing-good-binary");
 }
 
 #[test]

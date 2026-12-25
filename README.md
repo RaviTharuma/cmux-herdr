@@ -68,7 +68,11 @@ That clones into `$XDG_DATA_HOME/cmux/mux-plugins/cmux-herdr` (or
 `~/.local/share/cmux/mux-plugins/cmux-herdr`). The plugin-manager build step
 uses `bin/cmux-herdr-fetch` to select one of four release targets, download the
 matching binary and `SHA256SUMS` over HTTPS, verify the checksum, and install it
-atomically. `bin/cmux-herdr` and `bin/cmux-herdr-sidebar` are thin POSIX-sh
+atomically. When the version on the cloned branch has no published release yet
+(the short window between a version merge and the maintainer's tag), the fetch
+walks the older versions the changelog records and installs the newest
+checksum-verified binary that exists, so installs never hard-fail in that
+window. `bin/cmux-herdr` and `bin/cmux-herdr-sidebar` are thin POSIX-sh
 launchers for that binary. A source build (`cargo build --release`) is only a
 fallback for unusual architectures or offline development.
 ## Development
@@ -451,7 +455,7 @@ them.
 
 After sleep, or when `watch` itself stood still, it reads everything once more.
 
-### Layout changes made in cmux (unreleased)
+### Layout changes made in cmux
 
 While `watch` runs, what you do with the viewers in cmux is followed back into Herdr:
 

@@ -90,16 +90,41 @@ ASSET="cmux-herdr-$VERSION-$TARGET"
 TAG="v$VERSION"
 URL="$RELEASE_BASE/$TAG"
 
-if ! download "$URL/SHA256SUMS" "$TMP_DIR/SHA256SUMS"; then
-  install_source_build || fail "cannot download SHA256SUMS and cargo source build is unavailable"
+# Between the version merge and the maintainer's tag the preferred release
+# does not exist yet. Walk the older versions the changelog records so the
+# plugin manager keeps installing a checksum-verified binary instead of
+# hard-failing every install.
+install_from_tag() {
+  inst_tag=$1
+  inst_version=$2
+  inst_asset="cmux-herdr-$inst_version-$TARGET"
+  inst_url="$RELEASE_BASE/$inst_tag"
+  if download "$inst_url/SHA256SUMS" "$TMP_DIR/SHA256SUMS" && download "$inst_url/$inst_asset" "$TMP_DIR/asset"; then
+    FOUND_URL=$inst_url
+    FOUND_ASSET=$inst_asset
+    return 0
+  fi
+  return 1
+}
+
+FOUND_URL=
+FOUND_ASSET=
+if ! install_from_tag "$TAG" "$VERSION"; then
+  if [ -f "$ROOT/CHANGELOG.md" ]; then
+    for older_version in $(grep -oE '^## \[[0-9]+\.[0-9]+\.[0-9]+\]' "$ROOT/CHANGELOG.md" | sed 's/## \[//; s/\]//' | sort -rV | head -5); do
+      [ "$older_version" = "$VERSION" ] && continue
+      install_from_tag "v$older_version" "$older_version" && break
+    done
+  fi
+fi
+if [ -z "$FOUND_ASSET" ]; then
+  install_source_build || fail "cannot download any release asset and cargo source build is unavailable"
   printf 'cmux-herdr-fetch: installed source build at %s\n' "$DEST"
   exit 0
 fi
-if ! download "$URL/$ASSET" "$TMP_DIR/$ASSET"; then
-  install_source_build || fail "cannot download $ASSET and cargo source build is unavailable"
-  printf 'cmux-herdr-fetch: installed source build at %s\n' "$DEST"
-  exit 0
-fi
+URL=$FOUND_URL
+ASSET=$FOUND_ASSET
+cp "$TMP_DIR/asset" "$TMP_DIR/$ASSET"
 
 EXPECTED=$(awk -v name="$ASSET" '$2 == name || $2 == "*" name { print $1 }' "$TMP_DIR/SHA256SUMS")
 case "$EXPECTED" in

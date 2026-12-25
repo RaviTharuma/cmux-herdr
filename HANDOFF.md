@@ -1,6 +1,6 @@
 # Handoff
 
-Last updated: 2026-12-24 (release 0.9.0 prepared on top of the published v0.8.2 maintenance release; layout sync merged as #110; Beads board, see Tasks). Read docs/superpowers/specs/2026-12-16-native-sync-design.md first.
+Last updated: 2026-12-25 (release 0.9.0 PR #118: first review ACCEPT, second REJECT for the install window between merge and tag — `cmux-herdr-fetch` now falls back to the newest published older release from the changelog; minors of both reviews fixed). Read docs/superpowers/specs/2026-12-16-native-sync-design.md first.
 
 ```toon
 work[7]{order,item,branch,state}:
@@ -10,8 +10,29 @@ work[7]{order,item,branch,state}:
   3,Divider resizing,feat/divider-resize,merged as #100 including its pause fixes
   4,Two-way layout sync,feat/layout-sync,merged as #110
   5,Multi-machine navigation,feat/multi-machine,merged as #99 including its late-judgement and error-resilience fixes
-  6,Version PR and notes (no tag without the maintainer's go),chore/release-0.9.0,release PR prepared; tag and publish are the maintainer's decision
+  6,Version PR and notes (no tag without the maintainer's go),chore/release-0.9.0,release PR #118 prepared; tag and publish are the maintainer's decision
 ```
+
+## Release PR #118 review state (2026-12-25)
+
+Two independent reviews ran on the pre-fix head. First (gpt vendor): ACCEPT with
+minors — leftover `(unreleased)` README label, missing CHANGELOG link refs for
+0.9.0, no 0.8.1/0.8.2 changelog sections, install window risk noted as minor.
+Second (gemini vendor): REJECT with one BLOCKER — between the version merge and
+the maintainer's tag, fresh plugin installs hard-fail because `bin/cmux-herdr-fetch`
+looks for release assets that do not exist yet, plus a dangling `mouse-check.md`
+reference in the E2E report.
+
+Fixes on the branch now, each test-first where it is behavior:
+
+- BLOCKER: `cmux-herdr-fetch` falls back to the newest published older release
+  the changelog records when the preferred tag has no assets yet, so installs
+  keep working in the merge-to-tag window; checksum verification is identical
+  on the fallback path (tests/fetch_bootstrap.rs: two new behavior tests, red
+  before the fix, green after).
+- README label, CHANGELOG link refs and 0.8.1/0.8.2 sections, E2E report
+  reference: corrected.
+- README and docs/de now document the fallback.
 
 ## Flaky tests (#106, #107) — fixed in #108
 
