@@ -115,6 +115,13 @@ impl ViewerWriter {
         request["at_ms"].as_i64().filter(|_| is_here)
     }
 
+    /// A `watch` request that a failed look could not answer may wait for the next
+    /// turn while it is younger than a request that a new run would still honor.
+    pub fn can_retry_request(&self) -> bool {
+        self.restore_asked_ms
+            .is_some_and(|at_ms| now_ms() - at_ms <= ASKED_ORPHAN_MS)
+    }
+
     /// The request is carried out, or `restore` did the work itself. Nobody may do it
     /// again after a takeover: by then a person can have typed something in the tab.
     /// The file is read again right before it is removed, so a request written after

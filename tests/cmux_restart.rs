@@ -1091,6 +1091,25 @@ fn restore_reaches_the_watch_that_writes() {
 }
 
 #[test]
+fn a_restore_that_meets_an_error_of_cmux_is_tried_again() {
+    let run = Run::start(&["p1"]);
+    let _shell = give_tab_up(&run);
+    let watch = run.watch("host", &[]);
+    let names_tab = || watch.log().contains("the tab of p1");
+    assert!(wait_until(SOON, names_tab), "{}", watch.log());
+    // Only the asked look reads the terminals: a tab that was given up is left
+    // before it. The error says nothing about the tab, so the request must stay.
+    run.change_cmux(|cmux| cmux["fail"] = json!(["debug.terminals"]));
+    let output = run.try_plugin("host", &["restore"]);
+    assert!(output.status.success(), "{}", describe(&output));
+    let meets_error = || watch.log().contains("cmux does not say what runs there");
+    assert!(wait_until(LATE, meets_error), "{}", watch.log());
+    run.change_cmux(|cmux| cmux["fail"] = json!([]));
+    let is_shown = || run.shown() == ["p1"];
+    assert!(wait_until(LATE, is_shown), "{}", watch.log());
+}
+
+#[test]
 fn a_restore_asked_during_a_projection_is_carried_out_by_that_projection() {
     // Under load one projection takes many seconds. A request that came while it
     // ran must not wait for another whole one.

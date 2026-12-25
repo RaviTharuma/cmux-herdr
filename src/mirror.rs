@@ -2611,6 +2611,8 @@ struct RestoredViewers {
     left: Vec<Value>,
     /// A program runs in one of them and may end soon.
     has_waiting: bool,
+    /// An error said nothing about one of them: a request for them is not done.
+    has_unsure: bool,
 }
 
 impl RestoredViewers {
@@ -2663,7 +2665,7 @@ fn restore_viewers_with<R: CmuxRunner>(
             let focus_before = focused_surface_ids(runner, workspace);
             let command = attach_command(&item.pane_id);
             launch_surface_with(runner, surface, &title, &command, workspace)
-                .map_err(|error| Refusal::new(error.to_string()))?;
+                .map_err(|error| Refusal::unsure(error.to_string()))?;
             entry["title"] = json!(title);
             if is_shown {
                 restore_focus_with(runner, surface, &focus_before, None, workspace);
@@ -2682,9 +2684,12 @@ fn restore_viewers_with<R: CmuxRunner>(
                 }
                 result.pane_ids.push(item.pane_id.clone());
             }
-            Err(refusal) => result.left.push(json!({
-                "pane_id": item.pane_id, "cmux_surface_uuid": surface, "reason": refusal.reason,
-            })),
+            Err(refusal) => {
+                result.has_unsure |= refusal.is_unsure;
+                result.left.push(json!({
+                    "pane_id": item.pane_id, "cmux_surface_uuid": surface, "reason": refusal.reason,
+                }));
+            }
         }
     }
     result
@@ -2701,7 +2706,7 @@ fn find_obstacle<R: CmuxRunner>(
 ) -> Result<(), Refusal> {
     let refuse = |reason: &str| Err(Refusal::new(reason));
     let boot_id = boot_id.as_ref().map_err(|error| {
-        Refusal::new(format!(
+        Refusal::unsure(format!(
             "cmux does not say whether it was restarted ({error})"
         ))
     })?;
@@ -2938,7 +2943,9 @@ pub fn mirror_to_cmux_with_snapshot(
             is_asked_for,
             target.as_deref(),
         );
-        if is_asked_for {
+        // An error said nothing about a tab: the request stays for the next turn,
+        // but not forever, so a cmux that keeps failing is not asked every turn.
+        if is_asked_for && !(restored.has_unsure && cmux.can_retry_request()) {
             cmux.finish_request();
         }
         if !dry_run && prune && !is_restore {
