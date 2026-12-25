@@ -2087,7 +2087,8 @@ pub fn apply_mirror_plan_with<R: CmuxRunner>(
                         "split_direction": action.split_direction,
                         "split_ratio": Value::Null,
                         "split_from_pane_id": action.split_from_pane_id,
-                        "tab_index": action.tab_index,
+                        // Only `move_tab` knows that cmux has the order; it waits in a hidden workspace.
+                        "tab_index": Value::Null,
                         "focused": false,
                         "herdr_socket": viewer_socket(),
                         "updated_at": now_seconds(),

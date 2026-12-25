@@ -4,9 +4,9 @@ After a version PR is merged to its release branch, **push an annotated tag**. G
 (`.github/workflows/release.yml`) runs the test suite and publishes the
 GitHub Release from `CHANGELOG.md`. You do not need the GitHub UI.
 
-Current version line: **v0.8.2** (tag after this merge). `VERSION` has no `v` prefix; the git tag does.
+Current version line: **v0.8.3** (tag after this merge). `VERSION` has no `v` prefix; the git tag does.
 
-Maintenance exception for v0.8.1 and v0.8.2: the version PR targets `release/0.8.x`,
+Maintenance exception for v0.8.1 to v0.8.3: the version PR targets `release/0.8.x`,
 which starts at the merged Herdr 0.9.5 and cmux 0.65.2 compatibility fix.
 Tag the merged maintenance branch, leaving newer reconnect and restoration
 changes on main for a later release. The default-branch plugin installer
@@ -27,7 +27,7 @@ must select the published maintenance version for ordinary plugin updates.
 
 ## Publish
 
-For v0.8.2, substitute `release/0.8.x` for `main` in the checkout and pull
+For v0.8.3, substitute `release/0.8.x` for `main` in the checkout and pull
 commands below.
 
 ```bash

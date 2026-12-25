@@ -7,6 +7,16 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [0.8.3] - 2026-12-25
+
+### Fixed
+
+- Tabs that `watch` or `mirror` opened while another cmux workspace was in front get
+  the Herdr order after their workspace is shown, with `watch` at its next resync
+  (up to 30 seconds by default). They used to stay in reverse. Tabs that an older
+  version left that way are sorted when the order in Herdr changes, or when their
+  viewers are opened again.
+
 ## [0.8.2] - 2026-12-24
 
 ### Fixed
@@ -390,7 +400,9 @@ Works today without any cmux upstream merge.
 - Native nested topology ([#8737](https://github.com/manaflow-ai/cmux/issues/8737)) is
   intentionally out of scope for the plugin.
 
-[Unreleased]: https://github.com/RaviTharuma/cmux-herdr/compare/v0.8.1...HEAD
+[Unreleased]: https://github.com/RaviTharuma/cmux-herdr/compare/v0.8.3...release/0.8.x
+[0.8.3]: https://github.com/RaviTharuma/cmux-herdr/compare/v0.8.2...v0.8.3
+[0.8.2]: https://github.com/RaviTharuma/cmux-herdr/compare/v0.8.1...v0.8.2
 [0.8.1]: https://github.com/RaviTharuma/cmux-herdr/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/RaviTharuma/cmux-herdr/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/RaviTharuma/cmux-herdr/compare/v0.6.1...v0.7.0
