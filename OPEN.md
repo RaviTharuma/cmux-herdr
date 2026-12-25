@@ -5,7 +5,7 @@ cmux source patch. Native first-class nested topology is tracked upstream; this
 file records what the plugin does **not** claim to solve, and what is still
 open on each path.
 
-As of **2026-12-16**. The errors/lackings freeze is from 2026-08-19.
+As of **2026-12-25**. The errors/lackings freeze is from 2026-08-19.
 
 ## Live upstream artifacts
 
@@ -45,7 +45,7 @@ Cross-links: PR and issue reference each other; both point back here as the fall
 - Hermetic Cargo checks (`./scripts/test.sh`).
 - State and workspaces of the machines saved in Herdr (`machines`), and commands
   for one of them (`--machine NAME`). `machines open` shows them as groups in the
-  cmux sidebar, `machines watch` keeps them current. Unreleased.
+  cmux sidebar, `machines watch` keeps them current.
 
 ## Explicit limitations (not bugs)
 

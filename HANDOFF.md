@@ -1,6 +1,6 @@
 # Handoff
 
-Last updated: 2026-12-24 (v0.8.2 published from release/0.8.x: viewers get a PATH with herdr, #111 and #112; Beads board added, see Tasks; feat/layout-sync rebased onto it, review round 2 running). Read docs/superpowers/specs/2026-12-16-native-sync-design.md first.
+Last updated: 2026-12-25 (release 0.9.0 PR #118: first review ACCEPT, second REJECT for the install window between merge and tag — `cmux-herdr-fetch` now falls back to the newest published older release from the changelog; minors of both reviews fixed). Read docs/superpowers/specs/2026-12-16-native-sync-design.md first.
 
 ```toon
 work[7]{order,item,branch,state}:
@@ -8,10 +8,38 @@ work[7]{order,item,branch,state}:
   2,Reconnect and restore,feat/reconnect,done
   2b,Small safety fixes after it,fix/reconnect-leftovers,merged as part of #101
   3,Divider resizing,feat/divider-resize,merged as #100 including its pause fixes
-  4,Two-way layout sync,feat/layout-sync,in progress
+  4,Two-way layout sync,feat/layout-sync,merged as #110
   5,Multi-machine navigation,feat/multi-machine,merged as #99 including its late-judgement and error-resilience fixes
-  6,Version PR and notes (no tag without the maintainer's go),release/0.8.x,maintenance release and packaging update in progress
+  6,Version PR and notes (no tag without the maintainer's go),chore/release-0.9.0,release PR #118 prepared; tag and publish are the maintainer's decision
 ```
+
+## Release PR #118 review state (2026-12-25)
+
+Two independent reviews ran on the pre-fix head. First (gpt vendor): ACCEPT with
+minors — leftover `(unreleased)` README label, missing CHANGELOG link refs for
+0.9.0, no 0.8.1/0.8.2 changelog sections, install window risk noted as minor.
+Second (gemini vendor): REJECT with one BLOCKER — between the version merge and
+the maintainer's tag, fresh plugin installs hard-fail because `bin/cmux-herdr-fetch`
+looks for release assets that do not exist yet, plus a dangling `mouse-check.md`
+reference in the E2E report.
+
+Fixes on the branch now, each test-first where it is behavior:
+
+- BLOCKER: `cmux-herdr-fetch` falls back to the newest published older release
+  the changelog records when the preferred tag has no assets yet, so installs
+  keep working in the merge-to-tag window; checksum verification is identical
+  on the fallback path (tests/fetch_bootstrap.rs: two new behavior tests, red
+  before the fix, green after).
+- README label, CHANGELOG link refs and 0.8.1/0.8.2 sections, E2E report
+  reference: corrected.
+- README and docs/de now document the fallback.
+
+PR #118 head `138b993cdc39d1765ad4e81520001868b11a8149`: full gate green,
+live E2E 26/26 on the exact head, both new behavior tests green (red before
+the fix). The two round-1 verdicts cover the older head `e9824e9d…` and are
+invalidated by this commit; a fresh review round of `138b993` runs next.
+Landing additionally waits on the sa-1 decision about the b30eb99e (#110)
+review, which this worker does not own.
 
 ## Flaky tests (#106, #107) — fixed in #108
 
