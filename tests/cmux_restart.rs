@@ -785,6 +785,43 @@ fn a_watch_that_starts_before_cmux_waits_for_it() {
 }
 
 #[test]
+fn a_watch_notices_the_return_of_cmux_inside_its_pause() {
+    let run = Run::start(&["p1"]);
+    run.herdr.set_snapshot(with_agent(snapshot(&["p1"])));
+    run.change_cmux(|cmux| cmux["down"] = json!(true));
+    let watch = run.watch("host", &[]);
+    let is_waiting = || watch.log().contains("cmux does not answer");
+    assert!(wait_until(SOON, is_waiting), "{}", watch.log());
+    // While cmux stays away the pause doubles to its cap of 5 s. A probe
+    // inside the pause asks cmux once a second; an unprobed watch only asks
+    // once per pause, less than twice in these six seconds. The count does
+    // not depend on how loaded the host is: a slow probe is still one probe,
+    // and it cannot fail before it has answered.
+    std::thread::sleep(Duration::from_millis(1500));
+    let asked_at_start = run.count_calls("host", &["ping"]);
+    std::thread::sleep(Duration::from_secs(6));
+    let asked = run.count_calls("host", &["ping"]) - asked_at_start;
+    assert!(
+        asked >= 4,
+        "only {asked} probes in 6 s of pause: the pause is not probed"
+    );
+    // And because the probe notices the return inside the pause, the answer
+    // comes long before a pause of 5 s at the cap could have run out.
+    run.change_cmux(|cmux| cmux["down"] = json!(false));
+    let is_noticed = || watch.log().contains("cmux answers again");
+    assert!(
+        wait_until(Duration::from_secs(3), is_noticed),
+        "cmux is back, but the return is not noticed inside the pause: {}",
+        watch.log()
+    );
+    assert!(
+        wait_until(SOON, || run.shown() == ["p1"]),
+        "{}",
+        watch.log()
+    );
+}
+
+#[test]
 fn sync_writes_the_pills_again_after_a_cmux_restart() {
     let run = Run::start(&["p1"]);
     run.herdr.set_snapshot(with_agent(snapshot(&["p1"])));
