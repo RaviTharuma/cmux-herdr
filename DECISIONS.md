@@ -3,7 +3,9 @@
 Locked choices for this repository, newest first.
 
 ```toon
-decisions[72]{date,choice,why}:
+decisions[78]{date,choice,why}:
+  2026-12-25,"Only a pane that Herdr named in its answer to pane.split is closed again; after a lost answer a new pane stays","The request may never have arrived, and then the one new pane in the tab is somebody else's"
+  2026-12-25,"A stored tab order without a terminal_id is dropped once and cmux gets the order of Herdr","v0.8.x noted the order of a tab in a hidden workspace before cmux had it; taking it as agreed reversed the tabs in Herdr"
   2026-12-24,"With the divider sync off (--no-cmux-ratios) the layout sync reads the tree on its own schedule; with both on, only the divider schedule drives the shared read","gating the shared read on the divider sync alone silently disabled all of two-way layout sync under the flag, while gating it on either schedule doubled the rest read rate once the two clocks drifted out of phase"
   2026-12-24,"A pane created for a split adoption that stops halfway is closed again; a lost close is not repeated and unidentifiable new panes are left alone","nothing in cmux showed the pane, so the projection would bring it up as a viewer the person never asked for; closing somebody else's pane is worse than one pane too many"
   2026-12-24,"A new viewer has no tab_index; only a sort that cmux carried out records one","The sort waits while the workspace is hidden. A position noted at creation made the next run believe it was done"

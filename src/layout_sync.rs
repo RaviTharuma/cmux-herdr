@@ -409,6 +409,10 @@ impl LayoutSync {
             if is_hidden(entry) || is_left_entry(entry) {
                 continue;
             }
+            if entry["terminal_id"].is_null() {
+                // An older version noted this order, maybe before cmux had it.
+                return Ok(());
+            }
             if terminal_id_changed(entry, snapshot, pane_id) {
                 // Herdr restarted / reused pane id: let projection adopt first,
                 // and force Herdr's current order to win over stale cmux order.
@@ -540,6 +544,7 @@ impl LayoutSync {
                     workspace_uuid,
                     &pending.surface_id,
                     new_pane,
+                    false,
                     viewers,
                 )? {
                     findings.has_changed = true;
@@ -700,6 +705,7 @@ impl LayoutSync {
                         workspace_uuid,
                         &candidate.new_surface_id,
                         &new_pane,
+                        true,
                         viewers,
                     )? {
                         findings.has_changed = true;
@@ -729,19 +735,24 @@ impl LayoutSync {
         Ok(())
     }
 
+    /// `is_ours`: Herdr named this pane in its answer to our split.
     fn adopt_surface_as_pane<R: CmuxRunner>(
         &mut self,
         runner: &mut R,
         workspace_uuid: &str,
         surface_uuid: &str,
         pane: &Pane,
+        is_ours: bool,
         viewers: &mut Map<String, Value>,
     ) -> Result<bool, MirrorError> {
         let mut finder = ShellFinder::default();
         if finder.check_is_free(runner, surface_uuid, true).is_err() {
             // Same as above: nothing in cmux may show this pane, so it is
-            // closed again instead of becoming an unasked-for viewer.
-            close_unused_pane(&pane.pane_id);
+            // closed again instead of becoming an unasked-for viewer. After a
+            // lost answer the new pane can be somebody else's: it stays.
+            if is_ours {
+                close_unused_pane(&pane.pane_id);
+            }
             self.ignored_splits.insert(surface_uuid.to_string());
             return Ok(false);
         }

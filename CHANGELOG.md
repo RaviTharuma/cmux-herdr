@@ -14,8 +14,8 @@ modified, isolated copy of cmux 0.65.2, not with the untouched app.
 
 - Tabs that `watch` or `mirror` opened while another cmux workspace was in front get
   the Herdr order after their workspace is shown, with `watch` at its next resync
-  (up to 30 seconds). They used to stay in reverse. Tabs that an older version left that way are sorted when the order in
-  Herdr changes, or when their viewers are opened again.
+  (up to 30 seconds). They used to stay in reverse. Tabs that an older version left that way get the
+  Herdr order at the first run of this version.
 - Viewers find `herdr` when cmux was opened with only the PATH of the system, for
   example from the Finder. Without it a viewer could not fall back to the
   `herdr` command when Herdr refused a read or its answer was too long.
@@ -114,7 +114,7 @@ modified, isolated copy of cmux 0.65.2, not with the untouched app.
 - `watch` now follows layout changes made in cmux back into Herdr:
   - Hand-closed viewers stay hidden in the association file instead of closing the Herdr pane or recreating the viewer at once; `mirror` or `watch --restore-hidden` brings them back, and `doctor` shows how many are hidden. Crashes, restarts and failed reads never hide a viewer.
   - Reordered viewer tabs move their Herdr tabs via `tab.move` without echo loops; Herdr wins order conflicts.
-  - Opt-in `--cmux-splits` turns a new idle plain-shell split opened next to a viewer into a Herdr pane (`pane.split` with `focus: false`) and respawns it as the viewer, without double-splitting on a lost reply and leaving busy splits alone. A split whose adoption stops halfway — the person typed at the shell while the request was in flight — closes the pane it just created instead of leaving one no viewer shows.
+  - Opt-in `--cmux-splits` turns a new idle plain-shell split opened next to a viewer into a Herdr pane (`pane.split` with `focus: false`) and respawns it as the viewer, without double-splitting on a lost reply and leaving busy splits alone. A split whose adoption stops halfway — the person typed at the shell while the request was in flight — closes the pane it just created instead of leaving one no viewer shows. When the answer of Herdr was lost, no pane is closed, because the new one can be somebody else's.
   - Renaming a tab in cmux stays one-way because `cmux` exposes a single `title` string for both user renames and terminal escape sequences.
   - `--no-cmux-ratios` turns only the divider sync off: the layout sync keeps following closed viewers, moved tabs and adopted splits.
 - `watch` also takes a divider that you move in cmux over to Herdr, so split sizes stay

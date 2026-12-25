@@ -673,11 +673,11 @@ fn a_split_adopted_while_the_user_types_closes_its_pane_again() {
         &["--cmux-splits"],
         "p1",
     );
-    // The answer of pane.split never arrives, so adoption waits for the re-read
-    // one look later. In that window the person types at the shell (without
-    // Enter): the re-check before the respawn finds it busy and stops, and the
-    // pane that Herdr already created is closed again instead of staying an orphan.
-    run.herdr.lose_replies("pane.split");
+    // The answer of pane.split names the new pane, but it is slow. In that window
+    // the person starts a program: the re-check before the respawn finds the shell
+    // busy and stops, and the pane that Herdr already created is closed again
+    // instead of staying an orphan.
+    run.herdr.delay_reply("pane.split", Duration::from_secs(3));
     let mut shell = idle_shell;
     let s1 = run.surface_of("p1").unwrap();
     let surface_ref = run.split_with_shell(&s1, "right", &shell);
@@ -686,8 +686,7 @@ fn a_split_adopted_while_the_user_types_closes_its_pane_again() {
         "{}",
         run.log("host")
     );
-    // The shell starts a program in the window between the lost split answer
-    // and the re-read: the re-check scans the live processes and finds it busy.
+    // The re-check scans the live processes and finds it busy.
     shell.run("sleep 30");
     let _ = surface_ref;
 
@@ -707,6 +706,82 @@ fn a_split_adopted_while_the_user_types_closes_its_pane_again() {
     // The busy split is not probed again and again: one split, one close, then rest.
     assert_eq!(run.herdr.requests("pane.split").len(), 1);
     assert_eq!(run.herdr.requests("pane.close").len(), 1);
+}
+
+#[test]
+fn a_pane_of_somebody_else_is_never_closed_after_a_lost_split_request() {
+    let mut shell = Shell::start();
+    let run = Run::start(
+        &[("w1:t1", json!("p1"))],
+        json!({}),
+        &["--cmux-splits"],
+        "p1",
+    );
+    // The request never reaches Herdr, so the plugin has created no pane at all.
+    run.herdr.drop_requests("pane.split");
+    let s1 = run.surface_of("p1").unwrap();
+    let _surface_ref = run.split_with_shell(&s1, "right", &shell);
+    assert!(
+        wait_until(SOON, || !run
+            .herdr
+            .dropped_requests("pane.split")
+            .is_empty()),
+        "{}",
+        run.log("host")
+    );
+    // Before the next look somebody else opens a pane in the same Herdr tab, and
+    // the person starts a program in the cmux split.
+    run.herdr
+        .set_snapshot(snapshot(&[("w1:t1", json!(["right", 0.5, "p1", "p9"]))]));
+    shell.run("sleep 30");
+    run.assert_settled();
+    assert_eq!(
+        run.herdr.requests("pane.close"),
+        Vec::<Value>::new(),
+        "closed a pane that the plugin did not create: {}",
+        run.log("host")
+    );
+}
+
+#[test]
+fn viewer_tabs_of_an_older_version_get_the_herdr_order_and_never_change_it() {
+    let mut run = Run::start(&three_tabs(), json!({}), &[], "p1+p2+p3");
+    run.assert_settled();
+    run.stop_watches();
+
+    // v0.8.x noted the order when it opened a viewer, also in a hidden workspace
+    // where cmux kept the tabs in reverse. It knew neither of the two ids.
+    let state_dir = run.temp.path().join("state/cmux-herdr");
+    let is_record = |entry: &fs::DirEntry| {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        name.starts_with("associations-") && name.ends_with(".json")
+    };
+    let mut files = fs::read_dir(state_dir).unwrap().filter_map(Result::ok);
+    let record = files.find(is_record).unwrap().path();
+    let mut saved: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    for (index, pane_id) in ["p1", "p2", "p3"].iter().enumerate() {
+        let entry = saved["mirrors"][*pane_id].as_object_mut().unwrap();
+        entry.remove("terminal_id");
+        entry.remove("cmux_boot_id");
+        entry.insert("tab_index".into(), json!(index));
+    }
+    fs::write(&record, serde_json::to_vec(&saved).unwrap()).unwrap();
+    let [s1, s2, s3] = ["p1", "p2", "p3"].map(|pane_id| run.surface_of(pane_id).unwrap());
+    run.fake(&["reorder-surface", "--surface", &s2, "--before", &s1]);
+    run.fake(&["reorder-surface", "--surface", &s3, "--before", &s2]);
+    assert_eq!(run.shape(), "p3+p2+p1");
+
+    run.watch("host", &[]);
+    assert!(
+        run.gets("p1+p2+p3"),
+        "cmux: {}, Herdr: {:?}, {}",
+        run.shape(),
+        run.herdr.tab_order(),
+        run.log("host")
+    );
+    run.assert_settled();
+    assert_eq!(run.herdr.tab_order(), ["w1:t1", "w1:t2", "w1:t3"]);
+    assert_eq!(run.herdr.requests("tab.move").len(), 0);
 }
 
 #[test]

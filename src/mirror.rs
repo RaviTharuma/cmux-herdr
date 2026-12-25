@@ -2974,8 +2974,9 @@ pub fn mirror_to_cmux_with_snapshot(
             if let Some(entry) = entries.get_mut(&item.pane_id) {
                 if let Some(pane) = snapshot.panes.iter().find(|p| p.pane_id == item.pane_id) {
                     if let Some(tid) = crate::layout_sync::pane_terminal_id(pane) {
-                        if entry["terminal_id"].as_str().is_some_and(|old| old != tid) {
-                            // Herdr restarted / reused pane id: clear baseline tab_index so
+                        if entry["terminal_id"].as_str() != Some(tid) {
+                            // Herdr restarted / reused pane id, or an older version noted an
+                            // order that cmux may not have: clear baseline tab_index so
                             // `plan_mirror` re-syncs Herdr's layout to cmux instead of treating
                             // stale cmux state as authoritative.
                             entry["tab_index"] = Value::Null;
@@ -3012,6 +3013,13 @@ pub fn mirror_to_cmux_with_snapshot(
         false,
     )?;
     if !dry_run {
+        for pane in &snapshot.panes {
+            let terminal_id = crate::layout_sync::pane_terminal_id(pane);
+            let viewer = applied["mirrors"].get_mut(&pane.pane_id);
+            if let (Some(terminal_id), Some(viewer)) = (terminal_id, viewer) {
+                viewer["terminal_id"] = json!(terminal_id);
+            }
+        }
         save_viewers(cmux, &mut applied["mirrors"], target.as_deref())?;
         restored.report(&mut applied);
     }
