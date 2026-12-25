@@ -616,6 +616,30 @@ fn a_workspace_in_the_background_stays_there() {
     assert!(run.herdr.requests("pane.focus").is_empty());
 }
 
+/// cmux puts every new tab next to the selected one, so they start in reverse.
+#[test]
+fn tabs_made_in_the_background_are_sorted_when_the_workspace_is_shown() {
+    let tabs = ["1", "2", "3"].map(|id| (format!("w1:t{id}"), json!(format!("p{id}"))));
+    let rows = tabs
+        .each_ref()
+        .map(|(id, tree)| (id.as_str(), tree.clone()));
+    let run = Projection::start(snapshot(&rows[..2]));
+    run.mirror_cleanly(&["--order"]);
+    run.change_cmux(|cmux| cmux["shown"] = json!(false));
+    run.herdr.set_snapshot(snapshot(&rows));
+    run.mirror_cleanly(&["--order"]);
+    run.mirror_cleanly(&["--order"]);
+    assert_eq!(run.shape(), "p3+p1+p2");
+    assert_eq!(run.cmux()["shown"], false, "the person was pulled away");
+
+    run.change_cmux(|cmux| cmux["shown"] = json!(true));
+    run.mirror_cleanly(&["--order"]);
+    assert_eq!(run.shape(), "p1+p2+p3");
+    let sorted = run.calls_of("reorder-surface").len();
+    run.mirror_cleanly(&["--order"]);
+    assert_eq!(run.calls_of("reorder-surface").len(), sorted);
+}
+
 #[test]
 fn a_tab_made_in_the_background_takes_no_focus() {
     let first = ("w1:t1", json!(["down", 0.5, "p1", "p2"]));

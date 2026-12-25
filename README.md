@@ -31,7 +31,7 @@ It does not transfer Herdr TTY ownership into Ghostty or implement cmux's
 builtin native tmux integration. Making cmux the native UI of Herdr is a
 roadmap, not a capability shipped by this plugin.
 
-The current source version is **v0.8.2**. This is a plugin for `cmux.app`, not
+The current source version is **v0.8.3**. This is a plugin for `cmux.app`, not
 a patch to it. The plugin manager downloads a checksum-verified Rust binary;
 users need neither Python nor a Rust toolchain.
 
