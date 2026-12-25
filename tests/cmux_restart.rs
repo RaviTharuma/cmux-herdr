@@ -1098,7 +1098,7 @@ fn a_restore_that_meets_an_error_of_cmux_is_tried_again() {
     let names_tab = || watch.log().contains("the tab of p1");
     assert!(wait_until(SOON, names_tab), "{}", watch.log());
     // Only the asked look reads the terminals: a tab that was given up is left
-    // before it. The error says nothing about the tab, so the request must stay.
+    // before it. The error says nothing about the tab, so it is tried again.
     run.change_cmux(|cmux| cmux["fail"] = json!(["debug.terminals"]));
     let output = run.try_plugin("host", &["restore"]);
     assert!(output.status.success(), "{}", describe(&output));
@@ -1113,8 +1113,8 @@ fn a_restore_that_meets_an_error_of_cmux_is_tried_again() {
 fn only_the_tab_that_met_an_error_is_tried_again() {
     // One request, two given-up tabs: cmux does not list the terminal of the
     // first, and a program runs in the second. Only the first is tried again.
-    // The second answered: when its program ends and a person types there, the
-    // request must not come back for it.
+    // The second answered: when its program ends, its tab stays given up, even at
+    // an empty prompt that a retry would take.
     let run = Run::start(&["p1", "p2"]);
     run.mirror(&[]);
     let mut shells = run.restart_cmux_with_shells();
@@ -1148,17 +1148,17 @@ fn only_the_tab_that_met_an_error_is_tried_again() {
     assert!(output.status.success(), "{}", describe(&output));
     let looked = || watch.log().contains("cmux does not list its terminal");
     assert!(wait_until(LATE, looked), "{}", watch.log());
-    // The program in the second tab ends, and a person starts to type there.
+    // The program in the second tab ends; nothing is typed, so only the given-up
+    // note protects that tab.
     let second = shells.get_mut(&busy).unwrap();
     second.keyboard.write_all(b"\x03").unwrap();
     let is_idle = || second.seen.lock().unwrap().ends_with(PROMPT.as_bytes());
     assert!(wait_until(LATE, is_idle));
-    second.keyboard.write_all(b"echo typed").unwrap();
     set_unlisted(false);
 
     let first_is_back = || run.viewers().contains_key(&unlisted);
     assert!(wait_until(LATE, first_is_back), "{}", watch.log());
-    // Another full look of the watch, which would take the second tab too.
+    // Another full look of the watch: a retry of the second tab would take it.
     std::thread::sleep(Duration::from_secs(20));
     assert!(!run.viewers().contains_key(&busy), "{}", watch.log());
     assert!(
