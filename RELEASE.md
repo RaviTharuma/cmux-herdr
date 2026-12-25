@@ -4,9 +4,9 @@ After a version PR is on `main`, **push an annotated tag**. GitHub Actions
 (`.github/workflows/release.yml`) runs the test suite and publishes the
 GitHub Release from `CHANGELOG.md`. You do not need the GitHub UI.
 
-Current published version: **v0.8.2**, from the release/0.8.x maintenance branch. Main carries the same packaging version for plugin-manager updates and contains additional unreleased reconnect and restore code. The version file has no v prefix; the git tag does.
+Current published version: **v0.8.3**, from the release/0.8.x maintenance branch. Main carries the same packaging version for plugin-manager updates and contains additional unreleased reconnect and restore code. The version file has no v prefix; the git tag does.
 
-The v0.8.2 tag belongs to the maintenance branch. After that tag is published, update VERSION, Cargo.toml, Cargo.lock and cmux-plugin.toml together on main so the plugin manager fetches the published asset. Future releases follow the procedure below.
+The v0.8.3 tag belongs to the maintenance branch. After that tag is published, update VERSION, Cargo.toml, Cargo.lock and cmux-plugin.toml together on main so the plugin manager fetches the published asset. Future releases follow the procedure below.
 
 ## Preconditions
 

@@ -1,7 +1,7 @@
 [plugin]
 name = "cmux-herdr"
 kind = "sidebar"
-version = "0.8.2"
+version = "0.8.3"
 description = "Herdr in native cmux chrome: CLI, watch, status pills, pane mirroring"
 
 [run]
