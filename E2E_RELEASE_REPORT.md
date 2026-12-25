@@ -2,8 +2,10 @@
 
 Date: 2026-12-25
 Release commit: filled in after the merge of this PR; every check below ran on
-the release branch at `d9748be` (version, changelog and documentation truth
-pass) rebased on the main that contains the two-way layout sync. The final
+the release branch at `138b993` (version, changelog, documentation truth pass
+and the merge-to-tag install-window fix), rebased on the main that contains
+the two-way layout sync. The full gate and the live check were last green on
+`138b993`; the only later commit on the branch updates HANDOFF.md. The final
 repeat on the merged main commit is recorded here before the tag decision.
 Tag: none yet — tagging and publishing is the maintainer's decision, this PR
 only prepares it.
