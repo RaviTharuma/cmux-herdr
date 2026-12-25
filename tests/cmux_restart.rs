@@ -1091,6 +1091,49 @@ fn restore_reaches_the_watch_that_writes() {
 }
 
 #[test]
+fn a_restore_asked_during_a_projection_is_carried_out_by_that_projection() {
+    // Under load one projection takes many seconds. A request that came while it
+    // ran must not wait for another whole one.
+    let run = Run::start(&["p1"]);
+    let _shell = give_tab_up(&run);
+    let watch = run.watch("host", &[]);
+    let names_tab = || watch.log().contains("the tab of p1");
+    assert!(wait_until(SOON, names_tab), "{}", watch.log());
+    // Its first cmux command holds the next full projection of the watch.
+    run.change_cmux(|cmux| cmux["gate"] = json!({"new-split": "projection"}));
+    let gate = run.temp.path().join("projection");
+    let entered = gate.with_extension("entered");
+    assert!(wait_until(LATE, || entered.exists()), "{}", watch.log());
+
+    // From the tab of the watch, `restore` leaves the work to it without asking
+    // cmux, so the held lock does not hold the request up.
+    let output = run.try_plugin("host", &["restore"]);
+    let told = describe(&output);
+    assert!(output.status.success(), "{told}");
+    assert!(told.contains(&watch.child.id().to_string()), "{told}");
+    assert!(
+        !entered.with_extension("done").exists(),
+        "the gate opened early"
+    );
+    let released_at = run.calls("host").len();
+    fs::write(gate.with_extension("release"), "").unwrap();
+
+    let is_shown = || run.shown() == ["p1"];
+    assert!(wait_until(LATE, is_shown), "{told}{}", watch.log());
+    let after: Vec<String> = run.calls("host").split_off(released_at);
+    // The viewer itself, not the `respawn-pane --help` of the compatibility check.
+    let respawn = after
+        .iter()
+        .position(|call| call.starts_with("respawn-pane --surface"));
+    let respawn = respawn.unwrap_or_else(|| panic!("{after:#?}"));
+    let is_new_projection = |call: &String| call == "new-split --help";
+    assert!(
+        !after[..respawn].iter().any(is_new_projection),
+        "the viewer waited for another projection: {after:#?}"
+    );
+}
+
+#[test]
 fn a_command_that_waits_for_enter_is_not_thrown_away() {
     // The keys, and what they leave on the screen of some shell.
     let unfinished = [

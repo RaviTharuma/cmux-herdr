@@ -118,7 +118,11 @@ def main():
         fail(FAILURES[mode])
     if "-N" not in options:
         home = os.path.join(ROOT, target)
-        run = subprocess.run(["/bin/sh", "-c", " ".join(command)], env={"HOME": home, "PATH": "/usr/bin:/bin"}, stdin=subprocess.DEVNULL)
+        # The machine is a directory: the install folders that the command adds to
+        # PATH (/opt/homebrew/bin and the like) are inside it, not on this computer,
+        # or a machine without herdr would find the one installed here.
+        script = re.sub(r'PATH="[^"]*"', lambda found: re.sub(r":(/)", ":" + home + r"\1", found[0]), " ".join(command))
+        run = subprocess.run(["/bin/sh", "-c", script], env={"HOME": home, "PATH": "/usr/bin:/bin"}, stdin=subprocess.DEVNULL)
         sys.stdout.flush()
         os._exit(run.returncode)
     for local, remote in forwards:
