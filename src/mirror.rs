@@ -2924,6 +2924,11 @@ pub fn mirror_to_cmux_with_snapshot(
         listing.adopt(entries, &desired);
         listing.recall(entries, &desired, &others);
         listing.refresh(entries);
+        if cmux.is_watch {
+            // Under load one projection takes many seconds: a request that came
+            // while it ran is carried out now, not by the next whole one.
+            cmux.read_request();
+        }
         let is_asked_for = is_restore || cmux.restore_asked_ms.is_some();
         restored = restore_viewers_with(
             cmux,
