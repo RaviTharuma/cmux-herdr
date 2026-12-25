@@ -78,7 +78,7 @@ the main checkout.
 
 ## Packaging
 
-v0.8.2 is published from release/0.8.x and main carries its packaging version. Main reconnect and restore remain unreleased. The viewer PATH was checked in the untouched cmux 0.65.2 app, opened with `PATH=/usr/bin:/bin`, with a Herdr session of its own: v0.8.1 failed, v0.8.2 showed both panes, took typing and followed a new and a closed tab.
+v0.8.3 (tab order, #114) is published from release/0.8.x and main carries its packaging version. Main reconnect and restore remain unreleased. The viewer PATH was checked in the untouched cmux 0.65.2 app, opened with `PATH=/usr/bin:/bin`, with a Herdr session of its own: v0.8.1 failed, v0.8.2 showed both panes, took typing and followed a new and a closed tab.
 
 ## Gotchas
 
