@@ -74,6 +74,9 @@ pub struct Refusal {
     pub reason: String,
     /// A program runs there. It may end soon, or it is what a person does now.
     pub is_program: bool,
+    /// An error of cmux or of `ps` said nothing about the tab: a later look may
+    /// find it free.
+    pub is_unsure: bool,
 }
 
 impl Refusal {
@@ -81,6 +84,15 @@ impl Refusal {
         Self {
             reason: reason.into(),
             is_program: false,
+            is_unsure: false,
+        }
+    }
+
+    /// Nothing is known about the tab, only that the look failed.
+    pub fn unsure(reason: impl Into<String>) -> Self {
+        Self {
+            is_unsure: true,
+            ..Self::new(reason)
         }
     }
 }
@@ -101,7 +113,7 @@ impl ShellFinder {
         keeps_typed: bool,
     ) -> Result<(), Refusal> {
         let unknown = |error: MirrorError| {
-            Refusal::new(format!("cmux does not say what runs there ({error})"))
+            Refusal::unsure(format!("cmux does not say what runs there ({error})"))
         };
         let listing = call_cmux(runner, "debug.terminals", json!({})).map_err(unknown)?;
         let rows: Vec<&Value> = listing["terminals"]
@@ -112,11 +124,11 @@ impl ShellFinder {
         let row = rows
             .iter()
             .find(|row| is_same(&row["surface_id"], surface))
-            .ok_or_else(|| Refusal::new("cmux does not list its terminal"))?;
+            .ok_or_else(|| Refusal::unsure("cmux does not list its terminal"))?;
         if row["runtime_surface_ready"] == json!(false) {
             return Ok(());
         }
-        let processes = list_processes().map_err(Refusal::new)?;
+        let processes = list_processes().map_err(Refusal::unsure)?;
         let mut shells: Vec<&Process> = processes
             .iter()
             .filter(|process| waits_at_prompt(process, &processes))
@@ -175,8 +187,8 @@ impl ShellFinder {
         // is fresh within a turn after a restart — so the next turn that reads
         // the fresh tty asks it first, long before the tab is given up.
         Err(Refusal {
-            reason: "something else than an idle shell runs there".into(),
             is_program: true,
+            ..Refusal::new("something else than an idle shell runs there")
         })
     }
 

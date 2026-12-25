@@ -2611,6 +2611,8 @@ struct RestoredViewers {
     left: Vec<Value>,
     /// A program runs in one of them and may end soon.
     has_waiting: bool,
+    /// The Herdr panes of tabs where an error said nothing about the tab.
+    unsure_pane_ids: Vec<String>,
 }
 
 impl RestoredViewers {
@@ -2632,6 +2634,7 @@ fn restore_viewers_with<R: CmuxRunner>(
     entries: &mut Map<String, Value>,
     others: &[Value],
     is_asked_for: bool,
+    retried: &[String],
     workspace: Option<&str>,
 ) -> RestoredViewers {
     let mut result = RestoredViewers::default();
@@ -2647,7 +2650,18 @@ fn restore_viewers_with<R: CmuxRunner>(
         if let Ok(Some(boot_id)) = &boot_id {
             viewers::share_notes(entry, item, others, boot_id);
         }
-        let outcome = find_obstacle(runner, &mut finder, tab, entry, &boot_id, is_asked_for);
+        // A tab tried again after an error counts as asked for, but what a person
+        // typed there since is kept: the request was minutes ago.
+        let is_asked = is_asked_for || retried.contains(&item.pane_id);
+        let outcome = find_obstacle(
+            runner,
+            &mut finder,
+            tab,
+            entry,
+            &boot_id,
+            is_asked,
+            !is_asked_for,
+        );
         if let (Err(refusal), Ok(Some(boot_id))) = (&outcome, &boot_id) {
             if refusal.is_program {
                 viewers::note_refusal(entry, boot_id, handoff::now_ms());
@@ -2663,7 +2677,7 @@ fn restore_viewers_with<R: CmuxRunner>(
             let focus_before = focused_surface_ids(runner, workspace);
             let command = attach_command(&item.pane_id);
             launch_surface_with(runner, surface, &title, &command, workspace)
-                .map_err(|error| Refusal::new(error.to_string()))?;
+                .map_err(|error| Refusal::unsure(error.to_string()))?;
             entry["title"] = json!(title);
             if is_shown {
                 restore_focus_with(runner, surface, &focus_before, None, workspace);
@@ -2682,9 +2696,14 @@ fn restore_viewers_with<R: CmuxRunner>(
                 }
                 result.pane_ids.push(item.pane_id.clone());
             }
-            Err(refusal) => result.left.push(json!({
-                "pane_id": item.pane_id, "cmux_surface_uuid": surface, "reason": refusal.reason,
-            })),
+            Err(refusal) => {
+                if refusal.is_unsure {
+                    result.unsure_pane_ids.push(item.pane_id.clone());
+                }
+                result.left.push(json!({
+                    "pane_id": item.pane_id, "cmux_surface_uuid": surface, "reason": refusal.reason,
+                }));
+            }
         }
     }
     result
@@ -2698,10 +2717,11 @@ fn find_obstacle<R: CmuxRunner>(
     entry: &Value,
     boot_id: &Result<Option<String>, MirrorError>,
     is_asked_for: bool,
+    keeps_typed: bool,
 ) -> Result<(), Refusal> {
     let refuse = |reason: &str| Err(Refusal::new(reason));
     let boot_id = boot_id.as_ref().map_err(|error| {
-        Refusal::new(format!(
+        Refusal::unsure(format!(
             "cmux does not say whether it was restarted ({error})"
         ))
     })?;
@@ -2724,7 +2744,7 @@ fn find_obstacle<R: CmuxRunner>(
     if !tab.has_shell {
         return refuse("cmux started a program of its own there");
     }
-    finder.check_is_free(runner, &tab.uuid, !is_asked_for)
+    finder.check_is_free(runner, &tab.uuid, keeps_typed)
 }
 
 /// Write the record, also the UUID of every viewer and the start of cmux that it
@@ -2930,17 +2950,23 @@ pub fn mirror_to_cmux_with_snapshot(
             cmux.read_request();
         }
         let is_asked_for = is_restore || cmux.restore_asked_ms.is_some();
+        let asked_ms = cmux.restore_asked_ms;
+        let retried = cmux.retried_panes().to_vec();
         restored = restore_viewers_with(
             cmux,
             &listing.find_emptied(entries, &desired),
             entries,
             &others,
             is_asked_for,
+            &retried,
             target.as_deref(),
         );
         if is_asked_for {
             cmux.finish_request();
         }
+        // Only the tabs where an error said nothing are tried again, at the next
+        // full look: the others got their answer.
+        cmux.note_unsure(&restored.unsure_pane_ids, asked_ms);
         if !dry_run && prune && !is_restore {
             // `watch` hides a viewer that was closed by hand instead of recreating it;
             // explicit `mirror` (without `watch`) or `watch --restore-hidden` clears `hidden`.
