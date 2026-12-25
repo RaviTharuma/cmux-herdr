@@ -34,6 +34,13 @@ Fixes on the branch now, each test-first where it is behavior:
   reference: corrected.
 - README and docs/de now document the fallback.
 
+PR #118 head `138b993cdc39d1765ad4e81520001868b11a8149`: full gate green,
+live E2E 26/26 on the exact head, both new behavior tests green (red before
+the fix). The two round-1 verdicts cover the older head `e9824e9d…` and are
+invalidated by this commit; a fresh review round of `138b993` runs next.
+Landing additionally waits on the sa-1 decision about the b30eb99e (#110)
+review, which this worker does not own.
+
 ## Flaky tests (#106, #107) — fixed in #108
 
 The parallel-load flakes of the cmux restart and divider suites had three root
