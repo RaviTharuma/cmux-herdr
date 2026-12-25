@@ -3,7 +3,8 @@
 Locked choices for this repository, newest first.
 
 ```toon
-decisions[79]{date,choice,why}:
+decisions[80]{date,choice,why}:
+  2026-12-24,"A pause while cmux or Herdr is away is probed inside the pause; only a probe that failed waits out the rest","A pause that always ran its course noticed a return up to 5 s late, and a viewer started then was half-built past its deadline on a loaded host; the first probe runs a second into the pause, so a machine that stays away costs one probe a second at most and less while the pauses are still short, and the count stays inside what the backoff alone would ask"
   2026-12-25,"After an asked look, only the tabs where an error of cmux, of ps or of the launch said nothing are tried again, at later full looks, for at most ten minutes, and what a person typed there is kept","A failed look used up the one request and a person's restore was lost. Keeping the whole request would ask again for tabs that already answered, and could take one where a person now types"
   2026-12-25,"A watch reads the restore request again right before it decides about a tab, inside the projection that is already running","Under load one projection takes many seconds; a request that came while it ran waited for a whole second one and missed restore's wait"
   2026-12-25,"The fake ssh puts the install folders that a remote command adds to PATH inside the machine's directory","A machine without herdr found the Homebrew herdr of the test host through /opt/homebrew/bin; production keeps that lookup, real remote Macs need it"

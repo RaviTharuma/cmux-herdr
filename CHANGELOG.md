@@ -12,6 +12,9 @@ modified, isolated copy of cmux 0.65.2, not with the untouched app.
 
 ### Fixed
 
+- A watch whose cmux or Herdr went away notices the return inside its pause
+  instead of waiting out a pause that had doubled up to 5 seconds. Viewers come
+  back right away after a restart of cmux, also on a loaded or slow host.
 - Tabs that `watch` or `mirror` opened while another cmux workspace was in front get
   the Herdr order after their workspace is shown, with `watch` at its next resync
   (up to 30 seconds). They used to stay in reverse. Tabs that an older version left that way are sorted when the order in

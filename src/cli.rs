@@ -3393,6 +3393,36 @@ fn watch_pause(duration: Duration) {
     }
 }
 
+/// A pause while a machine is away, probed so its return is noticed inside the
+/// pause: only a probe that failed does the next pause wait out in full. A
+/// pause that always ran its course would notice a return up to
+/// LAST_OFFLINE_PAUSE late, and a viewer that starts then is half-built past
+/// the deadline a loaded host already uses up.
+///
+/// The first probe runs a second into the pause and then once a second: a
+/// probe is a subprocess, and a rain of them is what the backoff exists to
+/// prevent. A pause of a second or less is over before its first probe, so a
+/// machine that stays away costs one probe a second at most, and less while
+/// the pauses are still short — the count stays inside what the backoff alone
+/// would ask. The 250 ms slices only keep a stop answer fast; they cost no
+/// probe.
+fn watch_pause_until(duration: Duration, is_back: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + duration;
+    let mut probe_at = std::time::Instant::now() + Duration::from_secs(1);
+    while !WATCH_STOP.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+        if std::time::Instant::now() >= probe_at {
+            if is_back() {
+                return;
+            }
+            probe_at = std::time::Instant::now() + Duration::from_secs(1);
+        }
+        std::thread::sleep(
+            Duration::from_millis(250)
+                .min(deadline.saturating_duration_since(std::time::Instant::now())),
+        );
+    }
+}
+
 /// The two clocks at one moment. Only the wall clock goes on while the computer
 /// sleeps.
 struct ClockReading {
@@ -3522,7 +3552,9 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
             }
             let _ = writer.renew();
             offline_pause = Some(pause);
-            watch_pause(pause);
+            // The same for Herdr: the probe ends the pause, the recovery path
+            // at the top of the next iteration notices and answers.
+            watch_pause_until(pause, || find_named_herdr().is_ok());
             continue;
         }
         let mut is_back = offline_pause.take().is_some();
@@ -3536,7 +3568,12 @@ fn cmd_watch(m: &ArgMatches) -> i32 {
                 }
                 let _ = writer.renew();
                 cmux_pause = Some((pause * 2).min(LAST_OFFLINE_PAUSE));
-                watch_pause(pause);
+                // A probe that fires ends only the pause: cmux_pause stays set,
+                // so the next iteration runs the unchanged recovery path. The
+                // probe only asks whether the socket answers: cmux answers a
+                // ping while it starts, and such a pause ends early without
+                // harm, since the recovery path renews the lease at once.
+                watch_pause_until(pause, || crate::viewers::find_cmux().is_ok());
                 continue;
             }
             eprintln!("cmux-herdr watch: cmux answers again");
