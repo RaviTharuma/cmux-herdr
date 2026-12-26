@@ -1110,6 +1110,48 @@ fn a_restore_that_meets_an_error_of_cmux_is_tried_again() {
 }
 
 #[test]
+fn a_restore_whose_look_ran_out_of_time_is_tried_again() {
+    // cmux still lists the terminal from before its restart, so the shell of
+    // the tab ranks behind a crowd of foreign ones that are younger than it;
+    // every question to cmux is slow. The asked look runs out of time before
+    // it reaches that shell: that says nothing about the tab, so the tab must
+    // be tried again.
+    let run = Run::start(&["p1"]);
+    let _shell = give_tab_up(&run);
+    // Started after the shell of the tab: a younger shell is asked first.
+    std::thread::sleep(Duration::from_secs(1));
+    let crowd: Vec<Shell> = (0..30).map(|_| Shell::start()).collect();
+    let watch = run.watch("host", &[]);
+    let names_tab = || watch.log().contains("the tab of p1");
+    assert!(wait_until(SOON, names_tab), "{}", watch.log());
+    let stale_tty = |is_stale: bool| {
+        run.change_cmux(|cmux| {
+            let surfaces = cmux["surfaces"].as_object_mut().unwrap();
+            for surface in surfaces.values_mut().filter(|s| s["shell"].is_number()) {
+                let real = tty_of(surface["shell"].as_u64().unwrap() as u32);
+                surface["tty"] = json!(if is_stale {
+                    "ttys999".to_string()
+                } else {
+                    real
+                });
+            }
+            cmux["sleep"] = json!({"rpc": if is_stale { 0.4 } else { 0.0 }});
+        })
+    };
+    stale_tty(true);
+    let output = run.try_plugin("host", &["restore"]);
+    assert!(output.status.success(), "{}", describe(&output));
+    let ran_out = || watch.log().matches("the tab of p1").count() >= 2;
+    assert!(wait_until(LATE, ran_out), "{}", watch.log());
+    assert!(run.viewers().is_empty(), "{}", watch.log());
+    // cmux lists the fresh terminal, as it does a turn after its restart.
+    stale_tty(false);
+    let is_shown = || run.shown() == ["p1"];
+    assert!(wait_until(LATE, is_shown), "{}", watch.log());
+    drop(crowd);
+}
+
+#[test]
 fn only_the_tab_that_met_an_error_is_tried_again() {
     // One request, two given-up tabs: cmux does not list the terminal of the
     // first, and a program runs in the second. Only the first is tried again.
