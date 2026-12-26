@@ -3,7 +3,8 @@
 Locked choices for this repository, newest first.
 
 ```toon
-decisions[81]{date,choice,why}:
+decisions[82]{date,choice,why}:
+  2026-12-25,"A look at the shells that ran out of its time budget is unsure, not a program that runs there","It proves nothing about the tab: the shell of the tab may sit behind a crowd of foreign ones while cmux still lists the terminal from before its restart. As a program, an asked restore lost that tab"
   2026-12-25,"Only a pane that Herdr named in its answer to pane.split is closed again; after a lost answer a new pane stays","The request may never have arrived, and then the one new pane in the tab is somebody else's"
   2026-12-25,"A stored tab order without a terminal_id is dropped once and cmux gets the order of Herdr","v0.8.x noted the order of a tab in a hidden workspace before cmux had it; taking it as agreed reversed the tabs in Herdr"
   2026-12-25,"After an asked look, only the tabs where an error of cmux, of ps or of the launch said nothing are tried again, at later full looks, for at most ten minutes, and what a person typed there is kept","A failed look used up the one request and a person's restore was lost. Keeping the whole request would ask again for tabs that already answered, and could take one where a person now types"

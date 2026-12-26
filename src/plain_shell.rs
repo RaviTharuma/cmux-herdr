@@ -157,12 +157,14 @@ impl ShellFinder {
         };
         shells.sort_by_key(|shell| rank(shell));
         let budget = std::time::Instant::now() + SCAN_BUDGET;
+        let mut has_run_out = false;
         for shell in shells {
             // The budget is for the crowd of foreign shells. A shell on this
             // terminal or on a tty of another tab is always asked, however full
             // the computer is: it is the few that cmux can know, and only they
             // can resolve to this tab while its own tty is up to date.
             if rank(shell).0 == 2 && std::time::Instant::now() >= budget {
+                has_run_out = true;
                 break;
             }
             let owner = self.find_tab(runner, shell.pid).map_err(unknown)?;
@@ -181,11 +183,17 @@ impl ShellFinder {
                 return Ok(());
             }
         }
-        // Whether the look ran out of time or every shell was asked: nothing
-        // proved the tab free, so no viewer takes it. A shell that only the
-        // budget hid sits on a terminal cmux does not list — the tty cmux shows
-        // is fresh within a turn after a restart — so the next turn that reads
-        // the fresh tty asks it first, long before the tab is given up.
+        // Nothing proved the tab free, so no viewer takes it. A shell that only
+        // the budget hid sits on a terminal cmux does not list — the tty cmux
+        // shows is fresh within a turn after a restart — so the next turn that
+        // reads the fresh tty asks it first. That says nothing about the tab:
+        // an asked look that ran out of time is tried again, it does not count
+        // as a program that runs there.
+        if has_run_out {
+            return Err(Refusal::unsure(
+                "the look at the shells of this computer ran out of time",
+            ));
+        }
         Err(Refusal {
             is_program: true,
             ..Refusal::new("something else than an idle shell runs there")
